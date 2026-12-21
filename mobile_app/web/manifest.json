@@ -1,0 +1,35 @@
+{
+    "name": "墨枢作家助手",
+    "short_name": "墨枢",
+    "start_url": ".",
+    "display": "standalone",
+    "background_color": "#141413",
+    "theme_color": "#141413",
+    "description": "墨枢作家助手 · 长篇网文创作、榜单拆书与读者口碑复盘工作台",
+    "orientation": "portrait-primary",
+    "prefer_related_applications": false,
+    "icons": [
+        {
+            "src": "icons/Icon-192.png",
+            "sizes": "192x192",
+            "type": "image/png"
+        },
+        {
+            "src": "icons/Icon-512.png",
+            "sizes": "512x512",
+            "type": "image/png"
+        },
+        {
+            "src": "icons/Icon-maskable-192.png",
+            "sizes": "192x192",
+            "type": "image/png",
+            "purpose": "maskable"
+        },
+        {
+            "src": "icons/Icon-maskable-512.png",
+            "sizes": "512x512",
+            "type": "image/png",
+            "purpose": "maskable"
+        }
+    ]
+}

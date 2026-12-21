@@ -1,0 +1,1273 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+import 'package:archive/archive.dart';
+import 'package:charset/charset.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:moshu_writer_app/main.dart';
+import 'package:moshu_writer_app/models/app_models.dart';
+import 'package:moshu_writer_app/services/llm_client_service.dart';
+import 'package:moshu_writer_app/services/local_db_service.dart';
+import 'package:moshu_writer_app/services/local_desktop_bridge_server.dart';
+import 'package:moshu_writer_app/services/mobile_intel_log_service.dart';
+import 'package:moshu_writer_app/services/object_storage_service.dart';
+import 'package:moshu_writer_app/services/rank_crawler_mobile_service.dart';
+import 'package:moshu_writer_app/services/storage_export_service.dart';
+import 'package:moshu_writer_app/services/webnovel_engine.dart';
+import 'package:moshu_writer_app/ui/screens/discovery_hub_screen.dart';
+import 'package:moshu_writer_app/ui/theme/app_theme.dart';
+import 'package:moshu_writer_app/ui/widgets/desktop_webview_shell.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+class _DirectHttpOverrides extends HttpOverrides {}
+
+void main() {
+  setUpAll(() async {
+    sqfliteFfiInit();
+    final db = await databaseFactoryFfi.openDatabase(
+      inMemoryDatabasePath,
+      options: OpenDatabaseOptions(
+        version: 1,
+        onCreate: (d, v) => LocalDbService.createSchema(d),
+      ),
+    );
+    LocalDbService.instance.injectTestDb(db);
+  });
+
+  test('Local engine splits chapters, chunks RAG, and exports bundle to custom folder', () async {
+    const sample = '第一章 武馆学徒\n林尘看着熟练度面板，嘴角微微上扬。\n\n第二章 突破\n拳风呼啸，他一拳轰碎木桩。';
+    final gbkBytes = gbk.encode(sample);
+    expect(StorageExportService.instance.decodeTextBytes(gbkBytes), sample);
+
+    final chapters = WebnovelEngine.splitIntoChapters(sample);
+    expect(chapters.length, 2);
+
+    final deAi = WebnovelEngine.runDeAiCheck(sample);
+    expect(deAi.hits.isNotEmpty, true);
+
+    final book = await LocalDbService.instance.importRagBook(
+      title: '测试参考书',
+      author: '作者A',
+      fileName: 'ref.txt',
+      rawText: sample,
+    );
+    expect(book.totalChunks, greaterThan(0));
+
+    final hits = await LocalDbService.instance.searchRagChunks('熟练度');
+    expect(hits.isNotEmpty, true);
+
+    final exportedRag = await LocalDbService.instance.exportRagBookJson(book.id!);
+    expect((exportedRag['chunks'] as List).length, book.totalChunks);
+    final reimported = await LocalDbService.instance.importRagPayloadJson(exportedRag);
+    expect(reimported, 1);
+
+    final tmpDir = await Directory.systemTemp.createTemp('moshu_export_test_');
+    try {
+      final now = DateTime.now().toIso8601String();
+      final proj = NovelProject(
+        id: 1,
+        title: '测试小说',
+        genre: '高武',
+        logline: '熟练度面板流',
+        createdAt: now,
+        updatedAt: now,
+      );
+      final outPath = await StorageExportService.instance.exportProjectBundle(
+        project: proj,
+        chapters: [
+          Chapter(
+            id: 1,
+            projectId: 1,
+            chapterNum: 1,
+            title: '第一章 武馆学徒',
+            content: '测试正文内容',
+            updatedAt: now,
+          ),
+        ],
+        customDirPath: tmpDir.path,
+        includeEpub: true,
+      );
+      expect(Directory(outPath).existsSync(), true);
+      expect(File('$outPath${Platform.pathSeparator}测试小说.epub').existsSync(), true);
+      expect(File('$outPath${Platform.pathSeparator}测试小说_全本.txt').existsSync(), true);
+    } finally {
+      await tmpDir.delete(recursive: true);
+    }
+
+    // Verify L2 VolumeMemory persistence, benchmarkReportId & semantic section selection
+    final now2 = DateTime.now().toIso8601String().substring(0, 19);
+    final createdProj = await LocalDbService.instance.createProject(
+      NovelProject(
+        title: '长篇记忆测试书',
+        genre: '仙侠',
+        worldBible: '## 1. 金手指\n斩妖加点。\n\n## 2. 历史填充\n${'无关背景描写。' * 300}\n\n## 3. 东海禁地\n东海有幽冥古船。',
+        benchmarkReportId: 12,
+        createdAt: now2,
+        updatedAt: now2,
+      ),
+    );
+    expect(createdProj.id, isNotNull);
+    final reloaded = await LocalDbService.instance.getProject(createdProj.id!);
+    expect(reloaded?.benchmarkReportId, 12);
+
+    await LocalDbService.instance.replaceVolumeMemories(createdProj.id!, [
+      VolumeMemory(
+        projectId: createdProj.id!,
+        volumeIndex: 1,
+        chapterStart: 1,
+        chapterEnd: 5,
+        summary: '林渊逃出青云宗',
+        openForeshadows: '古镜来源未明',
+        updatedAt: now2,
+      ),
+    ]);
+    final vms = await LocalDbService.instance.listVolumeMemories(createdProj.id!);
+    expect(vms.length, 1);
+    expect(vms.first.summary, '林渊逃出青云宗');
+
+    final msgs = WebnovelEngine.buildWriterMessages(
+      project: reloaded,
+      mode: 'expand_outline',
+      platformStyle: PlatformStyle.qidianClassic,
+      instruction: '写东海幽冥古船遭遇战',
+      draftText: '',
+      chapterOutline: '探索幽冥古船',
+      referenceChunks: const [],
+      targetWords: 2000,
+      includeWorldBible: true,
+      includeCharacters: false,
+      volumeMemories: vms,
+    );
+    expect(msgs.first['content'], contains('幽冥古船'));
+    expect(msgs.first['content'], contains('林渊逃出青云宗'));
+    expect(msgs.first['content'], contains('古镜来源未明'));
+  });
+
+  test('Mobile Schema v4 lossless cloud merge, gzip backup, ThinkTag filter & 3.0 local engine', () async {
+    // 1. Lossless Read-Modify-Write cloud sync merge preserves desktop Schema v3 & v4 tables + chapter V4 fields
+    final remoteV4 = <String, dynamic>{
+      'schema_version': 4,
+      'trope_formulas': [{'title': '退婚反杀流'}],
+      'book_deconstruct_reports': [
+        {
+          'title': '爆款标杆',
+          'exemplars': [{'excerpt': '刀光劈开夜雨。'}],
+        }
+      ],
+      'projects': [
+        {
+          'project': {'title': '长篇同步书', 'genre': '仙侠', 'benchmark_report_id': 9},
+          'entities': [{'name': '林渊', 'status': '筑基一层'}],
+          'entity_snapshots': [{'entity_name': '林渊', 'chapter_num': 1, 'status': '炼气三层'}],
+          'relations': [{'source_name': '林渊', 'target_name': '长老', 'relation_type': '死敌'}],
+          'ledger': [{'item_name': '灵石', 'numeric_value': 500}],
+          'ledger_transactions': [{'item_name': '灵石', 'delta_value': 500, 'balance_after': 500}],
+          'author_exemplars': [{'scene_type': 'dialogue', 'excerpt': '杯沿磕在案几上。'}],
+          'character_voices': [{'name': '林渊', 'catchphrases': '价钱不对'}],
+          'chapters': [
+            {
+              'chapter_num': 1,
+              'title': '第一章 旧标题',
+              'content': '旧正文',
+              'story_day': '第一天夜',
+              'story_location': '青石当铺',
+              'content_hash': '0123456789abcdef',
+              'scenes': [{'title': '场景1'}],
+              'versions': [{'label': '快照1'}],
+            },
+            {
+              'chapter_num': 2,
+              'title': '第二章 仅桌面端章节',
+              'content': '桌面端续写',
+            },
+          ],
+        },
+        {
+          'project': {'title': '仅桌面端新书', 'genre': '都市'},
+          'chapters': [],
+        },
+      ],
+    };
+    final localEntries = <Map<String, dynamic>>[
+      {
+        'project': {'title': '长篇同步书', 'genre': '仙侠', 'benchmark_report_id': 9},
+        'chapters': [
+          {
+            'chapter_num': 1,
+            'title': '第一章 手机修订版',
+            'content': '手机端修改正文',
+            'summary': '新摘要',
+            'story_day': '',
+            'story_location': '',
+            'content_hash': '',
+          },
+        ],
+        'volume_memories': [],
+      },
+    ];
+    final merged = ObjectStorageService.mergeWorkspacePayload(remoteV4, localEntries);
+    expect(merged['schema_version'], 4);
+    expect((merged['trope_formulas'] as List).length, 1);
+    expect((merged['book_deconstruct_reports'] as List).first['exemplars'], isNotEmpty);
+    final mergedProjects = merged['projects'] as List;
+    expect(mergedProjects.length, 2); // Remote-only desktop project retained
+    final p1 = mergedProjects.first as Map<String, dynamic>;
+    expect((p1['entities'] as List).length, 1);
+    expect((p1['entity_snapshots'] as List).length, 1);
+    expect((p1['relations'] as List).length, 1);
+    expect((p1['ledger'] as List).length, 1);
+    expect((p1['ledger_transactions'] as List).length, 1);
+    expect((p1['author_exemplars'] as List).length, 1);
+    expect((p1['character_voices'] as List).length, 1);
+    final mergedChs = p1['chapters'] as List;
+    expect(mergedChs.length, 2); // Remote-only ch2 retained
+    expect(mergedChs.first['title'], '第一章 手机修订版');
+    expect(mergedChs.first['story_day'], '第一天夜');
+    expect(mergedChs.first['story_location'], '青石当铺');
+    expect(mergedChs.first['content_hash'], Chapter.computeContentHash('手机端修改正文'));
+    expect((mergedChs.first['content_hash'] as String).length, 16);
+    expect((mergedChs.first['scenes'] as List).length, 1);
+    expect((mergedChs.first['versions'] as List).length, 1);
+
+    // 2. Desktop RAG v3 `rag_books` format & gzip full backup import/export (settings untouched)
+    final ragCount = await LocalDbService.instance.importRagPayloadJson({
+      'schema_version': 3,
+      'rag_books': [
+        {
+          'book': {'title': '桌面端同步参考书', 'author': '作者B'},
+          'chunks': [
+            {'chapter_title': '第1章', 'chunk_index': 0, 'content': '剑光劈开夜雨，全场鸦雀无声。'}
+          ],
+        }
+      ],
+    });
+    expect(ragCount, 1);
+
+    final backupMap = await LocalDbService.instance.exportFullBackupJson();
+    expect(backupMap['schema_version'], 4);
+    expect(backupMap.containsKey('settings'), false);
+    final gzBytes = GZipEncoder().encode(utf8.encode(jsonEncode(backupMap)));
+    final restored = await LocalDbService.instance.importFullBackupBytes(gzBytes);
+    expect(restored['projects_count'], greaterThanOrEqualTo(1));
+    expect(restored['rag_books_count'], greaterThanOrEqualTo(1));
+
+    // 3. Cross-platform compliance_enabled & reviews_in_ai_enabled boolean parsing ("true"/"false" and "1"/"0")
+    expect(AppSettings.fromMap({'compliance_enabled': 'true'}).complianceEnabled, true);
+    expect(AppSettings.fromMap({'compliance_enabled': 'false'}).complianceEnabled, false);
+    expect(AppSettings.fromMap({'compliance_enabled': '1'}).complianceEnabled, true);
+    expect(AppSettings.fromMap({'compliance_enabled': '0'}).complianceEnabled, false);
+    expect(AppSettings.fromMap({'reviews_in_ai_enabled': 'true'}).reviewsInAiEnabled, true);
+    expect(AppSettings.fromMap({'reviews_in_ai_enabled': 'false'}).reviewsInAiEnabled, false);
+    expect(AppSettings.fromMap({'reviews_in_ai_enabled': '0'}).reviewsInAiEnabled, false);
+    expect(AppSettings.fromMap({}).reviewsInAiEnabled, true);
+
+    // 4. Streaming <think> tag filter across arbitrary chunk boundaries
+    final flt = ThinkTagStreamFilter();
+    final filtered = ['正文前', '<thi', 'nk>内部思考</th', 'ink>正文后'].map(flt.feed).join() + flt.flush();
+    expect(filtered, '正文前正文后');
+
+    // 5. Continuous Chinese L3 section matching + global style default + 3.0 De-AI & Compliance
+    final md = '## 1. 核心梗\n普通设定。\n\n## 2. 冗余\n${'无关流水账内容。' * 300}\n\n## 3. 黑市拍卖行\n入场需验血灵玉牌。';
+    final pickedMd = WebnovelEngine.selectRelevantMarkdownSections(
+      md,
+      '主角今夜孤身潜入黑市拍卖行准备用血灵玉牌竞拍残片',
+      maxChars: 800,
+      alwaysIncludeHints: const ['核心梗'],
+    );
+    expect(pickedMd, contains('血灵玉牌'));
+
+    final styleJson = WebnovelEngine.serializeStyleFingerprint({
+      'global': '全局克制冷峻',
+      'battle': '战斗短句爆破',
+    });
+    final resolvedNeutral = WebnovelEngine.resolveStyleForScene(styleJson, styleScene: 'auto', hintText: '普通说明');
+    expect(resolvedNeutral, contains('全局克制冷峻'));
+    expect(resolvedNeutral.contains('战斗短句爆破'), false);
+
+    final aiCheck = WebnovelEngine.runDeAiCheck(
+      '他缓缓抬起头，心中暗想此事不简单。\n他转过身，内心无比愤怒。\n他低声冷笑，指节发白。\n这只是开始。',
+    );
+    expect(aiCheck.hits.length, greaterThanOrEqualTo(3));
+    expect(aiCheck.structuralWarnings, isNotEmpty);
+
+    // Dialogue quotes must not trigger false-positive psych-tell or softening adverb hits
+    final dialogueCheck = WebnovelEngine.runDeAiCheck('他推开石门：“你缓缓说，我心里暗想什么不重要。”');
+    expect(dialogueCheck.hits, isEmpty);
+
+    final comp = WebnovelEngine.runComplianceCheck('帮派成员搞黑帮火拼，现场惨烈。');
+    expect(comp.passed, false);
+  });
+
+  testWidgets('OPPO Pad 4 Pro (1280x850) renders all 4 tabs without overflow', (tester) async {
+    tester.view.physicalSize = const Size(1280, 850);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    await tester.pumpWidget(const MoshuWriterApp());
+    await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 250)));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(NavigationRail), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    for (final label in ['项目库', '拆书库', '设置', '写作台']) {
+      await tester.tap(find.text(label).first);
+      await tester.pump();
+      await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 500)));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    }
+    await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 200)));
+    await tester.pump(const Duration(seconds: 11));
+  });
+
+  testWidgets('Android Phone (360x780) renders all 4 tabs and writer subtabs without overflow', (tester) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    await tester.pumpWidget(const MoshuWriterApp());
+    await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 250)));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(NavigationBar), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    // Verify minimalist phone writer bottom utility bar (目录 sheet, 参考篮 page, AI 写作 sheet)
+    await tester.tap(find.text('目录'));
+    await tester.pumpAndSettle();
+    expect(find.text('作品与章节目录'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.tapAt(const Offset(180, 40));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('AI 写作'));
+    await tester.pumpAndSettle();
+    expect(find.text('AI 创作指令'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.tapAt(const Offset(180, 40));
+    await tester.pumpAndSettle();
+
+    // Switch bottom navigation tabs
+    for (final label in ['项目库', '拆书库', '设置']) {
+      await tester.tap(find.text(label).last);
+      await tester.pump();
+      await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 500)));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    }
+    await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 200)));
+    await tester.pump(const Duration(seconds: 11));
+  });
+
+  testWidgets('DiscoveryHub opens Book Detail modal when tapping book titles in RAG & Book Reports', (tester) async {
+    tester.view.physicalSize = const Size(1280, 850);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    await tester.runAsync(() async {
+      final existingBooks = await LocalDbService.instance.listRagBooks();
+      if (!existingBooks.any((b) => b.title == '测试参考书')) {
+        await LocalDbService.instance.importRagBook(
+          title: '测试参考书',
+          author: '作者A',
+          fileName: 'ref.txt',
+          rawText: '第一章 武馆学徒\n林尘看着熟练度面板，嘴角微微上扬。',
+        );
+      }
+      await LocalDbService.instance.upsertBookReportsFromCloud([
+        {
+          'book_key': 'qidian:1036010291',
+          'platform': 'qidian',
+          'book_id': '1036010291',
+          'book_url': 'https://www.qidian.com/book/1036010291/',
+          'title': '玄鉴仙族',
+          'author': '季越人',
+          'category': '仙侠',
+          'cover_url': '',
+          'synopsis': '陆江仙熬夜猝死，残魂附于青灰铜镜，开启家族修仙史诗。',
+          'stats_text': '268.5万字 · 连载中',
+          'tags': ['仙侠', '家族修仙'],
+          'chapters_analyzed': 10,
+          'source_mode': 'online_free_chapters',
+          'report_json': jsonEncode({
+            'summary_verdict': '群像家族修仙标杆',
+            'reader_feedback_audit': {
+              'sentiment_summary': '群像刻画与古典仙侠质感极佳，前期慢热需稳住节奏。',
+              'validated_highlights': [
+                {
+                  'chapter_num': 1,
+                  'excerpt_hint': '青灰铜镜沉入眉尺河底',
+                  'why_it_works': '开篇意象极强，器灵视角新颖。',
+                }
+              ],
+              'poison_points': [
+                {
+                  'location': '前期',
+                  'issue': '人物姓名偏多容易混淆',
+                  'avoidance_rule': '新角色登场必须绑定鲜明标签与利益关系。',
+                }
+              ],
+            },
+          }),
+          'status': 'done',
+          'updated_at': '2026-12-17T06:00:00',
+        }
+      ]);
+      await LocalDbService.instance.saveRankListWithItems(
+        sourceName: '番茄·男频阅读·西方奇幻',
+        sourceUrl: 'https://fanqienovel.com/rank/1_2_1141',
+        platform: 'fanqie',
+        items: [
+          {
+            'rank_num': 1,
+            'title': '人在诡异，靠第四天灾登顶至高',
+            'author': '我时糕手',
+            'category': '西方奇幻',
+            'synopsis': '穿越到诡异横行的异界，林恩召唤玩家当信徒。',
+            'book_id': '7654593151348247614',
+            'book_url': 'https://fanqienovel.com/page/7654593151348247614',
+            'cover_url': '',
+            'stats_text': '在读 66.9万',
+          }
+        ],
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.lightTheme(),
+          home: Scaffold(
+            body: DiscoveryHubScreen(
+              initialTab: 0,
+              onProjectCreated: (_) {},
+            ),
+          ),
+        ),
+      );
+      await Future.delayed(const Duration(milliseconds: 200));
+    });
+    for (int i = 0; i < 12; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+      if (find.text('《测试参考书》').evaluate().isNotEmpty) break;
+      await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 80)));
+    }
+    await tester.pumpAndSettle();
+
+    // 1. Tap RAG book title -> opens RAG detail dialog
+    expect(find.text('《测试参考书》'), findsAtLeastNWidgets(1));
+    await tester.tap(find.text('《测试参考书》').first);
+    await tester.pumpAndSettle();
+    expect(find.text('本地参考书库 (RAG)'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+
+    // 2. Switch to 拆书报告 tab (Desktop-style grid) -> tap title -> detail modal -> full report modal
+    await tester.tap(find.textContaining('拆书报告 (').first);
+    await tester.pumpAndSettle();
+    expect(find.text('完整报告'), findsAtLeastNWidgets(1));
+    expect(find.text('《玄鉴仙族》'), findsAtLeastNWidgets(1));
+    await tester.tap(find.text('《玄鉴仙族》').first);
+    await tester.pumpAndSettle();
+    expect(find.text('作品简介'), findsOneWidget);
+    expect(find.text('打开原网页'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.text('展开拆书报告'));
+    await tester.pumpAndSettle();
+    expect(find.text('读者实测口碑与毒点复盘'), findsOneWidget);
+    expect(find.textContaining('新角色登场必须绑定鲜明标签'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.text('关闭').last);
+    await tester.pumpAndSettle();
+
+    // 3. Switch to 多本融合选题 -> synced 拆书报告库 is directly selectable for fusion
+    await tester.tap(find.text('多本融合选题').first);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('拆书报告库 ('), findsOneWidget);
+    expect(find.text('《玄鉴仙族》'), findsAtLeastNWidgets(1));
+    expect(tester.takeException(), isNull);
+
+    // 4. Switch to 榜单扫榜 -> Desktop-aligned 1:1 large-screen layout (platform switch + Top10/20 + batch bar + wide rows)
+    await tester.tap(find.textContaining('榜单扫榜 (').first);
+    await tester.pumpAndSettle();
+    expect(find.text('同步刷新'), findsOneWidget);
+    expect(find.text('Top 10'), findsOneWidget);
+    expect(find.text('Top 20'), findsOneWidget);
+    expect(find.textContaining('批量拆书'), findsOneWidget);
+    expect(find.text('《人在诡异，靠第四天灾登顶至高》'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    // 5. Verify mobile rank HTML parsers, Qidian TOC/chapter parsers, 10-point review sentiment & TXT+reviews export formatting
+    final fqParsed = RankCrawlerMobileService.parseFanqieRankHtml(
+      '<script>window.__INITIAL_STATE__={"bookListData":[{"bookId":"999","bookName":"测试番茄书","author":"作者甲","abstract":"精彩简介"}]};</script>',
+    );
+    expect(fqParsed.length, 1);
+    expect(fqParsed.first['title'], '测试番茄书');
+
+    final qdParsed = RankCrawlerMobileService.parseQidianRankHtml(
+      '<script id="vite-plugin-ssr_pageContext">{"records":[{"bid":"1001","bName":"测试起点书","bAuth":"作者乙","desc":"仙侠简介"}]}</script>',
+    );
+    expect(qdParsed.length, 1);
+    expect(qdParsed.first['title'], '测试起点书');
+
+    final qdPcCardHtml = '''
+      <ul class="book-img-text">
+        <li data-bid="1036010291">
+          <div class="book-img-box"><img src="//bookcover.yuewen.com/qdbimg/349573/1036010291/180" /></div>
+          <div class="book-mid-info">
+            <h2><a href="//www.qidian.com/book/1036010291/">玄鉴仙族</a></h2>
+            <p class="author"><a class="name" href="//my.qidian.com/author/1/">季越人</a><em>|</em><a href="//www.qidian.com/xianxia/">仙侠</a></p>
+            <p class="intro">陆江仙熬夜猝死，残魂附于青灰铜镜，开启家族修仙史诗。</p>
+            <p class="update"><a href="//www.qidian.com/chapter/1036010291/1/">最新更新 第一千章</a> · 2026-12-18</p>
+          </div>
+        </li>
+      </ul>
+    ''';
+    final qdPcParsed = RankCrawlerMobileService.parseQidianRankHtml(qdPcCardHtml);
+    expect(qdPcParsed.length, 1);
+    expect(qdPcParsed.first['title'], '玄鉴仙族');
+    expect(qdPcParsed.first['author'], '季越人');
+    expect(qdPcParsed.first['category'], '仙侠');
+    expect(qdPcParsed.first['synopsis'], contains('青灰铜镜'));
+    expect(qdPcParsed.first['stats_text'], contains('最新更新'));
+
+    final fqToc = RankCrawlerMobileService.parseFanqieTocHtml(
+      '<script>window.__INITIAL_STATE__={"page":{"chapterListWithVolume":[{"volumeName":"第一卷","chapters":[{"itemId":"7001","title":"第1章 开篇"},{"itemId":"7002","title":"第2章 觉醒"}]}]}}</script>',
+    );
+    expect(fqToc.length, 2);
+    expect(fqToc.first['chapter_id'], '7001');
+    expect(fqToc.first['title'], '第1章 开篇');
+    expect(fqToc.first['volume'], '第一卷');
+
+    final fqBody = RankCrawlerMobileService.parseFanqieChapterHtml(
+      '<script>window.__INITIAL_STATE__={"reader":{"chapterData":{"content":"<p>夜雨倾盆，青石长街空无一人。</p><p>林恩推开铁门，视线落向案头那枚泛着微光的怀表，心中已经有了决断。</p><p>下一秒，窗外雷光炸裂，整条长街亮如白昼，一道黑影自屋檐一闪而过。</p>"}}}</script>',
+    );
+    expect(fqBody, contains('夜雨倾盆'));
+    expect(fqBody, contains('林恩推开铁门'));
+
+    final qdRevSum = RankCrawlerMobileService.parseQidianReviewSummaryJson(
+      '{"code":0,"data":{"list":[{"segmentId":1,"reviewNum":26},{"segmentId":3,"reviewNum":88},{"segmentId":-1,"reviewNum":12}]}}',
+    );
+    expect(qdRevSum[1], 26);
+    expect(qdRevSum[3], 88);
+    expect(qdRevSum[-1], 12);
+
+    final qdSegCmts = RankCrawlerMobileService.parseQidianSegmentCommentsJson(
+      '{"code":0,"data":{"isEnd":false,"list":[{"reviewId":"c1","nickName":"书友丙","content":"这段反转太精彩了，五星好评！","likeCount":52}]}}',
+    );
+    expect(qdSegCmts.comments.length, 1);
+    expect(qdSegCmts.comments.first['author'], '书友丙');
+    expect(qdSegCmts.comments.first['likes'], 52);
+    expect(qdSegCmts.hasMore, true);
+
+    final qdToc = RankCrawlerMobileService.parseQidianTocHtml(
+      '<script id="vite-plugin-ssr_pageContext">{"vs":[{"vS":0,"cs":[{"id":5001,"cN":"第一章 绯红","sS":1},{"id":5002,"cN":"第二章 情况","sS":1}]}]}</script>',
+      '1010868264',
+    );
+    expect(qdToc.length, 2);
+    expect(qdToc.first['title'], '第一章 绯红');
+    expect(qdToc.first['url'], contains('/chapter/1010868264/5001/'));
+
+    // New Qidian PC DOM (#allCatalog > .catalog-volume > label + ul > li):
+    // must separate 作品相关, prioritize free story chapters even with small maxChapters,
+    // and strictly exclude VIP volumes & chapter-locked items.
+    const qdNewPcDomHtml = '''
+      <div class="book-header"><a href="/chapter/1035420986/99999/">最新更新 第一千章 大结局</a></div>
+      <div id="allCatalog">
+        <div class="catalog-volume">
+          <label>作品相关·共2章 免费</label>
+          <ul>
+            <li><a href="//www.qidian.com/chapter/1035420986/101/">感谢大佬们</a></li>
+            <li><a href="//www.qidian.com/chapter/1035420986/102/">百盟感谢</a></li>
+          </ul>
+        </div>
+        <div class="catalog-volume">
+          <label>第一卷 灵气微末·共3章 免费</label>
+          <ul>
+            <li><a href="//www.qidian.com/chapter/1035420986/201/">第一章 落霞村</a></li>
+            <li><a href="//www.qidian.com/chapter/1035420986/202/">第二章 鉴中灵光</a></li>
+            <li><a href="//www.qidian.com/chapter/1035420986/203/">第三章 锁章测试</a><em class="chapter-locked"></em></li>
+          </ul>
+        </div>
+        <div class="catalog-volume">
+          <label>第二卷 筑基问道·共100章 VIP</label>
+          <a class="sub-btn">订阅本卷</a>
+          <ul>
+            <li><a href="//www.qidian.com/chapter/1035420986/301/">第一百章 VIP付费章</a><em class="chapter-locked"></em></li>
+          </ul>
+        </div>
+      </div>
+    ''';
+    final qdNewToc = RankCrawlerMobileService.parseQidianTocHtml(qdNewPcDomHtml, '1035420986', maxChapters: 500);
+    expect(qdNewToc.length, 4);
+    expect(qdNewToc[0]['title'], '第一章 落霞村');
+    expect(qdNewToc[0]['volume'], '第一卷 灵气微末');
+    expect(qdNewToc[0]['is_related'], '0');
+    expect(qdNewToc[1]['title'], '第二章 鉴中灵光');
+    expect(qdNewToc[2]['title'], '感谢大佬们');
+    expect(qdNewToc[2]['is_related'], '1');
+    expect(qdNewToc.any((e) => (e['title'] ?? '').contains('VIP') || (e['title'] ?? '').contains('锁章测试')), isFalse);
+
+    // Small maxChapters (e.g., 2) must still prioritize main story over leading 作品相关
+    final qdTop2 = RankCrawlerMobileService.parseQidianTocHtml(qdNewPcDomHtml, '1035420986', maxChapters: 2);
+    expect(qdTop2.length, 2);
+    expect(qdTop2[0]['title'], '第一章 落霞村');
+    expect(qdTop2[1]['title'], '第二章 鉴中灵光');
+
+    // Title compatibility guard for auto-healing stale related-volume cached chapters
+    expect(RankCrawlerMobileService.titlesCompatible('第一章 落霞村', '第1章 落霞村'), isTrue);
+    expect(RankCrawlerMobileService.titlesCompatible('第一章 落霞村', '感谢大佬们'), isFalse);
+
+    // Mobile Qidian catalog DOM (`<li class="chapter-bar">` volume bars) + unlabeled leading related fallback
+    const qdMobileCatalogHtml = '''
+      <ul class="chapter-ol">
+        <li class="chapter-bar">作品相关</li>
+        <li class="chapter-li"><a href="/chapter/1035420986/101/">感谢大佬们</a></li>
+        <li class="chapter-li"><a href="/chapter/1035420986/102/">一些说明</a></li>
+        <li class="chapter-bar">第一卷 灵气微末</li>
+        <li class="chapter-li"><a href="/chapter/1035420986/201/">第一章 初入</a></li>
+        <li class="chapter-li"><a href="/chapter/1035420986/202/">第二章 鉴光</a></li>
+        <li class="chapter-bar">第二卷 VIP卷</li>
+        <li class="chapter-li"><a href="/chapter/1035420986/301/">第八十九章 付费章</a></li>
+      </ul>
+    ''';
+    final qdMobToc = RankCrawlerMobileService.parseQidianTocHtml(qdMobileCatalogHtml, '1035420986', maxChapters: 500);
+    expect(qdMobToc.length, 4);
+    expect(qdMobToc[0]['title'], '第一章 初入');
+    expect(qdMobToc[0]['is_related'], '0');
+    expect(qdMobToc[2]['title'], '感谢大佬们');
+    expect(qdMobToc[2]['is_related'], '1');
+    expect(qdMobToc.any((e) => (e['title'] ?? '').contains('付费章')), isFalse);
+
+    // Unlabeled flat Qidian TOC with leading author thanks before 第一章 初入
+    const qdFlatNoBarHtml = '''
+      <ul>
+        <li><a href="/chapter/1035420986/101/">感谢大佬们</a></li>
+        <li><a href="/chapter/1035420986/102/">第五册预告</a></li>
+        <li><a href="/chapter/1035420986/201/">第一章 初入</a></li>
+        <li><a href="/chapter/1035420986/202/">第二章 鉴光</a></li>
+      </ul>
+    ''';
+    final qdFlatToc = RankCrawlerMobileService.parseQidianTocHtml(qdFlatNoBarHtml, '1035420986', maxChapters: 500);
+    expect(qdFlatToc.length, 4);
+    expect(qdFlatToc[0]['title'], '第一章 初入');
+    expect(qdFlatToc[0]['is_related'], '0');
+    expect(qdFlatToc[2]['title'], '感谢大佬们');
+    expect(qdFlatToc[2]['is_related'], '1');
+
+    // Fanqie rank HTML card with nested `.book-item-footer` spans must keep full footer text (not truncate at 连载中)
+    const fqRankCardsHtml = '''
+      <div class="muye-rank-book-list">
+        <div class="rank-book-item">
+          <div class="title"><a href="/page/7654593151348247614">人在诡异，靠第四天灾登顶至高</a></div>
+          <div class="author"><span>我时糕手</span></div>
+          <div class="desc"><p>第一段简介。</p><p>第二段简介。</p></div>
+          <div class="book-item-footer">
+            <span class="book-item-footer-status">连载中</span>
+            <span class="book-item-footer-count"><span>在读：</span><span>65.8万</span></span>
+            <span class="book-item-footer-update"><span>最近更新：</span><a href="/reader/1">第498章 无冕者</a><span>2026-12-18 19:25</span></span>
+          </div>
+        </div>
+        <div class="rank-book-item">
+          <div class="title"><a href="/page/7654593151348247615">魔女金词条</a></div>
+          <div class="author">南安很难安</div>
+          <div class="desc">简介测试</div>
+          <div class="book-item-footer"><span>连载中</span><span>在读：</span><span>33.2万</span></div>
+        </div>
+      </div>
+    ''';
+    final fqRankItems = RankCrawlerMobileService.parseFanqieRankHtml(fqRankCardsHtml, topN: 10);
+    expect(fqRankItems.length, 2);
+    expect(fqRankItems.first['stats_text'], contains('65.8万'));
+    expect(fqRankItems.first['stats_text'], contains('第498章 无冕者'));
+    expect(fqRankItems.first['synopsis'], contains('\n'));
+
+    // Fanqie book detail HTML must preserve paragraph line breaks in synopsis + tags/word_count/status/latest_chapter
+    const fqDetailHtml = '''
+      <div class="page-header-info">
+        <div class="info-label"><span>连载中</span><span>西方奇幻</span><span>系统</span><span>穿越</span></div>
+        <div class="info-count-word"><span class="detail">107.3</span><span>万字</span></div>
+        <div class="info-count-read"><span>65.8万</span><span>人在读</span></div>
+        <div class="info-last"><span>最近更新：</span><a href="/reader/498">第498章 无冕者</a><span>2026-12-18 21:08</span></div>
+        <span class="author-name-text">我时糕手</span>
+      </div>
+      <div class="page-abstract-content">
+        <p>穿越到诡异横行的异界，林恩发现自己成了一尊神力枯竭的野鸡伪神。</p>
+        <p>玩家A（狂热）：“快拿门板卡住它！”</p>
+        <p>玩家B（兴奋）：“这触手有掉落判定！”</p>
+      </div>
+    ''';
+    final fqDetail = RankCrawlerMobileService.parseBookDetailHtml(fqDetailHtml, 'fanqie');
+    expect((fqDetail['synopsis'] as String).split('\n').length, 3);
+    expect(fqDetail['tags'], containsAll(['连载中', '西方奇幻', '系统', '穿越']));
+    expect(fqDetail['word_count'], '107.3万字');
+    expect(fqDetail['status'], '连载中');
+    expect(fqDetail['latest_chapter'], contains('第498章 无冕者'));
+    expect(fqDetail['author'], '我时糕手');
+
+    final qdBody = RankCrawlerMobileService.parseQidianChapterHtml(
+      '<main class="content"><p>痛！好痛！头好痛！</p><p>周明瑞缓缓睁开眼睛，看见窗外一轮绯红的满月。</p></main>',
+    );
+    expect(qdBody, contains('周明瑞缓缓睁开眼睛'));
+
+    expect(
+      RankCrawlerMobileService.classifyComment('最不拖沓，最不敷衍，五星好书！', rating: 10.0),
+      'positive',
+    );
+    final expTxt = RankCrawlerMobileService.buildExportText(
+      title: '测试书',
+      author: '测试作者',
+      category: '玄幻',
+      bookUrl: 'https://fanqienovel.com/page/999',
+      chapters: const [
+        MobileChapterSample(chapterNum: 1, title: '第一章 开端', content: '正文第一段。\n\n正文第二段。', charCount: 12),
+      ],
+      reviews: const [
+        MobileBookReview(
+          reviewId: 'r1',
+          author: '书友甲',
+          rating: 10.0,
+          likes: 88,
+          sentiment: 'positive',
+          content: '开篇精彩，最不水字数！',
+          createdAt: '',
+        ),
+      ],
+      includeReviews: true,
+    );
+    expect(expTxt, contains('【读者书评与口碑精选】'));
+    expect(expTxt, contains('书友甲'));
+    expect(expTxt, contains('第一章 开端'));
+  });
+
+  testWidgets('Phone DiscoveryHub uses single-row top bar and pushes full-screen detail page', (tester) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    await tester.runAsync(() async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.lightTheme(),
+          home: Scaffold(
+            body: DiscoveryHubScreen(
+              initialTab: 4,
+              onProjectCreated: (_) {},
+            ),
+          ),
+        ),
+      );
+      await Future.delayed(const Duration(milliseconds: 200));
+    });
+    for (int i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+      if (find.text('《人在诡异，靠第四天灾登顶至高》').evaluate().isNotEmpty) break;
+      await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 60)));
+    }
+    await tester.pumpAndSettle();
+
+    expect(find.byIcon(Icons.more_vert), findsOneWidget);
+    expect(find.text('《人在诡异，靠第四天灾登顶至高》'), findsOneWidget);
+    await tester.tap(find.text('《人在诡异，靠第四天灾登顶至高》'));
+    await tester.pumpAndSettle();
+
+    // Small screen must push a full-screen page with AppBar instead of Dialog
+    expect(find.byType(Dialog), findsNothing);
+    expect(find.byType(AppBar), findsOneWidget);
+    expect(find.text('读者真实书评与差评速览'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  test('LocalDesktopBridgeServer serves offline Desktop APIs against shared SQLite', () async {
+    await HttpOverrides.runWithHttpOverrides(() async {
+      final baseUrl = await LocalDesktopBridgeServer.instance.ensureStarted();
+      final client = HttpClient();
+      try {
+        Future<(int, dynamic)> reqJson(String method, String path, {Map<String, dynamic>? body}) async {
+          final uri = Uri.parse(baseUrl).resolve(path);
+          final req = await client.openUrl(method, uri);
+          if (body != null) {
+            req.headers.contentType = ContentType.json;
+            req.add(utf8.encode(jsonEncode(body)));
+          }
+          final res = await req.close();
+          final txt = await utf8.decoder.bind(res).join();
+          return (res.statusCode, txt.isNotEmpty ? jsonDecode(txt) : null);
+        }
+
+        // 1. Settings GET/PUT
+        final (s1, settings) = await reqJson('GET', '/api/settings');
+        expect(s1, 200);
+        expect(settings, isA<Map>());
+
+        // 2. Projects POST -> GET -> chapters POST -> PUT -> versions GET
+        final (s2, created) = await reqJson('POST', '/api/projects', body: {
+          'title': '离线桥接测试书',
+          'genre': '玄幻',
+          'logline': '本地离线测试',
+          'outline_style': 'chronicle',
+        });
+        expect(s2, 200);
+        final pid = (created as Map)['id'] as int;
+        expect(pid, greaterThan(0));
+
+        final (s3, ch) = await reqJson('POST', '/api/projects/$pid/chapters', body: {
+          'chapter_num': 1,
+          'title': '第一章 测试',
+          'outline': '测试章纲',
+          'content': '刀光一闪，他推开木门。',
+        });
+        expect(s3, 200);
+        final cid = (ch as Map)['id'] as int;
+
+        final (s4, updatedCh) = await reqJson('PUT', '/api/projects/$pid/chapters/$cid', body: {
+          'content': '刀光一闪，他推开木门，雨水顺着檐角滴落。',
+        });
+        expect(s4, 200);
+        expect((updatedCh as Map)['word_count'], greaterThan(10));
+
+        final (s5, versions) = await reqJson('GET', '/api/projects/$pid/chapters/$cid/versions');
+        expect(s5, 200);
+        expect((versions as List).length, greaterThanOrEqualTo(1));
+
+        // 3. Trends presets / categories / lists & Writer de-ai check & Tasks
+        final (s6, cats) = await reqJson('GET', '/api/trends/categories');
+        expect(s6, 200);
+        expect(((cats as Map)['qidian_boards'] as List).length, greaterThanOrEqualTo(12));
+        expect(cats['fanqie_groups'], isNotEmpty);
+
+        final (s7, deAi) = await reqJson('POST', '/api/writer/de-ai-check', body: {
+          'text': '他缓缓抬起头，嘴角微微上扬，心中暗想此事不简单。',
+        });
+        expect(s7, 200);
+        expect((deAi as Map)['total_hit_count'], greaterThanOrEqualTo(2));
+
+        final (s8, tasks) = await reqJson('GET', '/api/tasks');
+        expect(s8, 200);
+        expect(tasks, isA<List>());
+      } finally {
+        client.close(force: true);
+        await LocalDesktopBridgeServer.instance.stop();
+      }
+    }, _DirectHttpOverrides());
+  });
+
+  testWidgets('Large screen routes to DesktopWebViewShell while phone keeps native Flutter NavigationBar', (tester) async {
+    // 1. Large screen (>= 840dp) with desktop WebView mode enabled -> DesktopWebViewShell
+    tester.view.physicalSize = const Size(1280, 850);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    await tester.runAsync(() async {
+      await tester.pumpWidget(const MoshuWriterApp(useDesktopWebViewOnLargeScreen: true));
+      await Future.delayed(const Duration(milliseconds: 180));
+    });
+    await tester.pumpAndSettle();
+    expect(find.byType(DesktopWebViewShell), findsOneWidget);
+    expect(find.byType(NavigationRail), findsNothing);
+    expect(tester.takeException(), isNull);
+
+    // 2. Small screen (< 840dp) -> native phone NavigationBar even with flag enabled
+    tester.view.physicalSize = const Size(360, 780);
+    await tester.runAsync(() async {
+      await tester.pumpWidget(const MoshuWriterApp(useDesktopWebViewOnLargeScreen: true));
+      await Future.delayed(const Duration(milliseconds: 120));
+    });
+    await tester.pumpAndSettle();
+    expect(find.byType(DesktopWebViewShell), findsNothing);
+    expect(find.byType(NavigationBar), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    await tester.runAsync(() => LocalDesktopBridgeServer.instance.stop());
+  });
+
+  testWidgets('Phone Editorial UI uses shallow full-screen pages for Settings, Project Create & RAG Chunks', (tester) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    await tester.runAsync(() async {
+      await tester.pumpWidget(const MoshuWriterApp(useDesktopWebViewOnLargeScreen: false));
+      await Future.delayed(const Duration(milliseconds: 120));
+    });
+    await tester.pumpAndSettle();
+
+    // 1. Project Bookshelf -> 「新建」Sheet -> Quick Create pushes full-screen page (no cramped AlertDialog on phone)
+    await tester.runAsync(() async {
+      await tester.tap(find.text('项目库').last);
+      await Future.delayed(const Duration(milliseconds: 120));
+    });
+    await tester.pumpAndSettle();
+    if (find.byIcon(Icons.arrow_back_rounded).evaluate().isNotEmpty) {
+      await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+      await tester.pumpAndSettle();
+    }
+    expect(find.text('我的作品'), findsOneWidget);
+    await tester.tap(find.text('新建').first);
+    await tester.pumpAndSettle();
+    expect(find.text('快速立项新小说'), findsOneWidget);
+    await tester.tap(find.text('快速立项新小说'));
+    await tester.pumpAndSettle();
+    expect(find.byType(Dialog), findsNothing);
+    expect(find.text('作品基础设定'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    // 2. Settings Hub -> AI Model Routing pushes dedicated 2nd-level page
+    await tester.runAsync(() async {
+      await tester.tap(find.text('设置').last);
+      await Future.delayed(const Duration(milliseconds: 120));
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('AI 模型路由（T2 / T1 / T3）'), findsOneWidget);
+    await tester.tap(find.text('AI 模型路由（T2 / T1 / T3）'));
+    await tester.pumpAndSettle();
+    expect(find.text('AI 模型路由配置'), findsOneWidget);
+    expect(find.text('一键校验全部挡位连通性'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    // 3. Discovery Hub -> RAG Library opens full-screen chunks browser page
+    await tester.runAsync(() async {
+      await tester.tap(find.text('拆书库').last);
+      await Future.delayed(const Duration(milliseconds: 150));
+    });
+    await tester.pumpAndSettle();
+    final ragTab = find.textContaining('参考书库 (').first;
+    await tester.ensureVisible(ragTab);
+    await tester.pumpAndSettle();
+    await tester.runAsync(() async {
+      await tester.tap(ragTab);
+      await Future.delayed(const Duration(milliseconds: 120));
+    });
+    await tester.pumpAndSettle();
+    if (find.text('浏览切片').evaluate().isNotEmpty) {
+      await tester.runAsync(() async {
+        await tester.tap(find.text('浏览切片').first);
+        await Future.delayed(const Duration(milliseconds: 120));
+      });
+      await tester.pumpAndSettle();
+      expect(find.byType(Dialog), findsNothing);
+      expect(find.byType(AppBar), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+    }
+    await tester.pump(const Duration(seconds: 11));
+  });
+
+  test('Mobile findExistingBookReport matches cross-board and local_rag without cross-platform collision', () async {
+    final db = LocalDbService.instance;
+    await db.upsertBookReportsFromCloud([
+      {
+        'book_key': 'qidian:qd_9988',
+        'platform': 'qidian',
+        'book_id': 'qd_9988',
+        'title': '长生问道',
+        'author': '青衫客',
+        'chapters_analyzed': 4,
+        'source_mode': 'online_free_chapters',
+        'report_json': '{"summary_verdict":"稳健布局"}',
+        'status': 'done',
+      },
+    ]);
+
+    final samePlatByTitle = await db.findExistingBookReport(
+      platform: 'qidian',
+      bookId: '',
+      title: '《长生问道》',
+      author: '青衫客',
+    );
+    expect(samePlatByTitle, isNotNull);
+    expect(samePlatByTitle!.chaptersAnalyzed, 4);
+
+    final selfImported = await db.findExistingBookReport(
+      platform: 'local_rag',
+      bookId: '7',
+      title: '长生问道',
+      author: '',
+    );
+    expect(selfImported, isNotNull);
+    expect(selfImported!.bookKey, 'qidian:qd_9988');
+
+    final crossPlatform = await db.findExistingBookReport(
+      platform: 'fanqie',
+      bookId: 'fq_1122',
+      title: '长生问道',
+      author: '另一人',
+    );
+    expect(crossPlatform, isNull);
+  });
+
+  test('Android drought square live schema, Qidian WOFF/CSS/entity/tag/latestChapter & search meta parity', () {
+    // 1. Live Fanqie drought square nested `topic_desc` + `review_feature` schema
+    final liveDrought = jsonEncode({
+      'data': {
+        'cell_view': {
+          'topic_data': [
+            {
+              'title': '私藏虐文，虐到不敢看第二遍',
+              'topic_data': {'topic_id': '6922700425972105742'},
+              'topic_desc': {
+                'topic_id': '6922700425972105742',
+                'topic_title': '私藏虐文，虐到不敢看第二遍',
+                'pure_content': '点进来的都不会失望，留下你的书单大家相互安利种草',
+                'comment_count': 4190,
+                'with_book_count': 4009,
+                'read_book_count': 727307,
+                'gender': 0,
+                'hot_book_ids': ['7001', '7002'],
+                'server_topic_tags': ['虐文', '情感'],
+                'review_feature': {
+                  'salvation_count_7d': 566,
+                  'show_pv_1d': 1513,
+                  'show_pv_7d': 11352,
+                  'show_pv_14d': 26367,
+                  'retain_1day_rate_for_supress_unlimited_booklist': 0.0667,
+                  'topic_gender': '女生向',
+                },
+              },
+            },
+          ],
+        },
+      },
+    });
+    final parsedTopics = MobileIntelLogService.parseDroughtSquareJson(liveDrought);
+    expect(parsedTopics.length, 1);
+    expect(parsedTopics.first['saved_count'], 727307);
+    expect(parsedTopics.first['post_count'], 4190);
+    expect(parsedTopics.first['description'], contains('点进来的都不会失望'));
+    final extra = jsonDecode(parsedTopics.first['extra_metrics_json'] as String) as Map<String, dynamic>;
+    expect(extra['topic_gender'], '女频');
+    expect(extra['salvation_count_7d'], 566);
+    expect(extra['server_topic_tags'], ['虐文', '情感']);
+
+    // 2. Pure-Dart WOFF 1.0 decoder + Qidian `@font-face` & `&#183;` cleanup
+    final postBuf = ByteData(42)
+      ..setUint32(0, 0x00020000, Endian.big)
+      ..setUint16(32, 4, Endian.big)
+      ..setUint16(34, 0, Endian.big)
+      ..setUint16(36, 24, Endian.big) // five
+      ..setUint16(38, 21, Endian.big) // two
+      ..setUint16(40, 27, Endian.big); // eight
+    final cmapBuf = ByteData(40)
+      ..setUint16(0, 0, Endian.big)
+      ..setUint16(2, 1, Endian.big)
+      ..setUint16(4, 3, Endian.big)
+      ..setUint16(6, 10, Endian.big)
+      ..setUint32(8, 12, Endian.big)
+      ..setUint16(12, 12, Endian.big)
+      ..setUint32(16, 28, Endian.big)
+      ..setUint32(24, 1, Endian.big)
+      ..setUint32(28, 100001, Endian.big)
+      ..setUint32(32, 100003, Endian.big)
+      ..setUint32(36, 1, Endian.big);
+    final postBytes = postBuf.buffer.asUint8List();
+    final cmapBytes = cmapBuf.buffer.asUint8List();
+    final cCmap = Uint8List.fromList(const ZLibEncoder().encode(cmapBytes));
+    final cPost = Uint8List.fromList(const ZLibEncoder().encode(postBytes));
+    final offCmap = 44 + 40;
+    final offPost = offCmap + cCmap.length;
+    final totalLen = offPost + cPost.length;
+    final woffHdr = ByteData(44)
+      ..setUint8(0, 'w'.codeUnitAt(0))
+      ..setUint8(1, 'O'.codeUnitAt(0))
+      ..setUint8(2, 'F'.codeUnitAt(0))
+      ..setUint8(3, 'F'.codeUnitAt(0))
+      ..setUint32(4, 0x00010000, Endian.big)
+      ..setUint32(8, totalLen, Endian.big)
+      ..setUint16(12, 2, Endian.big);
+    ByteData makeDir(String tag, int off, int clen, int olen) {
+      return ByteData(20)
+        ..setUint8(0, tag.codeUnitAt(0))
+        ..setUint8(1, tag.codeUnitAt(1))
+        ..setUint8(2, tag.codeUnitAt(2))
+        ..setUint8(3, tag.codeUnitAt(3))
+        ..setUint32(4, off, Endian.big)
+        ..setUint32(8, clen, Endian.big)
+        ..setUint32(12, olen, Endian.big);
+    }
+
+    final woffBytes = <int>[
+      ...woffHdr.buffer.asUint8List(),
+      ...makeDir('cmap', offCmap, cCmap.length, cmapBytes.length).buffer.asUint8List(),
+      ...makeDir('post', offPost, cPost.length, postBytes.length).buffer.asUint8List(),
+      ...cCmap,
+      ...cPost,
+    ];
+    final fmap = RankCrawlerMobileService.parseQidianWoffOrTtfDigitMap(woffBytes);
+    expect(fmap, {100001: '5', 100002: '2', 100003: '8'});
+
+    const qdHtml = '''
+      <ul><li data-bid="1049898328">
+        <div class="book-mid-info">
+          <h2><a href="//www.qidian.com/book/1049898328/">请勿高考时渡劫</a></h2>
+          <p class="author"><a class="name">最白的乌鸦</a><a>都市</a><span>连载</span></p>
+          <p class="intro">妖魔鬼怪与修士藏在现代社会。</p>
+          <p class="update">最新更新 第三百零三章 布偶熊 &#183; 33分钟前</p>
+        </div>
+        <div class="total">
+          <p><style>@font-face{font-family:tIFGmDHj;src:url('https://qdfepccdn.qidian.com/gtimg/qd_anti_spider/tIFGmDHj.woff');}</style><span>&#100001;&#100002;&#100003;</span>月票</p>
+        </div>
+      </li></ul>
+    ''';
+    final decodedQd = RankCrawlerMobileService.applyQidianFontMapToHtml(qdHtml, fmap);
+    final qdItems = RankCrawlerMobileService.parseQidianRankHtml(decodedQd, topN: 5);
+    expect(qdItems.length, 1);
+    expect(qdItems.first['stats_text'], contains('528月票'));
+    expect(qdItems.first['stats_text'], isNot(contains('@font-face')));
+    expect(qdItems.first['stats_text'], isNot(contains('&#183;')));
+    expect(qdItems.first['stats_text'], contains('· 33分钟前'));
+
+    // 3. Qidian detail strips `·` separator tag & avoids TOC `欢迎收藏`
+    const qdDetailHtml = '''
+      <div class="book-attribute"><span>连载</span><span>·</span><span>签约</span><span>VIP</span><a>都市</a></div>
+      <div class="update"><a class="blue" href="/chapter/1049898328/999/">第三百零三章 布偶熊</a></div>
+      <div class="volume"><a href="/chapter/1049898328/1/">欢迎收藏</a></div>
+      <div id="book-intro-detail">妖魔鬼怪与修士藏在现代社会。</div>
+    ''';
+    final det = RankCrawlerMobileService.parseBookDetailHtml(qdDetailHtml, 'qidian');
+    expect((det['tags'] as List), isNot(contains('·')));
+    expect((det['tags'] as List), containsAll(['连载', '签约', 'VIP', '都市']));
+    expect(det['latest_chapter'], '第三百零三章 布偶熊');
+
+    // 4. Qidian 6 filter groups (21 categories) & 8 sorts parity + balanced DOM parsing + Fanqie multi-line synopsis
+    final qdMeta = RankCrawlerMobileService.parseQidianSearchMeta('', 'https://www.qidian.com/so/%E5%85%A8%E6%B0%91.html');
+    final qdGroups = (qdMeta['groups'] as List).cast<Map<String, dynamic>>();
+    final qdGroupLabels = qdGroups.map((g) => g['label']).toList();
+    expect(qdGroupLabels, ['分类', '状态', '属性', '字数', '品质', '更新时间']);
+    expect((qdGroups.first['options'] as List).length, 21);
+    final qdSorts = (qdMeta['sorts'] as List).cast<Map<String, dynamic>>();
+    final qdSortLabels = qdSorts.map((s) => s['label']).toList();
+    expect(qdSortLabels, ['搜索相关性', '更新时间', '总收藏', '总字数', '周推荐票', '月推荐票', '总推荐票', '月票']);
+
+    // Verify nested DOM `.work-filter` with inner <ul><li> is not prematurely truncated and `javascript:` falls back safely
+    const qdNestedFilterHtml = '''
+      <div class="select-list">
+        <div class="work-filter">
+          <h4>状态</h4>
+          <ul class="row-list">
+            <li><a href="javascript:" class="act">连载</a></li>
+            <li><a href="/so/%E9%AB%98%E6%AD%A6.html?action=1">完本</a></li>
+          </ul>
+        </div>
+      </div>
+    ''';
+    final qdDomMeta = RankCrawlerMobileService.parseQidianSearchMeta(
+      qdNestedFilterHtml,
+      'https://www.qidian.com/so/%E9%AB%98%E6%AD%A6.html',
+    );
+    final domGroups = (qdDomMeta['groups'] as List).cast<Map<String, dynamic>>();
+    expect(domGroups.length, 6);
+    final statusGrp = domGroups.firstWhere((g) => g['label'] == '状态');
+    final statusOpts = (statusGrp['options'] as List).cast<Map<String, dynamic>>();
+    expect(statusOpts.map((o) => o['label']).toList(), ['连载', '完本']);
+    expect(statusOpts[1]['url'], 'https://www.qidian.com/so/%E9%AB%98%E6%AD%A6.html?action=1');
+
+    // Verify Fanqie search JSON preserves multi-paragraph `\n` breaks
+    final fqMultiLineJson = jsonEncode({
+      'data': {
+        'total_count': 1,
+        'search_book_data_list': [
+          {
+            'book_id': '7111322661631822859',
+            'book_name': '高武：我成为了全系武者',
+            'author': '飞儿捉泥鳅',
+            'category': '都市高武,系统',
+            'abstract': '第一段简介。\n第二段简介。\n\n第三段简介。',
+            'creation_status': '0',
+            'word_count': '2608719',
+            'read_count': '52622',
+          }
+        ],
+      }
+    });
+    final fqParsed = RankCrawlerMobileService.parseFanqieSearchApiJson(fqMultiLineJson, topN: 10);
+    expect(fqParsed.items.length, 1);
+    expect(fqParsed.items.first['synopsis'], '第一段简介。\n第二段简介。\n第三段简介。');
+
+    // Verify authoritative plain-text hydration ALWAYS overwrites rank-font-mangled search titles/synopses (no PUA runes left)
+    final mangledItem = <String, dynamic>{
+      'book_id': '7123456789012345678',
+      'title': '理武：像M武明学着t亿vv',
+      'author': '魔走',
+      'synopsis': '【越就T就精彩，豪5之叫花那】源M复苏，文八外报萧凡友更受原线f城意口，字数很长但不含PUA码位。',
+      'cover_url': '',
+    };
+    RankCrawlerMobileService.applyFanqiePlainMeta(mangledItem, {
+      'title': '高武：所有武学我都会亿点点',
+      'author': '真实作者',
+      'synopsis': '第一段完整简介。\n第二段完整简介。',
+      'cover_url': 'https://p3-reading-sign.fqnovelpic.com/test.jpg',
+    });
+    expect(mangledItem['title'], '高武：所有武学我都会亿点点');
+    expect(mangledItem['author'], '真实作者');
+    expect(mangledItem['synopsis'], '第一段完整简介。\n第二段完整简介。');
+
+    final fqMeta = RankCrawlerMobileService.buildFanqieSearchMeta('https://fanqienovel.com/search/%E5%85%A8%E6%B0%91?fq_sort=%E6%9C%80%E7%83%AD');
+    expect(fqMeta['platform'], 'fanqie');
+    expect((fqMeta['groups'] as List).length, 3);
+    expect(
+      RankCrawlerMobileService.stripFanqieSeoPrefix(
+        '番茄小说提供全民神祇，开局SSS级天赋完整版在线免费阅读，精彩小说尽在番茄小说网。【全民神祇】杨凡觉醒SSS级天赋。',
+      ),
+      '【全民神祇】杨凡觉醒SSS级天赋。',
+    );
+  });
+
+  test('Mobile anti-risk guards: 7-day SQLite plain cache, 24 RPM host rate limit & 10-min risk circuit breaker', () async {
+    final db = LocalDbService.instance;
+    final crawler = RankCrawlerMobileService.instance;
+    crawler.resetRateAndRiskGuardsForTest();
+
+    // 1. 7-day SQLite plain cache round-trip & expiry filter
+    await db.saveFanqiePlainCache({
+      '7111322661631822859': {
+        'title': '高武：我成为了全系武者',
+        'author': '飞儿捉泥鳅',
+        'category': '都市高武',
+        'synopsis': '第一段简介。\n第二段简介。',
+        'cover_url': 'https://p3-reading-sign.fqnovelpic.com/demo.jpg',
+        'tags': ['已完结', '都市高武'],
+        'word_count': '260.9万字',
+      },
+    });
+    final loaded = await db.loadFanqiePlainCache(['7111322661631822859'], maxAgeDays: 7);
+    expect(loaded['7111322661631822859']?['title'], '高武：我成为了全系武者');
+    expect(loaded['7111322661631822859']?['synopsis'], '第一段简介。\n第二段简介。');
+    expect(loaded['7111322661631822859']?['tags'], ['已完结', '都市高武']);
+
+    // 2. Per-host sliding-window rate limiter blocks calls above RPM ceiling
+    for (int i = 0; i < 3; i++) {
+      expect(crawler.tryAcquireRateSlot('https://fanqienovel.com/page/$i', rpm: 3), isTrue);
+    }
+    expect(crawler.tryAcquireRateSlot('https://fanqienovel.com/page/99', rpm: 3), isFalse);
+    // Different host remains unaffected
+    expect(crawler.tryAcquireRateSlot('https://www.qidian.com/book/1/', rpm: 3), isTrue);
+
+    // 3. Risk response detector & circuit-breaker cooldown short-circuits detail fetches
+    expect(RankCrawlerMobileService.isFanqieRiskResponse(403, 'Forbidden'), isTrue);
+    expect(RankCrawlerMobileService.isFanqieRiskResponse(429, 'Too Many Requests'), isTrue);
+    expect(RankCrawlerMobileService.isFanqieRiskResponse(200, '<html>请完成安全验证 verifycenter</html>'), isTrue);
+    expect(
+      RankCrawlerMobileService.isFanqieRiskResponse(
+        200,
+        '<html><body>${'<div class="page-abstract-content">正常简介</div>' * 40}</body></html>',
+      ),
+      isFalse,
+    );
+
+    crawler.triggerFanqieRiskCooldown(minutes: 10, reason: '测试风控冷却');
+    expect(crawler.isFanqieRiskCoolingDown(), isTrue);
+    expect(crawler.fanqieRiskCooldownRemainingSec(), greaterThan(500));
+
+    // Uncached Fanqie detail immediately returns risk_blocked without network/WebView
+    final blocked = await crawler.fetchBookDetail(platform: 'fanqie', bookId: '9999999999999999999');
+    expect(blocked['risk_blocked'], isTrue);
+    expect((blocked['notice'] ?? '').toString(), contains('冷却'));
+
+    crawler.resetRateAndRiskGuardsForTest();
+  });
+}

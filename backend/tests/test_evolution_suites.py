@@ -1,0 +1,1880 @@
+"""Offline unit tests for Evolution 2.0 / 3.0 / 4.0 backend pillars."""
+
+import json
+import unittest
+from pathlib import Path
+
+from _test_helpers import IsolatedDbTestCase, config, database  # noqa: E402
+from app.services.memory_service import select_relevant_markdown_sections  # noqa: E402
+from app.services.rag_service import analyze_chunk_local, tokenize_zh  # noqa: E402
+
+
+class TestEvolution2Stages2To4(IsolatedDbTestCase):
+    db_filename = "test_evo2.db"
+
+    def test_4tier_surgical_diff_locator(self):
+        from app.services.agent_pipeline import locate_excerpt_span
+
+        text = (
+            "林寒将灵石放在案上。\n\n"
+            "执事冷笑道：“区区外门杂役，也敢来内堂换功法？”\n\n"
+            "周围几名弟子纷纷嗤笑，空气仿佛凝固了一般。"
+        )
+        r1 = locate_excerpt_span(text, "执事冷笑道：“区区外门杂役，也敢来内堂换功法？”")
+        self.assertIsNotNone(r1)
+        self.assertEqual(r1[2], "exact")
+
+        r2 = locate_excerpt_span(text, '执事冷笑道: "区区外门杂役, 也敢来内堂换功法?"')
+        self.assertIsNotNone(r2)
+        self.assertEqual(r2[2], "normalized")
+
+        r3 = locate_excerpt_span(text, "执事冷笑道：“区区外门杂役，居然也敢来内堂换功法？”")
+        self.assertIsNotNone(r3)
+        self.assertEqual(r3[2], "anchor")
+
+        r4 = locate_excerpt_span(text, "周围好几名弟子纷纷发出嗤笑，四周空气仿佛凝固了一样。")
+        self.assertIsNotNone(r4)
+        self.assertEqual(r4[2], "fuzzy")
+
+    def test_permanent_foreshadows_and_benchmark_exemplars(self):
+        from app.services.memory_service import collect_permanent_foreshadows, load_benchmark_exemplars
+
+        now = "2026-12-15T00:00:00"
+        with database.db_session() as conn:
+            cur = conn.execute(
+                "INSERT INTO projects (title, created_at, updated_at) VALUES (?, ?, ?)",
+                ("长线伏笔测试书", now, now),
+            )
+            pid = cur.lastrowid
+            conn.execute(
+                """
+                INSERT INTO entities (project_id, name, category, status, description, last_updated_chapter, effective_chapter, updated_at)
+                VALUES (?, '残缺铜镜', '伏笔', '未回收', '第2章捡到的神秘青铜镜', 2, 2, ?)
+                """,
+                (pid, now),
+            )
+            # Insert 6 rolled-up volumes so volume 1 ages out of the recent-4 L2 window
+            for idx in range(1, 7):
+                conn.execute(
+                    """
+                    INSERT INTO volume_memories (project_id, volume_index, chapter_start, chapter_end, summary, open_foreshadows, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (pid, idx, (idx - 1) * 10 + 1, idx * 10, f"第{idx}卷摘要", f"早期黑袍人密谋#{idx}" if idx == 1 else "", now),
+                )
+            vol_rows = conn.execute(
+                "SELECT volume_index, chapter_start, chapter_end, summary, open_foreshadows FROM volume_memories WHERE project_id = ? ORDER BY chapter_start ASC",
+                (pid,),
+            ).fetchall()
+            fs_text = collect_permanent_foreshadows(conn, pid, vol_rows=vol_rows, current_ch_num=65)
+
+            self.assertIn("残缺铜镜", fs_text)
+            self.assertIn("早期黑袍人密谋#1", fs_text)
+
+            # Test benchmark exemplars scene prioritization
+            rcur = conn.execute(
+                "INSERT INTO book_deconstruct_reports (book_key, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                ("demo_key", "爆款对标", now, now),
+            )
+            rid = rcur.lastrowid
+            conn.execute(
+                """
+                INSERT INTO deconstruct_exemplars (report_id, book_title, chapter_num, scene_type, pattern_tag, technique_note, excerpt, created_at)
+                VALUES (?, '爆款对标', 1, 'dialogue', '势利眼打脸', '短句交锋', '对话高光原文', ?),
+                       (?, '爆款对标', 3, 'battle', '以弱搏强', '动作白描', '战斗高光原文', ?)
+                """,
+                (rid, now, rid, now),
+            )
+
+        battle_ex = load_benchmark_exemplars(rid, scene_type="battle", limit=1)
+        self.assertEqual(len(battle_ex), 1)
+        self.assertIn("战斗高光原文", battle_ex[0]["content"])
+
+    def test_isolated_benchmark_dna_slot_replacement_and_rag3_patterns(self):
+        from app.routers.trends import _replace_or_append_benchmark_slot
+        from app.services.rag_service import detect_structural_patterns
+
+        orig = "作者原本文风：冷峻白描，短句有力。"
+        s1 = _replace_or_append_benchmark_slot(orig, "对标书A节奏DNA")
+        s2 = _replace_or_append_benchmark_slot(s1, "对标书B节奏DNA")
+        self.assertIn("作者原本文风", s2)
+        self.assertNotIn("对标书A节奏DNA", s2)
+        self.assertIn("对标书B节奏DNA", s2)
+        self.assertEqual(s2.count("BENCHMARK_DNA_START"), 1)
+
+        patterns = detect_structural_patterns("众人一脸轻视嘲讽他废物，岂料他早有准备掏出底牌完成反杀。")
+        self.assertIn("势利眼打脸", patterns)
+        self.assertIn("信息差反杀", patterns)
+
+    def test_llm_usage_observability_summary(self):
+        from app.services.llm_service import _record_llm_usage, clear_llm_metrics, get_llm_metrics_summary
+
+        _record_llm_usage(tier="writer", model="deepseek-chat", call_type="stream", latency_ms=1200, prompt_tokens=2000, completion_tokens=500, cached_tokens=1500, ok=True)
+        _record_llm_usage(tier="architect", model="deepseek-reasoner", call_type="json", latency_ms=2800, prompt_tokens=1000, completion_tokens=300, cached_tokens=0, ok=True)
+        summary = get_llm_metrics_summary(limit=50)
+        self.assertEqual(summary["total_calls"], 2)
+        self.assertEqual(summary["total_prompt_tokens"], 3000)
+        self.assertEqual(summary["total_cached_tokens"], 1500)
+        self.assertAlmostEqual(summary["cache_hit_ratio"], 0.5, places=3)
+        self.assertEqual(clear_llm_metrics(), 2)
+        self.assertEqual(get_llm_metrics_summary(limit=50)["total_calls"], 0)
+
+    def test_rank_crawler_cookie_cache_lifecycle(self):
+        from app.services.rank_crawler_service import (
+            _clear_cached_cookie,
+            _get_cached_cookie,
+            _set_cached_cookie,
+        )
+
+        qd_url = "https://www.qidian.com/rank/yuepiao/"
+        qd_other = "https://www.qidian.com/rank/hotsales/"
+        _clear_cached_cookie(qd_url)
+        self.assertEqual(_get_cached_cookie(qd_url), "")
+
+        _set_cached_cookie(qd_url, "_csrfToken=abc123; acw_sc__v2=xyz789")
+        # Same domain shares harvested WAF cookies across all Qidian rank boards
+        self.assertEqual(_get_cached_cookie(qd_other), "_csrfToken=abc123; acw_sc__v2=xyz789")
+
+        _clear_cached_cookie(qd_url)
+        self.assertEqual(_get_cached_cookie(qd_other), "")
+
+    def test_parse_book_detail_html_qidian_and_fanqie(self):
+        from app.services.rank_crawler_service import parse_book_detail_html
+
+        qd_html = """
+        <html><body>
+          <div class="book-info">
+            <h1><a class="writer">季越人</a></h1>
+            <p class="tag"><span class="blue">连载</span><a href="#">仙侠</a><a href="#">古典仙侠</a></p>
+            <p class="count"><em>268.5</em><cite>万字</cite></p>
+          </div>
+          <div class="book-intro">
+            <p id="book-intro-detail">陆江仙熬夜猝死，残魂却附在了一面满是裂痕的青灰色铜镜上，飘落到了浩瀚无垠的修仙世界。<br/>凶险难测的大黎山，眉尺河旁小小的村落，一个小家族就此开启问道长生之路。</p>
+          </div>
+          <div class="detail"><div class="cf"><a class="blue">第一千六百七十二章 群佳</a></div></div>
+        </body></html>
+        """
+        qd = parse_book_detail_html(qd_html, "qidian")
+        self.assertIn("一个小家族就此开启问道长生之路", qd["synopsis"])
+        self.assertEqual(qd["status"], "连载")
+        self.assertEqual(qd["word_count"], "268.5万字")
+        self.assertIn("仙侠", qd["tags"])
+        self.assertIn("群佳", qd["latest_chapter"])
+
+        fq_html = """
+        <html><body>
+          <div class="info-label"><span>连载中</span><span>东方仙侠</span><span>无敌流</span></div>
+          <div class="info-count-word">152.3万字</div>
+          <div class="page-abstract-content"><p>少年从山村走出，手握残剑斩破苍穹。</p><p>一步一重天，终成万古剑帝。</p></div>
+          <div class="info-last"><a href="#">第412章 剑开天门</a></div>
+        </body></html>
+        """
+        fq = parse_book_detail_html(fq_html, "fanqie")
+        self.assertIn("终成万古剑帝", fq["synopsis"])
+        self.assertEqual(fq["status"], "连载中")
+        self.assertEqual(fq["word_count"], "152.3万字")
+        self.assertIn("无敌流", fq["tags"])
+        self.assertIn("剑开天门", fq["latest_chapter"])
+
+    def test_fanqie_json_preserves_full_synopsis_and_detail_json(self):
+        from app.services.rank_crawler_service import parse_fanqie_rank_html
+
+        long_abstract = "这是番茄榜单 JSON 里的超长完整简介内容，" * 18 + "结局反转极具期待感。"
+        html = (
+            '<html><body><script>window.__INITIAL_STATE__ = '
+            + json.dumps(
+                {
+                    "rankList": [
+                        {
+                            "bookId": "7123456789",
+                            "bookName": "测试爆款长简介",
+                            "author": "测试作者",
+                            "category": "东方仙侠",
+                            "abstract": long_abstract,
+                            "wordNumber": "188.5万",
+                            "readCount": "52.3万",
+                            "creationStatus": 1,
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+            + ";</script></body></html>"
+        )
+        items = parse_fanqie_rank_html(html, top_n=10)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["synopsis"], long_abstract)
+        self.assertGreater(len(items[0]["synopsis"]), 300)
+        dj = json.loads(items[0]["detail_json"])
+        self.assertTrue(dj["detail_enriched"])
+        self.assertEqual(dj["status"], "连载中")
+        self.assertEqual(dj["word_count"], "188.5万字")
+
+
+
+class TestEvolution30Phase1And2(IsolatedDbTestCase):
+    db_filename = "test_evo30.db"
+
+    def test_structural_de_ai_check_and_scene_sampling(self):
+        from app.services.moshu_service import (
+            extract_overused_phrases_local,
+            format_scene_state_block,
+            get_scene_sampling_params,
+            run_de_ai_check,
+        )
+
+        text = (
+            "他缓缓抬起头，心中暗想这件事不简单。\n"
+            "他转过身，内心无比愤怒地看着前方。\n"
+            "他低声冷笑，冷笑一声又冷笑一声，冷笑一声不停。\n"
+            "他走上前去，感到一阵寒意涌上心头。"
+        )
+        rep = run_de_ai_check(text)
+        self.assertGreaterEqual(len(rep["psych_tell_hits"]), 2)
+        self.assertGreaterEqual(len(rep["consecutive_subject_runs"]), 1)
+        self.assertIn("style_metrics", rep)
+        self.assertIn("sentence_len_std", rep["style_metrics"])
+        self.assertTrue(len(rep["structural_warnings"]) >= 1)
+
+        overused = extract_overused_phrases_local("冷笑一声。" * 5 + "一剑斩出。" * 4 + "测试填充文字。" * 25, min_count=3)
+        self.assertTrue(any("冷笑一" in p or "一剑斩" in p for p in overused))
+
+        battle_p = get_scene_sampling_params("battle")
+        susp_p = get_scene_sampling_params("suspense")
+        self.assertGreater(battle_p["frequency_penalty"], 0.3)
+        self.assertLess(susp_p["temperature"], battle_p["temperature"])
+
+        state_blk = format_scene_state_block(
+            {
+                "location": "青云宗藏经阁二层",
+                "present_characters": ["林渊（靠窗）", "执事长老（门边）"],
+                "held_items": ["破损青铜镜"],
+                "revealed_info": ["林渊已破炼气九层"],
+            },
+            avoid_phrases=["冷笑一声"],
+        )
+        self.assertIn("青云宗藏经阁二层", state_blk)
+        self.assertIn("破损青铜镜", state_blk)
+        self.assertIn("冷笑一声", state_blk)
+
+    def test_jieba_l3_markdown_section_selection_on_continuous_chinese(self):
+        md = (
+            "## 1. 核心梗\n普通开局设定。\n\n"
+            + "## 2. 冗余章节\n" + ("无关流水账内容叙述。" * 350) + "\n\n"
+            + "## 3. 黑市拍卖行规矩\n黑市拍卖行由万宝楼掌控，入场需验血灵玉牌。"
+        )
+        # Continuous Chinese sentence with NO spaces — previously failed regex tokenization
+        selected = select_relevant_markdown_sections(
+            md,
+            query_blob="主角今夜孤身潜入黑市拍卖行准备用血灵玉牌竞拍残片",
+            max_chars=1000,
+            always_include_hints=("核心梗",),
+        )
+        self.assertIn("黑市拍卖行", selected)
+        self.assertIn("血灵玉牌", selected)
+
+    def test_temporal_snapshots_and_hub_damped_graph_rag(self):
+        from app.services.graph_service import get_chapter_subgraph
+
+        now = "2026-12-16T04:45:00"
+        with database.db_session() as conn:
+            pid = conn.execute(
+                "INSERT INTO projects (title, genre, created_at, updated_at) VALUES ('图谱30测试', '仙侠', ?, ?)",
+                (now, now),
+            ).lastrowid
+            e_hero = conn.execute(
+                "INSERT INTO entities (project_id, name, aliases, category, status, trigger_keywords, description, last_updated_chapter, effective_chapter, updated_at) "
+                "VALUES (?, '林渊', '林师弟', '角色', '筑基后期', '林渊', '第40章已成宗门真传', 40, 1, ?)",
+                (pid, now),
+            ).lastrowid
+            conn.execute(
+                "INSERT INTO entity_snapshots (project_id, entity_id, chapter_num, status, description, created_at) "
+                "VALUES (?, ?, 5, '炼气三层', '第5章刚入外门受欺压', ?)",
+                (pid, e_hero, now),
+            )
+            conn.execute(
+                "INSERT INTO entity_snapshots (project_id, entity_id, chapter_num, status, description, created_at) "
+                "VALUES (?, ?, 40, '筑基后期', '第40章已成宗门真传', ?)",
+                (pid, e_hero, now),
+            )
+            # Add 16 hub neighbors attached to hero + 2 unresolved foreshadows
+            for i in range(16):
+                nid = conn.execute(
+                    "INSERT INTO entities (project_id, name, category, status, description, effective_chapter, updated_at) "
+                    "VALUES (?, ?, '角色', '活跃', '普通路人甲', 1, ?)",
+                    (pid, f"路人{i}", now),
+                ).lastrowid
+                conn.execute(
+                    "INSERT INTO entity_relations (project_id, source_id, target_id, relation_type, description, effective_chapter, created_at) "
+                    "VALUES (?, ?, ?, '认识', '偶遇', 1, ?)",
+                    (pid, e_hero, nid, now),
+                )
+            conn.execute(
+                "INSERT INTO entities (project_id, name, category, status, description, effective_chapter, updated_at) "
+                "VALUES (?, '断剑血契', '伏笔', '未回收', '首章埋下的血色古剑秘密', 1, ?)",
+                (pid, now),
+            )
+
+        # Querying at chapter 10 must return chapter-5 snapshot, NOT chapter-40 late-game status,
+        # AND must preserve the unresolved foreshadow despite the 16-neighbor hub explosion.
+        ents_ch10, _ = get_chapter_subgraph(pid, chapter_num=10, text_blob="林渊在外门广场练剑")
+        hero_row = next((e for e in ents_ch10 if e["name"] == "林渊"), None)
+        self.assertIsNotNone(hero_row)
+        self.assertEqual(hero_row["status"], "炼气三层")
+        self.assertIn("刚入外门", hero_row["description"])
+        self.assertTrue(any(e["name"] == "断剑血契" for e in ents_ch10))
+
+        # Querying at chapter 45 should reflect the chapter-40 snapshot
+        ents_ch45, _ = get_chapter_subgraph(pid, chapter_num=45, text_blob="林渊现身宗门大殿")
+        hero_45 = next((e for e in ents_ch45 if e["name"] == "林渊"), None)
+        self.assertEqual(hero_45["status"], "筑基后期")
+
+
+
+class TestEvolution30Phase3And4(IsolatedDbTestCase):
+    db_filename = "test_evo30_p34.db"
+
+    def test_deconstruct_head_tail_sampling_exemplar_verification_and_weighted_metrics(self):
+        from app.services.trend_deconstruct_service import (
+            _merge_metrics_weighted,
+            _sample_chapter_head_tail,
+            _select_exemplar_candidate_chapters,
+            _verify_exemplar_verbatim,
+        )
+
+        # Head + tail sampling must preserve both opening hook and chapter-end cliffhanger
+        long_ch = "开篇立危：剑锋抵喉。" + ("中段过渡描写。" * 500) + "章尾大反转：血色玉牌碎裂！"
+        sampled = _sample_chapter_head_tail(long_ch, max_chars=400)
+        self.assertIn("开篇立危：剑锋抵喉", sampled)
+        self.assertIn("章尾大反转：血色玉牌碎裂", sampled)
+
+        # Stratified exemplar chapter selection spans opening + late climax chapters
+        chs = [
+            {"chapter_num": i, "title": f"第{i}章", "content": ("一剑劈碎擂台！“废物，跪下！”" * 20) if i == 12 else ("普通日常赶路。" * 20)}
+            for i in range(1, 16)
+        ]
+        picked = _select_exemplar_candidate_chapters(chs, max_count=6)
+        picked_nums = [c["chapter_num"] for c in picked]
+        self.assertIn(1, picked_nums)
+        self.assertIn(12, picked_nums)
+        self.assertIn(15, picked_nums)
+
+        # Anti-hallucination verifier snaps slightly punctuated excerpt back to exact verbatim novel prose
+        real_line = "林渊手腕一抖，断剑嗡鸣着划破夜雨，在黑衣人喉前半寸骤然停住，雨珠顺着剑脊滴落在地砖缝里。"
+        ch_list = [{"chapter_num": 3, "title": "第3章", "content": f"前文铺垫。\n{real_line}\n后文衔接。"}]
+        noisy_excerpt = "林渊手腕一抖,断剑嗡鸣着划破夜雨,在黑衣人喉前半寸骤然停住,雨珠顺着剑脊滴落在地砖缝里."
+        snapped, ch_num, ok = _verify_exemplar_verbatim(noisy_excerpt, 3, ch_list)
+        self.assertTrue(ok)
+        self.assertEqual(ch_num, 3)
+        self.assertEqual(snapped, real_line)
+
+        # Weighted metrics merge across initial + continued chapters
+        merged = _merge_metrics_weighted(
+            {"chapters_count": 3, "total_chars": 6000, "dialogue_ratio": 0.30, "avg_sentence_len": 18.0, "short_para_ratio": 0.75, "action_density": 1.0},
+            {"chapters_count": 7, "total_chars": 14000, "dialogue_ratio": 0.40, "avg_sentence_len": 16.0, "short_para_ratio": 0.85, "action_density": 2.0},
+        )
+        self.assertEqual(merged["chapters_count"], 10)
+        self.assertEqual(merged["avg_chapter_chars"], 2000)
+        self.assertAlmostEqual(merged["dialogue_ratio"], 0.37, places=2)
+
+    def test_benchmark_pacing_guide_injects_style_dna_rules(self):
+        from app.services.memory_service import load_benchmark_pacing_guide
+
+        now = "2026-12-16T05:00:00"
+        rep_json = json.dumps(
+            {
+                "metrics": {"chapters_count": 10, "avg_chapter_chars": 2600, "dialogue_ratio": 0.42, "avg_sentence_len": 16, "short_para_ratio": 0.78, "pacing_profile": "番茄式极速短段快节奏"},
+                "style_dna_rules": ["动作交锋单句不超过14字", "禁止抽象情绪直述，用器物声响承接压迫感"],
+                "reusable_formulas": ["先抑后扬信息差反杀四步法"],
+            },
+            ensure_ascii=False,
+        )
+        with database.db_session() as conn:
+            rid = conn.execute(
+                "INSERT INTO book_deconstruct_reports (book_key, platform, book_id, title, status, progress, chapters_analyzed, report_json, created_at, updated_at) "
+                "VALUES ('fanqie:888', 'fanqie', '888', '极速打脸标杆', 'done', 100, 10, ?, ?, ?)",
+                (rep_json, now, now),
+            ).lastrowid
+        guide = load_benchmark_pacing_guide(rid)
+        self.assertIn("可执行文风 DNA 硬规", guide)
+        self.assertIn("动作交锋单句不超过14字", guide)
+
+    def test_lossless_long_chapter_segmentation_and_non_overlapping_atomic_diff(self):
+        from app.services.agent_pipeline import (
+            apply_non_overlapping_surgical_patches,
+            split_chapter_for_lossless_audit,
+        )
+
+        # Long chapter (>6000 chars) splits into multiple overlapping segments without dropping the middle
+        paras = [f"第{i}段测试正文：林渊在秘境中步步为营，暗中观察四方杀机，手中残剑微微震颤。" * 3 for i in range(1, 60)]
+        long_chapter = "\n\n".join(paras)
+        segs = split_chapter_for_lossless_audit(long_chapter, max_seg_chars=3000, overlap_chars=200)
+        self.assertGreaterEqual(len(segs), 2)
+        # Middle paragraph #30 must exist in at least one segment (zero middle blind spot)
+        self.assertTrue(any("第30段测试正文" in s for s in segs))
+
+        # Non-overlapping reverse-order atomic diff rejects conflicting overlaps and keeps all valid edits intact
+        src = "第一句：他眼神微眯，指节发白。\n第二句：全场哗然，众人倒吸一口凉气。\n第三句：林渊把茶碗推远两寸。"
+        raw_patches = [
+            {"issue_type": "de_ai", "original_excerpt": "他眼神微眯，指节发白。", "revised_excerpt": "他指腹摩挲着粗糙的剑柄。", "reason": "去套壳"},
+            # Overlapping patch targeting part of first sentence -> must be safely skipped
+            {"issue_type": "de_ai", "original_excerpt": "指节发白。", "revised_excerpt": "手背青筋暴起。", "reason": "重叠冲突"},
+            {"issue_type": "de_ai", "original_excerpt": "全场哗然，众人倒吸一口凉气。", "revised_excerpt": "大堂里骤然静了一瞬，两只茶盏先后磕在桌上。", "reason": "去工具人反应"},
+        ]
+        patched, applied = apply_non_overlapping_surgical_patches(src, raw_patches)
+        self.assertEqual(len(applied), 2)
+        self.assertIn("他指腹摩挲着粗糙的剑柄。", patched)
+        self.assertIn("大堂里骤然静了一瞬", patched)
+        self.assertIn("第三句：林渊把茶碗推远两寸。", patched)
+
+    def test_rag_rrf_structural_pattern_recall(self):
+        import asyncio
+        from app.services.rag_service import ingest_novel, search_chunks
+
+        sample = (
+            "第一章 外门受辱\n"
+            "执事长老嗤笑一声，狗眼看人低地把林渊的木牌甩在地上，嘲讽道：“区区外门废物，也配进内阁？给我滚出去！”\n"
+            "林渊面色平静，缓缓从袖中取出宗主亲赐的紫金令牌。大堂里瞬间鸦雀无声，长老不敢置信，当场赔罪行礼。\n\n"
+            "第二章 闲逛集市\n"
+            "清晨阳光洒在青石板路上，林渊买了一袋灵米和两斤腊肉，慢悠悠走回山脚茅屋生火做饭。\n"
+        ).encode("utf-8")
+        res = asyncio.run(ingest_novel("结构指纹测试书", "测试作者", "struct_test.txt", sample, auto_tag=False, overwrite=True))
+        hits = asyncio.run(search_chunks(query="借势压人 势利眼打脸 亮出令牌震慑长老", book_ids=[res["id"]], top_k=3))
+        self.assertGreaterEqual(len(hits), 1)
+        self.assertIn("第一章", hits[0]["chapter_title"])
+        self.assertTrue(len(hits[0].get("structural_patterns") or []) >= 1)
+
+    def test_chapter_pattern_variants_and_wrapped_titles(self):
+        """P2-1: 章节标题变体（包裹符/纯数字编号）必须被识别，包裹符须剥除。"""
+        from app.services.rag_service import split_into_chapters
+
+        cases = {
+            "【第1章】风暴": "第1章风暴",
+            "「第5章」秘境": "第5章秘境",
+            "（第3章）开端": "第3章开端",
+            "001 序章开篇": "001 序章开篇",
+            "1. 初入江湖": "1. 初入江湖",
+            "第2章 测试": "第2章 测试",
+        }
+        for raw_title, expected in cases.items():
+            chapters = split_into_chapters(raw_title + "\n正文内容足够长的一段测试文字。")
+            self.assertTrue(chapters, f"未识别章节标题: {raw_title}")
+            self.assertEqual(chapters[0][1], expected, f"标题剥壳结果不符: {raw_title}")
+
+    def test_visual_graph_temporal_slider_and_rag_import_patterns(self):
+        from app.models import EntityCreate, EntityUpdate
+        from app.routers.projects import create_entity, get_project_graph, update_entity
+        from app.routers.rag import _import_rag_book_payload
+
+        now = "2026-12-16T05:15:00"
+        with database.db_session() as conn:
+            pid = conn.execute(
+                "INSERT INTO projects (title, genre, created_at, updated_at) VALUES ('图谱时间轴测试', '玄幻', ?, ?)",
+                (now, now),
+            ).lastrowid
+
+        ent = create_entity(
+            pid,
+            EntityCreate(
+                name="苏清雪",
+                category="角色",
+                status="外门弟子",
+                description="第1章初入宗门",
+                effective_chapter=1,
+                last_updated_chapter=1,
+            ),
+        )
+        update_entity(
+            pid,
+            ent["id"],
+            EntityUpdate(
+                status="圣女候选",
+                description="第30章觉醒冰凰血脉",
+                last_updated_chapter=30,
+            ),
+        )
+
+        # Viewing visual knowledge graph at chapter 12 must replay chapter-1 snapshot, not chapter-30 status
+        g_ch12 = get_project_graph(pid, chapter_num=12)
+        node_12 = next(n for n in g_ch12["nodes"] if n["name"] == "苏清雪")
+        self.assertEqual(node_12["status"], "外门弟子")
+        self.assertIn("初入宗门", node_12["description"])
+
+        g_ch35 = get_project_graph(pid, chapter_num=35)
+        node_35 = next(n for n in g_ch35["nodes"] if n["name"] == "苏清雪")
+        self.assertEqual(node_35["status"], "圣女候选")
+
+        # Imported RAG book chunks must retain cross-genre structural fingerprints in FTS5 meta_tokens
+        imp = _import_rag_book_payload(
+            {
+                "book": {"title": "导入指纹验证书", "author": "名家"},
+                "chunks": [
+                    {
+                        "chapter_title": "第8章 拍卖争锋",
+                        "chunk_index": 0,
+                        "content": "众人嘲讽他是个穷酸废物，岂料他早已暗中布置底牌，压轴竞拍完成反杀，全场鸦雀无声。",
+                    }
+                ],
+            }
+        )
+        with database.db_session() as conn:
+            fts_row = conn.execute(
+                "SELECT meta_tokens FROM rag_chunks_fts WHERE book_id = ?",
+                (imp["book_id"],),
+            ).fetchone()
+        self.assertIsNotNone(fts_row)
+        self.assertIn("信息差反杀", fts_row["meta_tokens"])
+
+
+
+class TestEvolution40Suite(IsolatedDbTestCase):
+    db_filename = "test_evo40.db"
+
+    def test_cors_hardening_and_redacted_settings_export(self):
+        from fastapi.testclient import TestClient
+        from app.main import app
+        from app.routers.settings import export_all_settings
+
+        with database.db_session() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('llm_api_key', 'sk-super-secret-1234')"
+            )
+
+        redacted = export_all_settings(redact_secrets=True)
+        self.assertTrue(redacted["redacted"])
+        self.assertEqual(redacted["settings"]["llm_api_key"], "***REDACTED***")
+
+        client = TestClient(app)
+        blocked = client.get("/api/settings/export", headers={"Origin": "https://evil-phishing.example.com"})
+        self.assertEqual(blocked.status_code, 403)
+        allowed = client.get("/api/health", headers={"Origin": "http://127.0.0.1:5173"})
+        self.assertEqual(allowed.status_code, 200)
+
+    def test_self_book_rag_timeline_isolation_and_context_budget_compiler(self):
+        from app.models import ChapterCreate, ProjectCreate
+        from app.routers.projects import create_chapter, create_project
+        from app.services.self_rag_service import compile_beat_context_budget, search_self_book
+
+        proj = create_project(ProjectCreate(title="自索引长篇", genre="仙侠", logline=""))
+        pid = proj["id"]
+        create_chapter(
+            pid,
+            ChapterCreate(
+                chapter_num=1,
+                title="第一章 青石当铺",
+                content="林渊在城西青石当铺立下重誓，三日内必拿回母亲留下的赤铜断簪。",
+                story_day="第一天夜",
+                story_location="城西当铺",
+            ),
+        )
+        create_chapter(
+            pid,
+            ChapterCreate(
+                chapter_num=10,
+                title="第十章 宗门大比",
+                content="林渊一剑劈碎擂台石柱，赤铜断簪竟在袖中发烫共鸣。",
+                story_day="第十五天",
+                story_location="演武场",
+            ),
+        )
+        # Writing chapter 5 must recall ch1 but NEVER leak ch10 future text
+        hits = search_self_book(pid, "赤铜断簪 青石当铺", max_chapter_num=5, top_k=5)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["chapter_num"], 1)
+        self.assertIn("赤铜断簪", hits[0]["content"])
+
+        # Context Budget Compiler deduplicates & caps total static prefix
+        compiled = compile_beat_context_budget(
+            world_bible="世界观设定" * 1500,
+            character_matrix="林渊性格冷峻" * 1500,
+            lorebook_text="- [角色] 林渊(炼气): 外门弟子\n- [伏笔] 断簪秘密(未回收): 隐藏血脉",
+            ledger_text="- [货币资产] 灵石: 500块",
+            benchmark_guide="对标标尺" * 600,
+            open_foreshadows="- 断簪秘密",
+            character_voices="- **林渊** | 口癖：价钱不对",
+            self_book_recalls=hits,
+            max_static_chars=4000,
+        )
+        total_len = sum(len(v) for v in compiled.values())
+        self.assertLessEqual(total_len, 4100)
+        self.assertIn("灵石", compiled["ledger_text"])
+        self.assertIn("价钱不对", compiled["character_voices"])
+        self.assertIn("赤铜断簪", compiled["self_recall_block"])
+
+    def test_deterministic_ledger_transactions_and_overdraft_guard(self):
+        from app.models import LedgerTransactionCreate, ProjectCreate
+        from app.routers.projects import create_ledger_transaction, create_project, list_ledger_transactions
+
+        pid = create_project(ProjectCreate(title="账本流水测试", genre="修仙", logline=""))["id"]
+        tx1 = create_ledger_transaction(
+            pid,
+            LedgerTransactionCreate(chapter_num=1, item_name="下品灵石", category="货币资产", absolute_value=500, unit="块", reason="初始存款"),
+        )
+        self.assertEqual(tx1["balance_after"], 500.0)
+        self.assertEqual(tx1["overdraft_warning"], "")
+
+        tx2 = create_ledger_transaction(
+            pid,
+            LedgerTransactionCreate(chapter_num=2, item_name="下品灵石", category="货币资产", delta_value=-650, unit="块", reason="拍卖超额竞拍"),
+        )
+        self.assertEqual(tx2["balance_after"], -150.0)
+        self.assertIn("账本透支预警", tx2["overdraft_warning"])
+        self.assertEqual(len(list_ledger_transactions(pid)), 2)
+
+    def test_full_book_find_replace_and_conflict_safe_cloud_sync_v4(self):
+        from app.models import ChapterCreate, EntityCreate, ProjectCreate, ProjectFindReplaceRequest
+        from app.routers.projects import create_chapter, create_entity, create_project, project_find_and_replace
+        from app.services.cloud_sync_service import apply_core_sync_payload, build_core_sync_payload
+
+        pid = create_project(ProjectCreate(title="同步冲突与替换书", genre="都市", logline="主角陈默崛起"))["id"]
+        ch = create_chapter(pid, ChapterCreate(chapter_num=1, title="第1章 陈默登场", content="陈默推开旧木门，桌上放着半盏冷茶。"))
+        create_entity(pid, EntityCreate(name="陈默", category="角色", status="活跃", description="陈默来自边城"))
+
+        rep = project_find_and_replace(
+            pid,
+            ProjectFindReplaceRequest(find_text="陈默", replace_text="林默", include_assets=True, sync_entities=True),
+        )
+        self.assertEqual(rep["chapters_updated"], 1)
+        self.assertEqual(rep["entities_updated"], 1)
+        self.assertGreaterEqual(rep["occurrences_replaced"], 4)
+
+        # Build Schema v4 payload, simulate remote divergent edit on chapter 1, and verify conflict snapshot is preserved
+        payload = build_core_sync_payload()
+        self.assertEqual(payload["schema_version"], 4)
+        payload["projects"][0]["chapters"][0]["content"] = "林默一脚踹开铁门（另一端离线改稿版本）。"
+        payload["projects"][0]["chapters"][0]["content_hash"] = "remote_diff_hash"
+
+        summary = apply_core_sync_payload(payload)
+        self.assertEqual(summary["conflicts_preserved_count"], 1)
+        with database.db_session() as conn:
+            vers = conn.execute(
+                "SELECT label, content FROM chapter_versions WHERE chapter_id = ? ORDER BY id DESC",
+                (ch["id"],),
+            ).fetchall()
+        self.assertTrue(any("同步冲突保留" in v["label"] and "旧木门" in v["content"] for v in vers))
+
+    def test_author_exemplars_character_voices_foreshadow_wave_and_platform_format(self):
+        from app.models import (
+            AuthorExemplarCreate,
+            ChapterCreate,
+            CharacterVoiceUpsert,
+            EntityCreate,
+            ProjectCreate,
+        )
+        from app.routers.projects import (
+            create_chapter,
+            create_entity,
+            create_project,
+            create_project_author_exemplar,
+            get_foreshadow_dashboard,
+            get_project_pacing_wave,
+            upsert_character_voice,
+        )
+        from app.services.rag_service import detect_structural_patterns
+        from app.services.self_rag_service import format_for_platform, load_author_exemplars, load_character_voices_block
+
+        pid = create_project(ProjectCreate(title="四代综合测试", genre="历史权谋", logline=""))["id"]
+        for i in range(1, 30):
+            create_chapter(
+                pid,
+                ChapterCreate(
+                    chapter_num=i,
+                    title=f"第{i}章",
+                    content="朝堂党争暗潮涌动，他反手递上密奏借刀杀人，满堂震惊。" if i % 5 == 0 else "清晨微雨，书房理账。",
+                ),
+            )
+        create_entity(
+            pid,
+            EntityCreate(name="御史密信", category="伏笔", status="未回收", description="第1章遗留的血蜡密信", effective_chapter=1, last_updated_chapter=1),
+        )
+        create_project_author_exemplar(
+            pid,
+            AuthorExemplarCreate(scene_type="dialogue", label="冷峻交锋", excerpt="杯沿磕在案几上，茶水晃出半指宽的湿痕。他把茶碗推远两寸：‘价钱不对。’"),
+        )
+        upsert_character_voice(
+            pid,
+            CharacterVoiceUpsert(
+                name="沈砚",
+                speech_pattern="短句反问，不解释",
+                catchphrases="账不是这么算的",
+                taboos="绝不情绪失控",
+                address_map={"周老": "先生"},
+                sample_lines=["账不是这么算的。"],
+            ),
+        )
+
+        self.assertEqual(len(load_author_exemplars(pid, scene_type="dialogue")), 1)
+        v_blk = load_character_voices_block(pid, hint_text="沈砚在茶楼谈判")
+        self.assertIn("账不是这么算的", v_blk)
+        self.assertIn("称周老为「先生」", v_blk)
+
+        fs_dash = get_foreshadow_dashboard(pid)
+        self.assertEqual(fs_dash["overdue_count"], 1)
+        self.assertEqual(fs_dash["items"][0]["urgency"], "overdue")
+
+        wave = get_project_pacing_wave(pid)
+        self.assertEqual(len(wave["points"]), 29)
+
+        fmt = format_for_platform("## 标题\n**第一段**很长。" + ("这是一句测试正文内容。" * 18), platform="fanqie")
+        self.assertGreaterEqual(fmt["paragraph_count"], 2)
+        self.assertNotIn("**", fmt["formatted_text"])
+
+        pats = detect_structural_patterns("朝堂党争激烈，他借刀杀人递上弹劾密奏，暗棋尽出。")
+        self.assertIn("权谋设局", pats)
+
+    def test_fanqie_dual_font_pua_decoder_and_deconstruct_chapters_persistence(self):
+        import asyncio
+        from app.services.fanqie_font_decoder import (
+            CODE_ST,
+            _LIST_CHARSET,
+            _READER_CHARSET,
+            decode_fanqie_text,
+        )
+        from app.services.rank_crawler_service import parse_fanqie_rank_html
+        from app.services.trend_deconstruct_service import (
+            _extract_fanqie_reader_text_from_html,
+            _save_deconstruct_chapters,
+            _upsert_book_report_record,
+            build_chapters_download_text,
+            get_book_report,
+            get_or_fetch_book_chapters,
+        )
+
+        # Helper to synthesize genuine Fanqie PUA-obfuscated strings from either charset
+        def _encode_pua(plain: str, charset: str) -> str:
+            idx_map = {ch: CODE_ST + i for i, ch in enumerate(charset) if ch != "?"}
+            return "".join(chr(idx_map[c]) if c in idx_map else c for c in plain)
+
+        # 1. Rank / title font decoding (matches real Fanqie books from user report)
+        orig_title = "废物职业？我能在万物中插入0！"
+        orig_author = "上山打苍蝇"
+        enc_title = _encode_pua(orig_title, _LIST_CHARSET)
+        enc_author = _encode_pua(orig_author, _LIST_CHARSET)
+        enc_read = _encode_pua("81.3万", _LIST_CHARSET)
+        rank_html = (
+            '<style>@font-face{font-family:"fKts9tCXDjS49UhH";src:url("/e26e946d8b2ccb7.woff2")}</style>'
+            '<script>window.__INITIAL_STATE__ = '
+            + json.dumps(
+                {
+                    "rankList": [
+                        {
+                            "bookId": "750000123456",
+                            "bookName": enc_title,
+                            "author": enc_author,
+                            "categoryName": "都市高武",
+                            "readCount": enc_read,
+                            "wordNumber": "81.1万",
+                            "abstract": "这是一个全球数据化的世界，主角转职亡灵法师。",
+                            "creationStatus": 1,
+                            "thumbUri": "https://p3-novel.byteimg.com/cover.jpg",
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+            + ";</script>"
+        )
+        parsed_rank = parse_fanqie_rank_html(rank_html, top_n=10)
+        self.assertEqual(len(parsed_rank), 1)
+        self.assertEqual(parsed_rank[0]["title"], orig_title)
+        self.assertEqual(parsed_rank[0]["author"], orig_author)
+        self.assertIn("在读 81.3万", parsed_rank[0]["stats_text"])
+
+        # 2. Reader prose font decoding (both explicit @font-face and auto dual-table scoring)
+        orig_prose = (
+            "林渊推开青石门，只见大堂之中众人神色各异，他平静说道：今日这笔账，我们当面算清楚。"
+            "话音未落，掌柜手指在算盘上停住，门外脚步声骤然逼近。"
+        ) * 3
+        enc_prose = _encode_pua(orig_prose, _READER_CHARSET)
+        reader_html = (
+            '<style>@font-face{src:url("/dc027189e0ba4cd.woff2")}</style>'
+            f'<div class="muye-reader-content"><p>{enc_prose}</p></div>'
+        )
+        decoded_prose = _extract_fanqie_reader_text_from_html(reader_html)
+        self.assertIn("林渊推开青石门", decoded_prose)
+        self.assertIn("我们当面算清楚", decoded_prose)
+
+        # Auto-detection without HTML font hint still selects the right table
+        auto_list = decode_fanqie_text(enc_title, context="rank")
+        auto_reader = decode_fanqie_text(enc_prose, context="reader")
+        self.assertEqual(auto_list, orig_title)
+        self.assertIn("我们当面算清楚", auto_reader)
+
+        # 3. Persisted chapters, reader API helper, TXT/MD export & report tags/stats enrichment
+        rid = _upsert_book_report_record(
+            book_key="fanqie:750000123456",
+            platform="fanqie",
+            book_id="750000123456",
+            book_url="https://fanqienovel.com/page/750000123456",
+            title=orig_title,
+            author=orig_author,
+            category="都市高武",
+            cover_url="",
+            synopsis="全球数据化",
+            stats_text="在读 81.3万 · 81.1万字",
+            tags_json=json.dumps(["都市高武", "全民转职", "连载中"], ensure_ascii=False),
+            rag_book_id=0,
+            status="done",
+            progress=100,
+        )
+        saved_n = _save_deconstruct_chapters(
+            "fanqie:750000123456",
+            rid,
+            [
+                {"chapter_num": 1, "title": "第1章 转职仪式", "content": orig_prose},
+                {"chapter_num": 2, "title": "第2章 隐藏天赋", "content": "第二章测试正文内容。" * 25},
+            ],
+            "online_free_chapters",
+        )
+        self.assertEqual(saved_n, 2)
+
+        rec = get_book_report(rid)
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["cached_chapters_count"], 2)
+        self.assertIn("全民转职", rec["tags"])
+        self.assertIn("81.3万", rec["stats_text"])
+
+        ch_res = asyncio.run(
+            get_or_fetch_book_chapters(
+                platform="fanqie",
+                book_id="750000123456",
+                book_url="https://fanqienovel.com/page/750000123456",
+                title=orig_title,
+                author=orig_author,
+                category="都市高武",
+                stats_text="在读 81.3万",
+                report_id=rid,
+                chapter_count=2,
+                fetch_if_missing=False,
+            )
+        )
+        self.assertEqual(ch_res["chapters_count"], 2)
+        self.assertEqual(ch_res["source_mode"], "online_free_chapters")
+
+        txt_out = build_chapters_download_text(
+            title=orig_title,
+            author=orig_author,
+            category="都市高武",
+            book_url="https://fanqienovel.com/page/750000123456",
+            stats_text="在读 81.3万",
+            chapters=ch_res["chapters"],
+            fmt="txt",
+        )
+        md_out = build_chapters_download_text(
+            title=orig_title,
+            author=orig_author,
+            category="都市高武",
+            book_url="https://fanqienovel.com/page/750000123456",
+            stats_text="在读 81.3万",
+            chapters=ch_res["chapters"],
+            fmt="md",
+        )
+        self.assertIn("第1章 转职仪式", txt_out)
+        self.assertIn("https://fanqienovel.com/page/750000123456", txt_out)
+        self.assertIn("## 第2章 隐藏天赋", md_out)
+
+    def test_toc_latest_exclusion_prose_noise_pruning_and_qidian_ssr_extraction(self):
+        from bs4 import BeautifulSoup
+        from app.services.trend_deconstruct_service import (
+            _extract_fanqie_reader_text_from_html,
+            _extract_qidian_reader_text_from_html,
+            _extract_toc_links,
+        )
+
+        # 1. Fanqie TOC must exclude top-header "最近更新：第121章" and start from real Chapter 1
+        fq_toc_html = """
+        <div class="page-header">
+          <div class="info-last"><a href="/reader/999121">最近更新：第121章 我生平最痛恨王超</a></div>
+          <a href="/reader/999001" class="btn-start">开始阅读</a>
+        </div>
+        <div class="page-directory-content">
+          <div class="chapter-item"><a class="chapter-item-title" href="/reader/999001">第1章 我能在万物中插入“0”</a></div>
+          <div class="chapter-item"><a class="chapter-item-title" href="/reader/999002">第2章 超模！太超模了！</a></div>
+        </div>
+        """
+        fq_links = _extract_toc_links(BeautifulSoup(fq_toc_html, "html.parser"), "fanqie", 10, raw_html=fq_toc_html)
+        self.assertEqual(len(fq_links), 2)
+        self.assertEqual(fq_links[0][0], "第1章 我能在万物中插入“0”")
+        self.assertNotIn("最近更新", fq_links[0][0])
+
+        # 2. Fanqie reader prose must strip word-count/update-time header, image + caption ("方宇"), and prev/next buttons
+        fq_reader_html = """
+        <div class="muye-reader-content">
+          <div class="muye-reader-header"><h1>第1章 我能在万物中插入“0”</h1></div>
+          <div class="muye-reader-subtitle"><span>本章字数：</span><span>2899</span><span>字</span><span>更新时间：</span><span>10-24</span></div>
+          <div class="muye-reader-content-16">
+            <p>“别睡了！”</p>
+            <p>同桌邵明用胳膊肘使劲顶着方宇。</p>
+            <p>方宇迷迷糊糊地睁开眼睛，看到讲台上一脸怒容的班主任顿时心中暗道一声不妙。</p>
+            <div class="img-wrap"><img src="https://example.com/fangyu.jpg" alt="方宇" /><p class="pic-desc">方宇</p></div>
+            <p>昨天熬夜熬得太晚了，以至于一不小心在课堂上睡过去。</p>
+            <img src="https://example.com/scene.jpg" />
+            <p style="text-align: center">方宇</p>
+            <p>他一脸窘迫地站起身，不敢和班主任的目光对视。</p>
+          </div>
+          <div class="muye-reader-btn"><a href="/reader/0">上一章</a><a href="/reader/2">下一章</a></div>
+        </div>
+        """
+        cleaned_fq = _extract_fanqie_reader_text_from_html(fq_reader_html, chapter_title="第1章 我能在万物中插入“0”")
+        self.assertIn("同桌邵明用胳膊肘使劲顶着方宇", cleaned_fq)
+        self.assertIn("昨天熬夜熬得太晚了", cleaned_fq)
+        self.assertNotIn("本章字数", cleaned_fq)
+        self.assertNotIn("更新时间", cleaned_fq)
+        self.assertNotIn("上一章", cleaned_fq)
+        self.assertNotIn("下一章", cleaned_fq)
+        self.assertNotIn("\n方宇\n", f"\n{cleaned_fq}\n")
+
+        # 3. Qidian Vite SSR TOC & chapter prose extraction
+        qd_book_html = (
+            '<script id="vite-plugin-ssr_pageContext" type="application/json">'
+            + json.dumps(
+                {
+                    "pageProps": {
+                        "pageData": {
+                            "bookInfo": {"bookId": 103999888},
+                            "vs": [
+                                {
+                                    "vS": 0,
+                                    "cs": [
+                                        {"id": 771101, "cN": "第一章 渡劫日撞上高考"},
+                                        {"id": 771102, "cN": "第二章 考场引雷"},
+                                    ],
+                                },
+                                {
+                                    "vS": 1,
+                                    "cs": [{"id": 771999, "cN": "第一百章 VIP付费章"}],
+                                },
+                            ],
+                        }
+                    }
+                },
+                ensure_ascii=False,
+            )
+            + "</script>"
+        )
+        qd_links = _extract_toc_links(
+            BeautifulSoup(qd_book_html, "html.parser"),
+            "qidian",
+            10,
+            raw_html=qd_book_html,
+            book_id="103999888",
+        )
+        self.assertEqual(len(qd_links), 2)
+        self.assertEqual(qd_links[0], ("第一章 渡劫日撞上高考", "https://www.qidian.com/chapter/103999888/771101/"))
+
+        # 3b. Qidian new PC DOM (#allCatalog > .catalog-volume > label) must skip VIP volumes & locked chapters
+        # and move 作品相关 after free story chapters
+        from app.services.trend_deconstruct_service import _extract_toc_entries
+
+        qd_new_pc_html = """
+        <div id="allCatalog">
+          <div class="catalog-volume">
+            <label>作品相关·共2章 免费</label>
+            <ul>
+              <li><a href="//www.qidian.com/chapter/1035420986/101/">感谢大佬们</a></li>
+              <li><a href="//www.qidian.com/chapter/1035420986/102/">百盟感谢</a></li>
+            </ul>
+          </div>
+          <div class="catalog-volume">
+            <label>第一卷 灵气微末·共3章 免费</label>
+            <ul>
+              <li><a href="//www.qidian.com/chapter/1035420986/201/">第一章 落霞村</a></li>
+              <li><a href="//www.qidian.com/chapter/1035420986/202/">第二章 鉴中灵光</a></li>
+              <li><a href="//www.qidian.com/chapter/1035420986/203/">第三章 锁章测试</a><em class="chapter-locked"></em></li>
+            </ul>
+          </div>
+          <div class="catalog-volume">
+            <label>第二卷 筑基问道·共100章 VIP</label>
+            <a class="sub-btn">订阅本卷</a>
+            <ul>
+              <li><a href="//www.qidian.com/chapter/1035420986/301/">第一百章 VIP付费章</a><em class="chapter-locked"></em></li>
+            </ul>
+          </div>
+        </div>
+        """
+        qd_dom_entries = _extract_toc_entries(
+            BeautifulSoup(qd_new_pc_html, "html.parser"),
+            "qidian",
+            max_count=500,
+            raw_html=qd_new_pc_html,
+            book_id="1035420986",
+            prioritize_story=True,
+        )
+        self.assertEqual(len(qd_dom_entries), 4)
+        self.assertEqual(qd_dom_entries[0]["title"], "第一章 落霞村")
+        self.assertEqual(qd_dom_entries[0]["volume"], "第一卷 灵气微末")
+        self.assertFalse(qd_dom_entries[0]["is_related"])
+        self.assertEqual(qd_dom_entries[2]["title"], "感谢大佬们")
+        self.assertTrue(qd_dom_entries[2]["is_related"])
+        self.assertFalse(any("VIP" in e["title"] or "锁章测试" in e["title"] for e in qd_dom_entries))
+
+        qd_ch_html = (
+            '<script id="vite-plugin-ssr_pageContext" type="application/json">'
+            + json.dumps(
+                {
+                    "pageProps": {
+                        "pageData": {
+                            "chapterInfo": {
+                                "content": "<p>\u3000\u3000考场铃声响起，天空骤然汇聚起漆黑劫云。<p>\u3000\u3000监考老师抬头看了一眼窗外，脸色瞬间僵住。<p>\u3000\u3000主角面不改色地放下黑色签字笔，指尖掐出一道引雷诀。"
+                            }
+                        }
+                    }
+                },
+                ensure_ascii=False,
+            )
+            + "</script>"
+        )
+        qd_prose = _extract_qidian_reader_text_from_html(qd_ch_html, chapter_title="第一章 渡劫日撞上高考")
+        qd_paras = [p for p in qd_prose.split("\n\n") if p.strip()]
+        self.assertEqual(len(qd_paras), 3)
+        self.assertEqual(qd_prose.count("考场铃声响起"), 1)
+        self.assertEqual(qd_prose.count("指尖掐出一道引雷诀"), 1)
+
+    def test_independent_toc_on_demand_single_chapter_and_all_free_fetch(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        from app.services import trend_deconstruct_service as tds
+
+        tds._TOC_MEMORY_CACHE.clear()
+
+        related_cs = [{"id": 9000 + i, "cN": f"感谢大佬们{i}"} for i in range(1, 23)]
+        story_cs = [{"id": 10000 + i, "cN": f"第{i}章 青玄问道{i}"} for i in range(1, 41)]
+        vip_cs = [{"id": 20000 + i, "cN": f"第{40 + i}章 VIP订阅章"} for i in range(1, 6)]
+
+        book_html = (
+            '<script id="vite-plugin-ssr_pageContext" type="application/json">'
+            + json.dumps(
+                {
+                    "pageProps": {
+                        "pageData": {
+                            "bookInfo": {"bookId": 1036010291},
+                            "vs": [
+                                {"vS": 0, "vN": "作品相关", "cs": related_cs},
+                                {"vS": 0, "vN": "溪里青玄", "cs": story_cs},
+                                {"vS": 1, "vN": "VIP正文卷", "cs": vip_cs},
+                            ],
+                        }
+                    }
+                },
+                ensure_ascii=False,
+            )
+            + "</script>"
+        )
+
+        fetched_urls = []
+
+        async def _fake_fetch(url: str, method: str = "GET", extra_headers=None):
+            fetched_urls.append(url)
+            if "/book/" in url:
+                return {"status_code": 200, "body": book_html}
+            cid = url.rstrip("/").split("/")[-1]
+            body_html = (
+                '<script id="vite-plugin-ssr_pageContext" type="application/json">'
+                + json.dumps(
+                    {
+                        "pageProps": {
+                            "pageData": {
+                                "chapterInfo": {
+                                    "content": (
+                                        f"<p>\u3000\u3000章节编号{cid}正文第一段，大黎山烟雨朦胧，青灰铜镜沉在眉尺河底。"
+                                        f"<p>\u3000\u3000陆江仙催动灵气，水流悄然分开，露出斑驳古纹。"
+                                        f"<p>\u3000\u3000岸边村落鸡鸣初起，一段仙族兴衰由此拉开序幕。"
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    ensure_ascii=False,
+                )
+                + "</script>"
+            )
+            return {"status_code": 200, "body": body_html}
+
+        # Seed a legacy stale cache where '作品相关' wrongly occupied chapter_num=1
+        tds._save_deconstruct_chapters(
+            "qidian:1036010291",
+            0,
+            [{"chapter_num": 1, "title": "感谢大佬们1", "content": "旧缓存里的致谢单章内容" * 10}],
+            "online_free_chapters",
+            replace_all=True,
+        )
+
+        with patch.object(tds, "sanitized_fetch", new=AsyncMock(side_effect=_fake_fetch)), patch.object(
+            tds, "find_local_browser", return_value=None
+        ):
+            # 1. Independent TOC renders all 40 free story chapters + 22 related chapters with only 1 book-page fetch
+            toc_res = asyncio.run(
+                tds.get_book_toc(
+                    platform="qidian",
+                    book_id="1036010291",
+                    book_url="https://www.qidian.com/book/1036010291/",
+                    title="玄鉴仙族",
+                    author="季越人",
+                )
+            )
+            self.assertEqual(len(fetched_urls), 1)
+            self.assertEqual(toc_res["total_free_chapters"], 40)
+            self.assertEqual(toc_res["related_chapters_count"], 22)
+            self.assertEqual(toc_res["total_toc_chapters"], 62)
+            self.assertEqual(toc_res["toc"][0]["title"], "第1章 青玄问道1")
+            self.assertEqual(toc_res["toc"][0]["volume"], "溪里青玄")
+            self.assertFalse(toc_res["toc"][0]["is_related"])
+            # Legacy stale cache slot 1 ('感谢大佬们1') must NOT be falsely marked cached for '第1章 青玄问道1'
+            self.assertFalse(toc_res["toc"][0]["cached"])
+            self.assertTrue(toc_res["toc"][40]["is_related"])
+            self.assertEqual(toc_res["toc"][40]["volume"], "作品相关")
+
+            # 2. On-demand single chapter fetch (chapter 35 > old 30 limit) fetches ONLY 1 chapter URL
+            ch35_res = asyncio.run(
+                tds.get_or_fetch_single_book_chapter(
+                    platform="qidian",
+                    book_id="1036010291",
+                    book_url="https://www.qidian.com/book/1036010291/",
+                    title="玄鉴仙族",
+                    chapter_num=35,
+                )
+            )
+            self.assertEqual(ch35_res["chapter"]["chapter_num"], 35)
+            self.assertIn("章节编号10035", ch35_res["chapter"]["content"])
+            self.assertEqual(len(fetched_urls), 2)
+
+            # Second read of chapter 35 must hit SQLite cache (0 extra network calls)
+            ch35_cached = asyncio.run(
+                tds.get_or_fetch_single_book_chapter(
+                    platform="qidian",
+                    book_id="1036010291",
+                    book_url="https://www.qidian.com/book/1036010291/",
+                    title="玄鉴仙族",
+                    chapter_num=35,
+                )
+            )
+            self.assertEqual(len(fetched_urls), 2)
+            self.assertEqual(ch35_cached["chapter"]["title"], "第35章 青玄问道35")
+
+            # 3. all_free=True fetches ALL 40 free story chapters (skipping already-cached ch35, healing stale ch1)
+            all_res = asyncio.run(
+                tds.get_or_fetch_book_chapters(
+                    platform="qidian",
+                    book_id="1036010291",
+                    book_url="https://www.qidian.com/book/1036010291/",
+                    title="玄鉴仙族",
+                    chapter_count=0,
+                    all_free=True,
+                )
+            )
+            self.assertTrue(all_res["all_free"])
+            self.assertEqual(all_res["chapters_count"], 40)
+            self.assertEqual(all_res["chapters"][0]["title"], "第1章 青玄问道1")
+            self.assertEqual(all_res["chapters"][39]["title"], "第40章 青玄问道40")
+            # 1 book page + 1 single ch35 + 39 remaining story chapters = 41 total fetches (ch35 not re-fetched!)
+            self.assertEqual(len(fetched_urls), 41)
+
+            # 4. Related volume chapter (chapter_num=41) remains readable on demand when user clicks it
+            rel_res = asyncio.run(
+                tds.get_or_fetch_single_book_chapter(
+                    platform="qidian",
+                    book_id="1036010291",
+                    book_url="https://www.qidian.com/book/1036010291/",
+                    title="玄鉴仙族",
+                    chapter_num=41,
+                )
+            )
+            self.assertEqual(rel_res["chapter"]["chapter_num"], 41)
+            self.assertIn("章节编号9001", rel_res["chapter"]["content"])
+
+    def test_headless_browser_daemon_process_tree_cleanup_and_cooldown(self):
+        from unittest.mock import MagicMock, patch
+        from app.services import browser_fetch_service as bfs
+
+        daemon = bfs._PersistentBrowserDaemon()
+        killed_calls = []
+
+        class _FakeJob:
+            def __init__(self):
+                self.assigned = []
+                self.closed = False
+                self.active = True
+
+            def assign_process(self, proc):
+                self.assigned.append(proc.pid)
+                return True
+
+            def terminate_and_close(self):
+                self.closed = True
+                self.active = False
+
+        class _FakeProc:
+            def __init__(self, pid):
+                self.pid = pid
+                self._returncode = None
+
+            def poll(self):
+                return self._returncode
+
+            def wait(self, timeout=None):
+                self._returncode = 0
+                return 0
+
+        fake_jobs = []
+        created_procs = []
+
+        def _fake_popen(*args, **kwargs):
+            p = _FakeProc(50000 + len(created_procs))
+            created_procs.append(p)
+            return p
+
+        def _fake_job_factory():
+            j = _FakeJob()
+            fake_jobs.append(j)
+            return j
+
+        def _fake_kill(proc, job=None, port=0):
+            killed_calls.append((getattr(proc, "pid", None), job, port))
+            if job is not None:
+                job.terminate_and_close()
+            if proc is not None:
+                proc._returncode = 1
+
+        # 1. Successful start assigns process to WinJobObject, reuses the SINGLE daemon, and shuts down cleanly
+        with patch.object(bfs.subprocess, "Popen", side_effect=_fake_popen), patch.object(
+            bfs, "_WinJobObject", side_effect=_fake_job_factory
+        ), patch.object(bfs, "_cdp_local_request", return_value=(200, {"Browser": "Edge"})), patch.object(
+            bfs, "_kill_process_tree", side_effect=_fake_kill
+        ):
+            p1 = daemon.ensure_started("C:/fake/msedge.exe")
+            p2 = daemon.ensure_started("C:/fake/msedge.exe")
+            self.assertEqual(p1, p2)
+            self.assertEqual(len(created_procs), 1)
+            self.assertEqual(len(fake_jobs), 1)
+            self.assertEqual(fake_jobs[0].assigned, [50000])
+            profile_path = daemon._profile_dir
+            self.assertTrue(profile_path and Path(profile_path).exists())
+
+            daemon.shutdown()
+            self.assertEqual(len(killed_calls), 1)
+            self.assertTrue(fake_jobs[0].closed)
+            self.assertFalse(Path(profile_path).exists())
+
+        # 2. Failed starts trigger process-tree kill & enter CDP cooldown after 2 failures (no leak storm)
+        daemon2 = bfs._PersistentBrowserDaemon()
+        fail_procs = []
+
+        def _fail_popen(*args, **kwargs):
+            p = _FakeProc(60000 + len(fail_procs))
+            p._returncode = 1  # Simulate immediate exit / launcher handoff failure
+            fail_procs.append(p)
+            return p
+
+        with patch.object(bfs.subprocess, "Popen", side_effect=_fail_popen), patch.object(
+            bfs, "_WinJobObject", side_effect=_fake_job_factory
+        ), patch.object(bfs, "_cdp_local_request", side_effect=OSError("refused")), patch.object(
+            bfs, "_kill_process_tree", side_effect=_fake_kill
+        ), patch.object(bfs.time, "sleep", return_value=None):
+            # Force fast timeout by shortening perf_counter progression
+            t_state = {"v": 0.0}
+
+            def _fast_pc():
+                t_state["v"] += 3.0
+                return t_state["v"]
+
+            with patch.object(bfs.time, "perf_counter", side_effect=_fast_pc):
+                with self.assertRaises(RuntimeError):
+                    daemon2.ensure_started("C:/fake/msedge.exe")
+                with self.assertRaises(RuntimeError):
+                    daemon2.ensure_started("C:/fake/msedge.exe")
+                # 3rd call must short-circuit via cooldown without spawning a 3rd msedge.exe!
+                with self.assertRaises(RuntimeError) as ctx:
+                    daemon2.ensure_started("C:/fake/msedge.exe")
+                self.assertIn("冷却期", str(ctx.exception))
+                self.assertEqual(len(fail_procs), 2)
+
+        # 3. warmup_browser_daemon must not raise NameError (Path imported properly)
+        with patch.object(bfs, "find_local_browser", return_value="C:/fake/msedge.exe"), patch.object(
+            bfs._DAEMON, "ensure_started", return_value=19222
+        ):
+            self.assertTrue(bfs.warmup_browser_daemon())
+
+    def test_rate_limit_and_background_enrich_never_trigger_browser_and_tasks_cancel_cleanly(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        from app.services import outbound_service as obs
+        from app.services import rank_crawler_service as rcs
+        from app.services import task_manager as tm
+        from app.services import trend_deconstruct_service as tds
+
+        rcs._BOOK_DETAIL_CACHE.clear()
+        rcs._DOMAIN_COOKIE_CACHE.clear()
+
+        browser_mock = AsyncMock(return_value={"body": "<html></html>", "cookie_header": ""})
+
+        # 1. Background book detail enrichment (allow_browser=False) must NEVER invoke browser_dump_dom
+        with patch.object(rcs, "find_local_browser", return_value="C:/fake/msedge.exe"), patch.object(
+            rcs, "browser_dump_dom", new=browser_mock
+        ), patch.object(rcs, "sanitized_fetch", new=AsyncMock(return_value={"status_code": 202, "body": ""})):
+            res = asyncio.run(
+                rcs.fetch_book_detail_smart(
+                    book_url="https://www.qidian.com/book/1036010291/",
+                    platform="qidian",
+                    book_id="1036010291",
+                    allow_browser=False,
+                )
+            )
+            self.assertEqual(res, {})
+            self.assertEqual(browser_mock.await_count, 0)
+
+        # 2. Local RateLimitExceededError in chapter fetch must NOT fall back to headless browser
+        with patch.object(tds, "sanitized_fetch", new=AsyncMock(side_effect=obs.RateLimitExceededError("limit"))), patch.object(
+            tds, "browser_dump_dom", new=browser_mock
+        ), patch.object(tds.asyncio, "sleep", new=AsyncMock(return_value=None)):
+            ch = asyncio.run(
+                tds._fetch_single_online_chapter(
+                    platform="qidian",
+                    target_url="https://www.qidian.com/book/1036010291/",
+                    entry={"chapter_num": 1, "title": "第一章", "url": "https://www.qidian.com/chapter/1036010291/1/"},
+                    has_browser=True,
+                    sem=asyncio.Semaphore(1),
+                    cdp_sem=asyncio.Semaphore(1),
+                    cookie_box={"cookie": "a=1"},
+                )
+            )
+            self.assertIsNone(ch)
+            self.assertEqual(browser_mock.await_count, 0)
+
+        # 3. Tracked background tasks cancel cleanly on shutdown with zero leaked task references
+        async def _verify_task_cancellation():
+            started = asyncio.Event()
+
+            async def _sleeper():
+                started.set()
+                await asyncio.sleep(60)
+
+            t = tm.track_background_task(_sleeper(), name="test_sleeper")
+            await started.wait()
+            self.assertIn(t, tm._ACTIVE_ASYNC_TASKS)
+            cancelled_n = await tm.cancel_all_background_tasks(timeout_sec=1.0)
+            self.assertGreaterEqual(cancelled_n, 1)
+            self.assertTrue(t.cancelled() or t.done())
+            self.assertNotIn(t, tm._ACTIVE_ASYNC_TASKS)
+
+        asyncio.run(_verify_task_cancellation())
+
+    def test_reader_comments_reviews_poison_audit_and_exemplar_heat_weighting(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        from app.services import comment_crawler_service as ccs
+        from app.services.fanqie_font_decoder import CODE_ST, _LIST_CHARSET
+        from app.services.memory_service import load_benchmark_exemplars, load_benchmark_pacing_guide
+
+        def _encode_pua(plain: str) -> str:
+            idx_map = {ch: CODE_ST + i for i, ch in enumerate(_LIST_CHARSET) if ch != "?"}
+            return "".join(chr(idx_map[c]) if c in idx_map else c for c in plain)
+
+        # 1. Qidian chapter paragraph summary + hot segment comments fetch, sentiment classification & SQLite caching
+        book_key = "qidian:1036010291"
+        summary_json = json.dumps(
+            {
+                "code": 0,
+                "data": {
+                    "list": [
+                        {"segmentId": 1, "reviewNum": 42},
+                        {"segmentId": 2, "reviewNum": 18},
+                        {"segmentId": 3, "reviewNum": 1},
+                    ]
+                },
+            },
+            ensure_ascii=False,
+        )
+        seg1_json = json.dumps(
+            {
+                "code": 0,
+                "data": {
+                    "list": [
+                        {"reviewId": "r1", "nickName": "老书虫A", "content": "这段反转太绝了，封神名场面，代入感拉满！", "likeCount": 120},
+                        {"reviewId": "r2", "nickName": "书友B", "content": "好文笔，伏笔太精彩了！", "likeCount": 45},
+                    ]
+                },
+            },
+            ensure_ascii=False,
+        )
+        seg2_json = json.dumps(
+            {
+                "code": 0,
+                "data": {
+                    "list": [
+                        {"reviewId": "r3", "nickName": "毒点雷达", "content": "这里逻辑硬伤太明显，前面刚说灵力耗尽怎么又强行放大招，降智劝退！", "likeCount": 88},
+                    ]
+                },
+            },
+            ensure_ascii=False,
+        )
+        seg3_json = json.dumps(
+            {
+                "code": 0,
+                "data": {
+                    "list": [
+                        {"reviewId": "r4", "nickName": "路人C", "content": "签个到继续看下一段。", "likeCount": 3},
+                    ]
+                },
+            },
+            ensure_ascii=False,
+        )
+
+        called_urls = []
+
+        async def _fake_qidian_fetch(url: str, method: str = "GET", extra_headers=None):
+            called_urls.append(url)
+            if "reviewSummary" in url:
+                return {"status_code": 200, "body": summary_json}
+            if "segmentId=1" in url:
+                return {"status_code": 200, "body": seg1_json}
+            if "segmentId=2" in url:
+                return {"status_code": 200, "body": seg2_json}
+            if "segmentId=3" in url:
+                return {"status_code": 200, "body": seg3_json}
+            return {"status_code": 404, "body": ""}
+
+        with patch.object(ccs, "sanitized_fetch", new=AsyncMock(side_effect=_fake_qidian_fetch)):
+            ch_res = asyncio.run(
+                ccs.get_or_fetch_chapter_comments(
+                    platform="qidian",
+                    book_id="1036010291",
+                    book_url="https://www.qidian.com/book/1036010291/",
+                    book_key=book_key,
+                    chapter_num=1,
+                    chapter_id="778899",
+                    top_hot_paras=2,
+                )
+            )
+            self.assertTrue(ch_res["supported"])
+            self.assertEqual(ch_res["total_comments"], 61)
+            by_idx = {p["para_index"]: p for p in ch_res["paragraphs"]}
+            self.assertEqual(by_idx[0]["sentiment"], "highlight")
+            self.assertEqual(by_idx[1]["sentiment"], "plot_hole")
+            self.assertEqual(len(by_idx[2]["top_comments"]), 0)  # Below hot threshold -> lazy on demand
+
+            # Second call hits SQLite cache (0 extra HTTP calls)
+            prev_calls = len(called_urls)
+            cached_res = asyncio.run(
+                ccs.get_or_fetch_chapter_comments(
+                    platform="qidian",
+                    book_id="1036010291",
+                    book_url="https://www.qidian.com/book/1036010291/",
+                    book_key=book_key,
+                    chapter_num=1,
+                    chapter_id="778899",
+                )
+            )
+            self.assertEqual(len(called_urls), prev_calls)
+            self.assertEqual(cached_res["total_comments"], 61)
+
+            # On-demand click on paragraph 3 (para_index=2) fetches ONLY segmentId=3
+            p3 = asyncio.run(
+                ccs.get_or_fetch_single_paragraph_comments(
+                    platform="qidian",
+                    book_id="1036010291",
+                    book_url="https://www.qidian.com/book/1036010291/",
+                    book_key=book_key,
+                    chapter_num=1,
+                    para_index=2,
+                    segment_id=3,
+                    chapter_id="778899",
+                )
+            )
+            self.assertEqual(len(p3["top_comments"]), 1)
+            self.assertIn("签个到", p3["top_comments"][0]["content"])
+
+        # 2. Fanqie PUA-obfuscated book reviews decode cleanly and separate positive vs negative reviews
+        pos_plain = "节奏太爽了，反转封神，根本停不下来！"
+        neg_plain = "后面战力崩坏，主角降智圣母，逻辑硬伤直接劝退弃书。"
+        fq_reviews_payload = json.dumps(
+            {
+                "data": {
+                    "comment_list": [
+                        {
+                            "comment_id": "fq1",
+                            "user_info": {"user_name": "番茄老读者"},
+                            "content": {"text": _encode_pua(pos_plain)},
+                            "digg_count": 260,
+                            "score": 10,
+                        },
+                        {
+                            "comment_id": "fq2",
+                            "user_info": {"user_name": "差评避雷针"},
+                            "content": {"text": _encode_pua(neg_plain)},
+                            "digg_count": 95,
+                            "score": 2,
+                        },
+                    ]
+                }
+            },
+            ensure_ascii=False,
+        )
+        with patch.object(
+            ccs,
+            "sanitized_fetch",
+            new=AsyncMock(return_value={"status_code": 200, "body": fq_reviews_payload}),
+        ):
+            fq_res = asyncio.run(
+                ccs.get_or_fetch_book_reviews(
+                    platform="fanqie",
+                    book_id="750000123456",
+                    book_url="https://fanqienovel.com/page/750000123456",
+                    title="测试番茄爆款",
+                    book_key="fanqie:750000123456",
+                    force_refresh=True,
+                )
+            )
+            self.assertEqual(fq_res["total_count"], 2)
+            self.assertEqual(fq_res["positive_count"], 1)
+            self.assertEqual(fq_res["negative_count"], 1)
+            self.assertIn("反转封神", fq_res["top_positive"][0]["content"])
+            self.assertIn("劝退弃书", fq_res["top_negative"][0]["content"])
+
+        # 3. Exemplar reader-heat annotation, heat-weighted recall & poison avoidance injection into writer guide
+        ch_body = (
+            "陆江仙指尖轻叩青灰铜镜，河水骤然向两侧分流，露出沉寂百年的古阵铭文。\n\n"
+            "他明明灵力耗尽却忽然凭空劈出一道惊雷，令在场长老愕然失声。\n\n"
+            "夜风拂过苇荡，远村传来一声低沉鸡鸣。"
+        )
+        heat_pos, verdict_pos, is_hole_pos = ccs.annotate_exemplar_with_reader_heat(
+            book_key, 1, "陆江仙指尖轻叩青灰铜镜，河水骤然向两侧分流，露出沉寂百年的古阵铭文。", ch_body
+        )
+        heat_neg, verdict_neg, is_hole_neg = ccs.annotate_exemplar_with_reader_heat(
+            book_key, 1, "他明明灵力耗尽却忽然凭空劈出一道惊雷，令在场长老愕然失声。", ch_body
+        )
+        self.assertEqual(heat_pos, 42)
+        self.assertFalse(is_hole_pos)
+        self.assertIn("读者实测高光", verdict_pos)
+        self.assertLess(heat_neg, 0)
+        self.assertTrue(is_hole_neg)
+        self.assertIn("读者吐槽雷区", verdict_neg)
+
+        now = "2026-12-17T07:00:00"
+        rep_json = json.dumps(
+            {
+                "summary_verdict": "开篇意象极强",
+                "reader_feedback_audit": {
+                    "poison_points": [
+                        {
+                            "location": "第1章",
+                            "issue": "灵力耗尽仍强行放大招",
+                            "avoidance_rule": "绝不允许蓝量归零后无代价爆发，必须提前埋设底牌消耗。",
+                        }
+                    ]
+                },
+            },
+            ensure_ascii=False,
+        )
+        with database.db_session() as conn:
+            rid = conn.execute(
+                """
+                INSERT INTO book_deconstruct_reports (book_key, platform, title, chapters_analyzed, report_json, created_at, updated_at)
+                VALUES (?, 'qidian', '玄鉴测试', 3, ?, ?, ?)
+                """,
+                ("qidian:heat_test", rep_json, now, now),
+            ).lastrowid
+            conn.execute(
+                """
+                INSERT INTO deconstruct_exemplars (report_id, book_title, chapter_num, scene_type, pattern_tag, technique_note, excerpt, reader_heat, reader_verdict, created_at)
+                VALUES (?, '玄鉴测试', 1, 'battle', '普通打斗', '常规写法', '普通打斗范本段落。', 0, '', ?),
+                       (?, '玄鉴测试', 1, 'battle', '神反转', '意象压迫', '青灰铜镜河水分流高光段落。', 42, '读者实测高光 · 42条段评', ?)
+                """,
+                (rid, now, rid, now),
+            )
+
+        ranked_ex = load_benchmark_exemplars(rid, scene_type="battle", limit=1)
+        self.assertEqual(len(ranked_ex), 1)
+        self.assertIn("青灰铜镜河水分流高光段落", ranked_ex[0]["content"])
+        self.assertIn("读者实测高光", ranked_ex[0]["content"])
+        self.assertEqual(ranked_ex[0]["reader_heat"], 42)
+
+        guide = load_benchmark_pacing_guide(rid)
+        self.assertIn("读者实测避坑", guide)
+        self.assertIn("绝不允许蓝量归零后无代价爆发", guide)
+
+        # 4. Export filename format strictly follows 小说名-作家名-N章.<ext> & Qidian paginated comments return has_more
+        from app.routers.trends import _build_export_filename
+
+        self.assertEqual(
+            _build_export_filename("请勿高考时渡劫", "最白的乌鸦", 75, "txt"),
+            "请勿高考时渡劫-最白的乌鸦-75章.txt",
+        )
+        self.assertEqual(
+            _build_export_filename("测试:书名/A", "", 12, "md"),
+            "测试_书名_A-未知作者-12章.md",
+        )
+
+        page2_json = json.dumps(
+            {
+                "code": 0,
+                "data": {
+                    "total": 493,
+                    "isEnd": False,
+                    "list": [
+                        {"reviewId": f"p2_{i}", "nickName": f"书友{i}", "content": f"第2页高赞评论内容{i}", "likeCount": 50 - i}
+                        for i in range(20)
+                    ],
+                },
+            },
+            ensure_ascii=False,
+        )
+        with patch.object(
+            ccs,
+            "sanitized_fetch",
+            new=AsyncMock(return_value={"status_code": 200, "body": page2_json}),
+        ):
+            p2 = asyncio.run(
+                ccs.get_or_fetch_single_paragraph_comments(
+                    platform="qidian",
+                    book_id="1036010291",
+                    book_url="https://www.qidian.com/book/1036010291/",
+                    book_key=book_key,
+                    chapter_num=1,
+                    para_index=0,
+                    segment_id=1,
+                    chapter_id="778899",
+                    page=2,
+                    page_size=20,
+                    sort="latest",
+                )
+            )
+            self.assertEqual(p2["page"], 2)
+            self.assertEqual(p2["sort"], "latest")
+            self.assertTrue(p2["has_more"])
+            self.assertEqual(len(p2["top_comments"]), 20)
+
+        # 5. Fanqie UGC v1 nested `data.comment` + `common.text` schema & TXT+Reviews bundled export
+        ugc_v1_payload = json.dumps(
+            {
+                "code": 0,
+                "data": {
+                    "comment": [
+                        {
+                            "comment_id": "ugc_1",
+                            "common": {
+                                "text": _encode_pua("设定新颖，开局漫剧直播太有趣了，追读停不下来！"),
+                                "digg_count": 318,
+                                "score": 9.6,
+                                "user_info": {"user_name": "漫剧狂粉"},
+                            },
+                        },
+                        {
+                            "comment_id": "ugc_2",
+                            "common": {
+                                "content": {"text": _encode_pua("前期节奏有点慢，反派降智明显，希望后面拉起来。")},
+                                "digg_count": 42,
+                                "score": 4.0,
+                                "user_info": {"user_name": "严苛书虫"},
+                            },
+                        },
+                    ]
+                },
+            },
+            ensure_ascii=False,
+        )
+        parsed_ugc = ccs.parse_fanqie_book_reviews_payload(ugc_v1_payload, limit=20)
+        self.assertEqual(len(parsed_ugc), 2)
+        self.assertEqual(parsed_ugc[0]["author"], "漫剧狂粉")
+        self.assertIn("追读停不下来", parsed_ugc[0]["content"])
+        self.assertEqual(parsed_ugc[0]["sentiment"], "positive")
+        self.assertEqual(parsed_ugc[1]["sentiment"], "negative")
+
+        from app.services.trend_deconstruct_service import (
+            build_chapters_download_text,
+            start_retry_book_report_task,
+        )
+
+        self.assertEqual(
+            _build_export_filename("请勿高考时渡劫", "最白的乌鸦", 75, "txt", include_reviews=True),
+            "请勿高考时渡劫-最白的乌鸦-75章-含书评.txt",
+        )
+        # Verify 10-point negated-negative praise is classified as positive (not negative)
+        self.assertEqual(
+            ccs.classify_reader_comment("节奏最不拖沓，描写最不敷衍，熬夜追读根本停不下来！", rating=10.0),
+            "positive",
+        )
+        bundled_txt = build_chapters_download_text(
+            title="请勿高考时渡劫",
+            author="最白的乌鸦",
+            category="都市",
+            book_url="https://www.qidian.com/book/1036010291/",
+            stats_text="连载中",
+            chapters=[
+                {
+                    "chapter_num": 1,
+                    "title": "第一章 同桌说她穿越了",
+                    "content": "周游美好的一天是从早上结束的。\n\n今天是暑假最后一天。",
+                }
+            ],
+            fmt="txt",
+            book_reviews=parsed_ugc,
+            para_comments_by_ch={
+                1: [
+                    {
+                        "para_index": 0,
+                        "comment_count": 493,
+                        "sentiment": "highlight",
+                        "top_comments": [{"author": "心期六", "likes": 2515, "content": "[fn=32]三刷了，原来伏笔这么早就埋下了"}],
+                    },
+                    {
+                        "para_index": 1,
+                        "comment_count": 252,
+                        "sentiment": "highlight",
+                        "top_comments": [],
+                    },
+                ]
+            },
+            include_reviews=True,
+        )
+        self.assertIn("【读者书评与口碑精选】", bundled_txt)
+        self.assertIn("漫剧狂粉", bundled_txt)
+        self.assertIn("严苛书虫", bundled_txt)
+        self.assertIn("── 本章热门段评精选 ──", bundled_txt)
+        self.assertIn("心期六(赞2515)：三刷了，原来伏笔这么早就埋下了", bundled_txt)
+        self.assertNotIn("[fn=32]", bundled_txt)
+        # Empty-shell paragraph row (no top_comments) must NOT be emitted
+        self.assertNotIn("252条段评", bundled_txt)
+
+        # 5b. Verify global toggle `reviews_in_ai_enabled` suppresses AI prompt injection without blocking export
+        from app.services import llm_service as ls
+        from app.services.memory_service import load_benchmark_exemplars, load_benchmark_pacing_guide
+
+        with database.db_session() as conn:
+            bm_rid = conn.execute(
+                """
+                INSERT INTO book_deconstruct_reports (
+                    book_key, platform, book_id, title, chapters_analyzed, report_json, status, created_at, updated_at
+                )
+                VALUES (?, 'qidian', 'bm_toggle_1', '开关测试标杆书', 3, ?, 'done', ?, ?)
+                """,
+                (
+                    "qidian:bm_toggle_1",
+                    json.dumps(
+                        {
+                            "pacing_and_expectation": {"climax_cycle": "每2章一小爽"},
+                            "reader_feedback_audit": {
+                                "poison_points": [{"issue": "反派降智", "avoidance_rule": "反派必须有合理动机"}]
+                            },
+                        },
+                        ensure_ascii=False,
+                    ),
+                    now,
+                    now,
+                ),
+            ).lastrowid
+            conn.execute(
+                """
+                INSERT INTO deconstruct_exemplars (
+                    report_id, book_title, chapter_num, scene_type, pattern_tag, technique_note,
+                    excerpt, reader_heat, reader_verdict, created_at
+                )
+                VALUES (?, '开关测试标杆书', 1, 'battle', '反杀', '短句加速', '剑光如雪。', 320, '读者盛赞爽感拉满', ?)
+                """,
+                (bm_rid, now),
+            )
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('reviews_in_ai_enabled', 'false') "
+                "ON CONFLICT(key) DO UPDATE SET value = 'false'"
+            )
+        ls.invalidate_settings_cache()
+        try:
+            self.assertFalse(ls.is_reviews_in_ai_enabled())
+            guide_off = load_benchmark_pacing_guide(bm_rid)
+            self.assertIn("每2章一小爽", guide_off)
+            self.assertNotIn("读者实测避坑", guide_off)
+            ex_off = load_benchmark_exemplars(bm_rid, limit=2)
+            self.assertEqual(len(ex_off), 1)
+            self.assertNotIn("读者实测：", ex_off[0]["content"])
+
+            with database.db_session() as conn:
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES ('reviews_in_ai_enabled', 'true') "
+                    "ON CONFLICT(key) DO UPDATE SET value = 'true'"
+                )
+            ls.invalidate_settings_cache()
+            self.assertTrue(ls.is_reviews_in_ai_enabled())
+            guide_on = load_benchmark_pacing_guide(bm_rid)
+            self.assertIn("读者实测避坑", guide_on)
+            ex_on = load_benchmark_exemplars(bm_rid, limit=2)
+            self.assertIn("读者实测：", ex_on[0]["content"])
+        finally:
+            ls.invalidate_settings_cache()
+
+        # 6. Retry failed book deconstruct report in-place without deleting or needing an active rank_item
+        from app.services import trend_deconstruct_service as tds
+
+        with database.db_session() as conn:
+            err_rid = conn.execute(
+                """
+                INSERT INTO book_deconstruct_reports (
+                    book_key, platform, book_id, book_url, title, author, category,
+                    synopsis, chapters_analyzed, status, progress, progress_detail, error_msg, created_at, updated_at
+                )
+                VALUES (
+                    'fanqie:retry_test_999', 'fanqie', '999', 'https://fanqienovel.com/page/999',
+                    '失败重试测试书', '测试作者', '都市高武', '测试简介', 0, 'error', 0,
+                    '拆解《失败重试测试书》前 5 章失败', 'timeout', ?, ?
+                )
+                """,
+                (now, now),
+            ).lastrowid
+
+        scheduled_coros = []
+
+        def _capture_task(coro, name=""):
+            scheduled_coros.append(name)
+            coro.close()
+            return None
+
+        with patch.object(tds, "tm_track_background_task", side_effect=_capture_task):
+            retry_res = start_retry_book_report_task(err_rid)
+
+        self.assertEqual(retry_res["report_id"], err_rid)
+        self.assertEqual(retry_res["status"], "running")
+        self.assertEqual(retry_res["chapter_count"], 5)
+        self.assertIn(f"deconstruct_retry:{err_rid}", scheduled_coros)
+        refreshed_rep = tds.get_book_report(err_rid)
+        self.assertEqual(refreshed_rep["status"], "running")
+        self.assertEqual(refreshed_rep["error_msg"], "")
+
+        # 7. Background rate-limited export comments prefetch task registration
+        from app.routers.trends import (
+            PrefetchExportCommentsRequest,
+            _start_export_comments_prefetch_task,
+        )
+        from app.services import task_manager as tm
+
+        prefetch_coros = []
+
+        def _capture_prefetch(coro, name=""):
+            prefetch_coros.append(name)
+            coro.close()
+            return None
+
+        with patch.object(tm, "track_background_task", side_effect=_capture_prefetch):
+            pf_res = _start_export_comments_prefetch_task(
+                kind="report",
+                target_id=err_rid,
+                platform="qidian",
+                book_id="1010868264",
+                book_url="https://www.qidian.com/book/1010868264/",
+                title="诡秘之主",
+                author="爱潜水的乌贼",
+                category="玄幻",
+                stats_text="",
+                rag_book_id=0,
+                report_id=err_rid,
+                payload=PrefetchExportCommentsRequest(
+                    format="txt",
+                    chapter_count=0,
+                    all_free=True,
+                    comment_scope="all",
+                    top_hot_paras=3,
+                ),
+            )
+        self.assertEqual(pf_res["status"], "running")
+        self.assertTrue(any(n.startswith("export_comments_prefetch:") for n in prefetch_coros))
+        pf_task = tm.get_task(pf_res["task_id"])
+        self.assertIsNotNone(pf_task)
+        self.assertEqual(pf_task["task_type"], "export_comments_prefetch")
+        self.assertIn("全部章节段评", pf_task["title"])

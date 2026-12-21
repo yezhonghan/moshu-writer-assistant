@@ -1,0 +1,1438 @@
+import json
+import math
+import re
+from typing import Dict, List, Any, Optional, Tuple
+
+STYLE_SCENE_META: List[Dict[str, str]] = [
+    {"key": "global", "label": "全局基础与禁忌", "desc": "叙事视角、人味来源、全局句式习惯与禁用词反例"},
+    {"key": "battle", "label": "战斗 / 打斗交锋", "desc": "短句密度、重心与招式物理链、受击反馈、杀伐节奏"},
+    {"key": "dialogue", "label": "群像对话 / 交锋", "desc": "口癖区分、潜台词比例、台词带动作、去“XXX道”"},
+    {"key": "thrill", "label": "装逼打脸 / 爆发", "desc": "先抑后扬铺垫、信息差揭晓、旁观者震惊反应链"},
+    {"key": "daily", "label": "日常过渡 / 发育", "desc": "生活烟火气、舒缓吐槽感、资源收获落袋节奏"},
+    {"key": "suspense", "label": "悬疑诡异 / 铺垫", "desc": "感官细节、信息留白、压迫感递进与章末钩子"},
+    {"key": "scene", "label": "环境 / 场景描写", "desc": "五感锚点、空间动线、环境与人物交互"},
+]
+STYLE_SCENE_KEYS = [item["key"] for item in STYLE_SCENE_META]
+
+
+def parse_style_fingerprint(raw: str) -> Dict[str, str]:
+    scenes: Dict[str, str] = {k: "" for k in STYLE_SCENE_KEYS}
+    text = (raw or "").strip()
+    if not text:
+        return scenes
+    if text.startswith("{"):
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                src = obj.get("scenes") if isinstance(obj.get("scenes"), dict) else obj
+                matched = False
+                for k in STYLE_SCENE_KEYS:
+                    if k in src and isinstance(src[k], str):
+                        scenes[k] = src[k]
+                        matched = True
+                if matched:
+                    return scenes
+        except Exception:
+            pass
+    scenes["global"] = raw
+    return scenes
+
+
+def serialize_style_fingerprint(scenes: Dict[str, str]) -> str:
+    clean = {k: (scenes.get(k) or "").strip() for k in STYLE_SCENE_KEYS}
+    if all(not v for k, v in clean.items() if k != "global"):
+        return clean["global"]
+    return json.dumps({"__scene_styles__": True, "scenes": clean}, ensure_ascii=False, indent=2)
+
+
+def parse_multi_scene_extraction(raw: str) -> Dict[str, str]:
+    scenes = {k: "" for k in STYLE_SCENE_KEYS}
+    pattern = re.compile(r"##\s*\[SCENE:(global|battle|dialogue|thrill|daily|suspense|scene)\][^\n]*\n", re.IGNORECASE)
+    matches = list(pattern.finditer(raw or ""))
+    if not matches:
+        scenes["global"] = (raw or "").strip()
+        return scenes
+    for idx, m in enumerate(matches):
+        key = m.group(1).lower()
+        start = m.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw)
+        if key in scenes:
+            scenes[key] = raw[start:end].strip()
+    return scenes
+
+
+def infer_style_scene(reference_focus: str = "", hint_text: str = "") -> str:
+    t = (hint_text or "").lower()
+    if any(w in t for w in ["战斗", "打斗", "厮杀", "交手", "出剑", "拳", "斩", "杀招", "围攻", "突破反杀"]):
+        return "battle"
+    if any(w in t for w in ["打脸", "装逼", "震惊", "拍卖", "比试", "大比", "揭晓", "碾压", "逆袭"]):
+        return "thrill"
+    if any(w in t for w in ["诡异", "悬疑", "线索", "试探", "潜入", "暗查", "密室", "怪谈", "压迫"]):
+        return "suspense"
+    if any(w in t for w in ["日常", "种田", "修炼", "炼丹", "交易", "市井", "闲聊", "复盘", "过渡"]):
+        return "daily"
+    if any(w in t for w in ["环境", "风景", "建筑", "地貌", "氛围", "空间", "描写"]):
+        return "scene"
+    if any(w in t for w in ["对话", "谈判", "争执", "嘴炮", "质问", "议事"]) or reference_focus == "dialogue_tension":
+        return "dialogue"
+    if reference_focus == "plot_thrill":
+        return "thrill"
+    return "global"
+
+
+def resolve_style_fingerprint_for_scene(
+    raw: str,
+    style_scene: str = "auto",
+    reference_focus: str = "",
+    hint_text: str = "",
+) -> str:
+    scenes = parse_style_fingerprint(raw)
+    blocks: List[str] = []
+    if scenes.get("global", "").strip():
+        blocks.append(f"【全局基础文风与个人禁忌（必须严格执行）】\n{scenes['global'].strip()[:1400]}")
+
+    target = style_scene or "auto"
+    if target == "auto":
+        target = infer_style_scene(reference_focus, hint_text)
+
+    if target != "global" and target in scenes and scenes[target].strip():
+        label = next((x["label"] for x in STYLE_SCENE_META if x["key"] == target), target)
+        blocks.append(f"【当前场景专属文风约束：{label}（优先严格贴合）】\n{scenes[target].strip()[:1200]}")
+    return "\n\n".join(blocks)
+
+
+# P1-5: 软化副词走独立密度阈值；对话引号内的台词不参与此统计。
+SOFTENING_ADVERB_PATTERN = r"微微|缓缓|不由得|不禁|顿时|仿佛|赫然|极其"
+SOFTENING_ADVERB_TIP = "软化副词过量：检查是否可删去直接写动词（每1000字≤2次不计罚）"
+NOT_BUT_PATTERN = r"不是.{1,15}而是"
+DIALOGUE_QUOTE_RE = re.compile(r"“[^”]*”|「[^」]*」|『[^』]*』|\"[^\"]*\"")
+
+# P1-2: 白金质感正向范例池（塑料套壳 vs 白金质感），每组物件与场景互不相同。
+# 调用方按章传入同一 example_seed 即可在章间轮换，同章各拍保持同一 seed 以命中 Prompt Prefix Cache。
+POSITIVE_CRAFT_EXAMPLES = [
+    (
+        "塑料套壳（禁止）：“他眼神微眯，指节发白，心中掀起惊涛骇浪，空气仿佛凝固了。就在这时，他嘴角微微上扬，不是愤怒，而是冷笑。”",
+        "白金质感（效仿）：“杯沿磕在案几上，茶水晃出半指宽的湿痕。他把茶碗推远两寸，视线从对方腰间玉牌移到那张发红的脸上：‘价钱不对。’”",
+    ),
+    (
+        "塑料套壳（禁止）：“他心头一震，不由得倒吸一口凉气，全场哗然，气氛瞬间压抑。他缓缓抬眼，眼中闪过一丝寒光。”",
+        "白金质感（效仿）：“门轴吱呀一声，尘土从门框上簌簌落下，落了他一肩。他伸手抵住门板，没急着进，先拿指腹蹭掉门槛上那枚新脚印的泥边。”",
+    ),
+    (
+        "塑料套壳（禁止）：“她气得浑身发抖，脸色铁青，内心无比愤怒，指尖都攥得发白。”",
+        "白金质感（效仿）：“他两指捏住袖口那道开线的缝，慢慢拧了半圈，布料发出细小的撕裂声。手背青筋跳了一下，他才把袖子放下，抬脚跨过门槛。”",
+    ),
+    (
+        "塑料套壳（禁止）：“灯光昏暗，他感到一阵不安，仿佛有什么不好的预感，思绪万千。”",
+        "白金质感（效仿）：“灯芯爆了个火花，窗棂上的影子跟着一晃。他伸手把灯罩往里推了半寸，风从窗缝里钻进来，吹得纸角啪嗒一声贴回窗框。”",
+    ),
+    (
+        "塑料套壳（禁止）：“他一步步往上走，心情沉重，心底泛起一丝悲凉，眼神变得复杂。”",
+        "白金质感（效仿）：“石阶上苔痕被鞋底碾出一道湿印，他踩到第三级时脚跟一滑，指尖按住旁边的石缝，抠出半嵌在泥里的碎瓷片。”",
+    ),
+]
+
+AI_BLACKLIST_PATTERNS = [
+    (r"指节发白", "高频AI词冠军：建议改为具体握持力度/青筋/器物反馈"),
+    (NOT_BUT_PATTERN, "高频AI句式亚军：建议拆成干脆的短句或直接陈述"),
+    (r"并非.{1,15}而是", "高频AI句式：建议拆成直接动作或判断"),
+    (r"他顿了顿|她顿了顿", "高频AI词季军：建议改为具体动作（端茶/抬眼/停步）"),
+    (r"眼中闪过一丝|眸中闪过一丝", "套壳神态：建议写具体视线移动或微表情"),
+    (r"嘴角微微上扬|嘴角微扬|勾起一抹冷笑", "套壳神态：建议改为人物专属笑法或动作"),
+    (r"空气仿佛凝固|气氛瞬间压抑", "万能环境模板：建议改为声音消失/风声/器物细节"),
+    (r"倒吸一口凉气|全场哗然", "工具人反应模板：建议写具体配角的动作与台词"),
+    (r"就在这时|下一刻|与此同时|话音刚落|殊不知", "过渡副词成瘾：建议用声音打断或物件变化转场"),
+    (SOFTENING_ADVERB_PATTERN, SOFTENING_ADVERB_TIP),
+    (r"眼神微眯|双眼微眯|声音低沉|语气平静|毫无波澜", "面瘫套壳描写：建议用具体手部动作、停顿或环境声替代"),
+    (r"心中掀起惊涛骇浪|脑海轰然一震|如遭雷击", "廉价震惊模板：建议写具体呼吸停滞/手抖/器物掉落"),
+    (r"缓缓吐出一口浊气|深吸一口气", "高频过渡废话：直接切入下一个动作或台词"),
+    (r"脸色铁青|面色阴沉如水|瞳孔骤缩", "陈旧反应词：建议替换为下颌绷紧/脚步后撤/指尖敲桌等具体反应"),
+]
+
+ENDING_CLICHES = [
+    r"这只是开始",
+    r"全新的篇章",
+    r"命运的齿轮",
+    r"他知道.{0,15}才刚刚开始",
+    r"或许这就是",
+]
+
+PSYCH_TELL_PATTERNS = [
+    (r"心中暗想|心里暗道|内心暗自|暗自思忖", "心理直述过重：改为动作、停顿或具体反应"),
+    (r"感到一阵.{1,8}(愤怒|绝望|恐惧|寒意|窒息|屈辱|震惊|不安)", "抽象情绪播报：把情绪转化为呼吸/肌肉/器物反馈"),
+    (r"内心(无比|极其|十分)(激动|震撼|愤怒|冰冷|复杂|平静)", "抽象情绪标签：删去情绪词直接写动作细节"),
+    (r"情绪复杂|思绪万千|百感交集|五味杂陈", "空洞心理套话：改为具体视线落点或下意识动作"),
+    (r"心中涌起一股|心底泛起一丝", "高频AI心理起手式：改为生理反应或环境反衬"),
+]
+
+# Scene-adaptive LLM sampling & repetition-penalty presets (Writing Engine 3.0)
+SCENE_SAMPLING_PROFILES: Dict[str, Dict[str, float]] = {
+    "battle": {"temperature": 0.72, "frequency_penalty": 0.35, "presence_penalty": 0.25},
+    "dialogue": {"temperature": 0.82, "frequency_penalty": 0.30, "presence_penalty": 0.25},
+    "thrill": {"temperature": 0.78, "frequency_penalty": 0.32, "presence_penalty": 0.20},
+    "suspense": {"temperature": 0.68, "frequency_penalty": 0.28, "presence_penalty": 0.20},
+    "daily": {"temperature": 0.80, "frequency_penalty": 0.25, "presence_penalty": 0.18},
+    "scene": {"temperature": 0.76, "frequency_penalty": 0.35, "presence_penalty": 0.25},
+    "global": {"temperature": 0.76, "frequency_penalty": 0.28, "presence_penalty": 0.20},
+}
+
+
+def get_scene_sampling_params(scene_type: str = "global") -> Dict[str, float]:
+    key = (scene_type or "global").strip().lower()
+    return dict(SCENE_SAMPLING_PROFILES.get(key, SCENE_SAMPLING_PROFILES["global"]))
+
+
+def extract_overused_phrases_local(text: str, min_count: int = 3) -> List[str]:
+    """Zero-cost local detector for overused 3-4 char action/cliché phrases inside a chapter."""
+    if not text or len(text) < 120:
+        return []
+    stop_phrases = {
+        "没有", "不是", "已经", "一个", "自己", "这个", "那个", "什么", "怎么", "他们",
+        "我们", "可以", "因为", "所以", "但是", "不过", "只是", "看着", "说道", "这时候",
+        "不知道", "忍不住", "一下子", "这一刻", "一瞬间", "看起来", "好像是", "并没有",
+    }
+    counts: Dict[str, int] = {}
+    for run in re.findall(r"[\u4e00-\u9fff]{3,}", text):
+        rlen = len(run)
+        for n in (3, 4):
+            if rlen < n:
+                continue
+            for i in range(0, rlen - n + 1):
+                seg = run[i : i + n]
+                if seg in stop_phrases:
+                    continue
+                counts[seg] = counts.get(seg, 0) + 1
+    repeated = [
+        (cnt, len(p), p)
+        for p, cnt in counts.items()
+        if cnt >= min_count
+    ]
+    repeated.sort(key=lambda x: (-x[0], -x[1], x[2]))
+    chosen: List[str] = []
+    for _cnt, _ln, phrase in repeated:
+        if any(phrase in c or c in phrase for c in chosen):
+            continue
+        chosen.append(phrase)
+        if len(chosen) >= 8:
+            break
+    return chosen
+
+
+def run_de_ai_check(text: str) -> Dict[str, Any]:
+    lines = text.splitlines()
+    total_chars = len(re.sub(r"\s+", "", text))
+    non_empty_lines = [(idx, l.strip()) for idx, l in enumerate(lines, start=1) if l.strip()]
+    non_empty_paras = len(non_empty_lines)
+    # P1-5: 对话引号内的台词不参与心理直述与副词密度统计，避免台词中的情绪表达被误判为叙述套壳。
+    narration_lines = [DIALOGUE_QUOTE_RE.sub("", line) for line in lines]
+
+    blacklist_hits: List[Dict[str, Any]] = []
+    psych_tell_hits: List[Dict[str, Any]] = []
+    for idx, line in enumerate(lines, start=1):
+        narr_line = narration_lines[idx - 1]
+        for pattern, tip in AI_BLACKLIST_PATTERNS:
+            if pattern == SOFTENING_ADVERB_PATTERN:
+                continue  # 软化副词改走下方按千字的密度阈值
+            if pattern == NOT_BUT_PATTERN:
+                # 同一句内出现 >=2 次才算命中，减少合法“不是A而是B”句式的误杀
+                clauses = [s for s in re.split(r"[。！？；;\n]+", line) if len(re.findall(pattern, s)) >= 2]
+                if clauses:
+                    clause_matches = re.findall(pattern, clauses[0])
+                    blacklist_hits.append(
+                        {
+                            "line": idx,
+                            "match": clause_matches[0] if clause_matches else pattern,
+                            "count": sum(len(re.findall(pattern, s)) for s in clauses),
+                            "tip": tip,
+                            "snippet": line.strip()[:80],
+                        }
+                    )
+                continue
+            matches = re.findall(pattern, line)
+            if matches:
+                blacklist_hits.append(
+                    {
+                        "line": idx,
+                        "match": matches[0],
+                        "count": len(matches),
+                        "tip": tip,
+                        "snippet": line.strip()[:80],
+                    }
+                )
+        for pattern, tip in PSYCH_TELL_PATTERNS:
+            matches = re.findall(pattern, narr_line)
+            if matches:
+                m_obj = re.search(pattern, narr_line)
+                exact_match = m_obj.group(0) if m_obj else str(matches[0])
+                psych_tell_hits.append(
+                    {
+                        "line": idx,
+                        "match": exact_match,
+                        "count": len(matches),
+                        "tip": tip,
+                        "snippet": line.strip()[:80],
+                    }
+                )
+
+    # P1-5: 软化副词按密度计分——每 1000 字允许 <=2 次（短拍至少给 2 次余量），仅超出部分按次扣分。
+    softening_matches: List[Tuple[int, str]] = []
+    for idx, narr_line in enumerate(narration_lines, start=1):
+        for m in re.findall(SOFTENING_ADVERB_PATTERN, narr_line):
+            softening_matches.append((idx, m))
+    adverb_allowance = max(2, int(total_chars * 2 / 1000))
+    excess_adverbs = softening_matches[adverb_allowance:]
+    if excess_adverbs:
+        excess_line = excess_adverbs[0][0]
+        blacklist_hits.append(
+            {
+                "line": excess_line,
+                "match": excess_adverbs[0][1],
+                "count": len(excess_adverbs),
+                "tip": SOFTENING_ADVERB_TIP,
+                "snippet": lines[excess_line - 1].strip()[:80],
+            }
+        )
+
+    long_paragraphs: List[Dict[str, Any]] = []
+    for idx, stripped in non_empty_lines:
+        if len(stripped) > 150 and not stripped.startswith("#"):
+            long_paragraphs.append(
+                {
+                    "line": idx,
+                    "length": len(stripped),
+                    "snippet": stripped[:80] + "...",
+                }
+            )
+
+    # Structural Check 1: Consecutive paragraphs starting with the same subject/pronoun (>=3 in a row)
+    consecutive_subject_runs: List[Dict[str, Any]] = []
+    prev_lead = ""
+    run_start_line = 0
+    run_len = 0
+    for idx, stripped in non_empty_lines:
+        if stripped.startswith(("“", "「", "#", "-", "*")):
+            lead = ""
+        else:
+            m_lead = re.match(r"^(他|她|它|[\u4e00-\u9fff]{2,3})(?=[，。、的把将被在向从往又却只已正刚缓微抬低转看望笑冷沉])", stripped)
+            lead = m_lead.group(1) if m_lead else ""
+        if lead and lead == prev_lead:
+            run_len += 1
+        else:
+            if run_len >= 3 and prev_lead:
+                consecutive_subject_runs.append(
+                    {"start_line": run_start_line, "subject": prev_lead, "count": run_len}
+                )
+            prev_lead = lead
+            run_start_line = idx
+            run_len = 1 if lead else 0
+    if run_len >= 3 and prev_lead:
+        consecutive_subject_runs.append(
+            {"start_line": run_start_line, "subject": prev_lead, "count": run_len}
+        )
+
+    # Structural Check 2: Stylometric burstiness & rhythm metrics
+    sentences = [s.strip() for s in re.split(r"[。！？…\n]+", text) if len(s.strip()) > 1]
+    sent_lens = [len(s) for s in sentences]
+    avg_sentence_len = round(sum(sent_lens) / max(1, len(sent_lens)), 1)
+    if len(sent_lens) >= 2:
+        variance = sum((x - avg_sentence_len) ** 2 for x in sent_lens) / len(sent_lens)
+        sentence_len_std = round(math.sqrt(variance), 1)
+    else:
+        sentence_len_std = 0.0
+
+    short_paras = sum(1 for _, p in non_empty_lines if len(p) <= 60)
+    short_para_ratio = round(short_paras / max(1, non_empty_paras), 3)
+    quoted_chars = sum(len(m) for m in re.findall(r"[“「]([^”」]*)[”」]", text))
+    dialogue_ratio = round(min(1.0, quoted_chars / max(1, total_chars)), 3)
+
+    # Structural Check 3: Overused phrase echoes within the same beat/chapter
+    repeated_phrases = extract_overused_phrases_local(text, min_count=3)
+
+    structural_warnings: List[str] = []
+    if len(sent_lens) >= 8 and sentence_len_std < 4.5:
+        structural_warnings.append(
+            f"句长过于均匀（均长 {avg_sentence_len} 字，标准差仅 {sentence_len_std}），缺乏短句爆破与长短错落"
+        )
+    if consecutive_subject_runs:
+        for run in consecutive_subject_runs[:3]:
+            structural_warnings.append(
+                f"第 {run['start_line']} 行起连续 {run['count']} 段均以「{run['subject']}」开头，存在排比机器感"
+            )
+    if repeated_phrases:
+        structural_warnings.append(
+            f"高频复读短语（>=3次）：{'、'.join(repeated_phrases[:5])}"
+        )
+
+    tail_lines = [p for _, p in non_empty_lines][-10:]
+    tail_text = "\n".join(tail_lines)
+    ending_warnings = [p for p in ENDING_CLICHES if re.search(p, tail_text)]
+
+    total_hit_count = sum(h["count"] for h in blacklist_hits)
+    psych_hit_count = sum(h["count"] for h in psych_tell_hits)
+    penalty = (
+        total_hit_count * 4
+        + psych_hit_count * 4
+        + len(long_paragraphs) * 5
+        + len(ending_warnings) * 15
+        + len(consecutive_subject_runs) * 6
+        + (5 if (len(sent_lens) >= 8 and sentence_len_std < 4.5) else 0)
+        + min(10, len(repeated_phrases) * 2)
+    )
+    score = max(0, 100 - penalty)
+
+    return {
+        "total_chars": total_chars,
+        "non_empty_paragraphs": non_empty_paras,
+        "score": score,
+        "total_hit_count": total_hit_count,
+        "blacklist_hits": blacklist_hits,
+        "psych_tell_hits": psych_tell_hits,
+        "long_paragraphs": long_paragraphs,
+        "ending_warnings": ending_warnings,
+        "consecutive_subject_runs": consecutive_subject_runs,
+        "repeated_phrases": repeated_phrases,
+        "structural_warnings": structural_warnings,
+        "style_metrics": {
+            "avg_sentence_len": avg_sentence_len,
+            "sentence_len_std": sentence_len_std,
+            "short_para_ratio": short_para_ratio,
+            "dialogue_ratio": dialogue_ratio,
+        },
+    }
+
+
+def build_asset_messages(project: Dict[str, Any], asset_type: str, extra_instruction: str) -> List[Dict[str, str]]:
+    title = project.get("title", "未命名小说")
+    genre = project.get("genre", "玄幻")
+    logline = project.get("logline", "")
+    outline_style = project.get("outline_style", "极简升级型")
+
+    system = (
+        "你是一位精通龙空论坛男频网文（玄幻、仙侠、高武、同人）工业化建库与大纲方法论的资深主笔与编辑。\n"
+        "请严格使用中文 Markdown 结构化表格与条目输出，内容紧凑、可直接查表指导正文写作，严禁堆砌空洞的百科全书废话。"
+    )
+
+    if asset_type == "world_bible":
+        user = f"""请为小说《{title}》（题材：{genre}，大纲流派：{outline_style}）生成【世界观与防崩设定集（World Bible）】。
+核心梗/立项简介：{logline or '请根据题材自行构思一个有强烈卖点与期待感的核心梗'}
+额外要求：{extra_instruction or '无'}
+
+请严格包含以下 5 个部分（并结合 2026 起点最新市场风向：检验金手指是否“改变了人与人之间的关系”，而非孤狼埋头升级）：
+## 1. 市场定位与核心梗锚定
+- 目标平台与受众画像（遵循“七分八股 + 三分创新 / 大盘子小切口”）
+- 核心梗与卖点（2~3条情绪标签）
+- 金手指规则闭环（优先游戏化/快反馈/低阅读障碍，忌抢戏话痨系统；说明它如何改变主角与他人的利益/竞争/情绪关系）
+- 冲突统一解决方式（防中后期卖点偏移）
+
+## 2. 大背景与生存环境
+- 风格定调与核心生存危机/地貌生态
+
+## 3. 阵营与地图“四根柱子”（防套娃换图）
+用 Markdown 表格列出当前大地图的 4 个顶尖势力（秩序/中立/混乱三阵营分布），包含：所属阵营 | 顶尖势力(柱子) | 核心目标 | 独门绝学/核心资源 | 内部/外部关系 | 代表性关键角色。
+
+## 4. 力量体系（维度分化 + 百格表现力刻度尺）
+严禁纯数值叠加！用表格锚定：1阶(5分) -> 2阶(20分) -> 3阶(50分) -> 顶阶(100分)，列明：境界/等级 | 核心提升维度 | 对应百格刻度 | 寿元/社会特权 | 代表人物。
+
+## 5. 核心要素资料库
+列出至少 12~20 项高潮素材（功法/战技、核心宝物/稀缺资源、隐秘遗迹/副本）。"""
+
+    elif asset_type == "character_matrix":
+        from .memory_service import select_relevant_markdown_sections
+
+        world_ctx = select_relevant_markdown_sections(
+            project.get("world_bible") or "",
+            f"{logline}\n{extra_instruction}\n势力 角色 力量体系",
+            max_chars=3600,
+            always_include_hints=("核心梗", "金手指", "势力", "力量体系"),
+        )
+        user = f"""请为小说《{title}》（题材：{genre}）生成【人物卡与网状角色池（Character Matrix）】。
+核心梗：{logline}
+已有世界观参考：
+{world_ctx or '暂未生成世界观，请结合题材设定'}
+额外要求：{extra_instruction or '无'}
+
+请严格按龙空方法论 + 2026 最新人设风向输出：
+- **男主风向**：苟 + 智商 + 冷静（情绪不轻易外露）+ 利己底色（有盘算与主观能动性），忌圣母、忌中二喊口号；
+- **女主风向**：淘汰傻白甜与冰山校花！需标签鲜明、有智商或地位能帮到主角、不倒贴的赵敏/黄蓉型；多女主需绑定事业主线，严禁绿帽/送女毒点。
+## 1. 核心角色卡（至少包含：主角、1~2位核心女主/女配、1位阶段天骄反派、1位终极幕后反派、1位关键推手长辈/引路人）
+每位角色必须包含九项人设与三线时间法：
+- 阵营定位（正方/反方/中方及梯队）
+- 类型模型 + 视觉标志
+- 语言风格 + 记忆点（口癖/小动作，每次出场必带）
+- 基本信息与身世背景
+- 表里反差（性格暗面）
+- 核心动机 & 价值观/态度
+- 人物三线时间法：过往（埋雷） -> 现在（交集） -> 未来（引爆/扩图）
+- 成长弧光 / 同步成长线
+- 人物小传（3~5个高光事件）
+
+## 2. 网状角色池与四阶关系进度表
+用表格列出：角色名 | 牵出源头(谁带出的) | 当前关系阶段(相遇/相识/相知/相恋/死敌) | 战力锚定 | 下一次复出/“藏着用”节点。
+（注意：多女主忌过早锁定单一情侣认同，好角色“藏着用”）
+
+## 3. “飞升/换图”引路人预埋清单
+写明当前地图引路人及新地图预设落脚点。"""
+
+    elif asset_type == "total_outline":
+        from .memory_service import select_relevant_markdown_sections
+
+        q = f"{logline}\n{extra_instruction}\n主线 升级 势力 反派"
+        world_ctx = select_relevant_markdown_sections(
+            project.get("world_bible") or "", q, max_chars=3000, always_include_hints=("核心梗", "金手指", "力量体系", "势力")
+        )
+        char_ctx = select_relevant_markdown_sections(
+            project.get("character_matrix") or "", q, max_chars=3000, always_include_hints=("主角", "核心角色", "反派")
+        )
+        user = f"""请为小说《{title}》（题材：{genre}，大纲流派：{outline_style}）生成【天地双线总纲与核心升级大纲】。
+核心梗：{logline}
+世界观摘要：{world_ctx}
+人物摘要：{char_ctx}
+额外要求：{extra_instruction or '无'}
+
+请包含：
+## 1. 天地双线总纲（滚动式，规划前期至中前期核心阶段）
+- 天线（世界顶点终局格局：过去 -> 现在 -> 未来变数）
+- 地线（主角阶段地图升级路径）
+- 三线并行检查（世界线当前暗流 / 剧情线当前核心目标 / 升级线当前目标）
+
+## 2. {outline_style} 核心路线表
+- 若为升级流/防卡文：输出【极简升级大纲六栏表】（阶段等级 | 核心BOSS/阻拦者 | 挑战前置条件 | 需凑齐功法/底牌 | 需凑齐装备/资源 | 击败后核心奖励与地位跃升）。
+- 若为高潮反推/强情绪：输出【核心阶段高潮反推序列】（预设高潮结局 -> 情绪铺垫链“九恶一好/压两次第三次爆发” -> 信息差设定 -> 配角反应链 -> 下幕变现物品）。
+- 若为同人：输出【同人四步法路线】（原著切入时间点 -> 蝴蝶效应 -> 原著资源截胡清单 -> 战力锚定）。
+
+## 3. 黄金三章（前 1 万字）破局设计
+写明第1-3章如何删掉设定旁白、立住危机感、主角主线行动与“实然<应然”三重期待。"""
+
+    else:  # volume_outlines
+        from .memory_service import select_relevant_markdown_sections
+
+        q = f"{logline}\n{extra_instruction}\n第一卷 高潮 细纲"
+        world_ctx = select_relevant_markdown_sections(
+            project.get("world_bible") or "", q, max_chars=2400, always_include_hints=("核心梗", "金手指", "力量体系")
+        )
+        char_ctx = select_relevant_markdown_sections(
+            project.get("character_matrix") or "", q, max_chars=2400, always_include_hints=("主角", "核心角色")
+        )
+        total_ctx = select_relevant_markdown_sections(
+            project.get("total_outline") or "", q, max_chars=3000, always_include_hints=("天地双线", "核心路线", "黄金三章")
+        )
+        user = f"""请为小说《{title}》（题材：{genre}）生成【第一卷/当前阶段故事卡与时间线细纲】。
+总纲参考：{total_ctx}
+世界观：{world_ctx}
+人物：{char_ctx}
+额外要求：{extra_instruction or '无'}
+
+请按蜜汁姬三级纲要 + 高潮反推格式输出：
+## 1. 本阶段故事卡（约 2~3 万字一个小高潮单元，规划 2~3 张故事卡）
+每张故事卡包含：
+- ① 预设高潮结局（8类高潮哪一种）
+- ② 情绪铺垫链（压矛盾三段法 / 九恶一好）
+- ③ 信息差设定（主角已知但旁人不知的底牌）
+- ④ 配角反应链（不看好 -> 惊讶 -> 震撼 -> 怀疑人生）
+- ⑤ 下幕变现物品（本次收获下一幕立刻用在哪）
+
+## 2. 时间线细纲（格式：`——[节点]——[核心事件]——[关键细节/打脸/人物反应]`）
+至少列出 10~15 个连续细纲节点，确保每 6000 字（约两章）有一次实质地位或资源跃升。"""
+
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def build_world_audit_messages(project: Dict[str, Any], extra_focus: str) -> List[Dict[str, str]]:
+    system = (
+        "你是一位挑剔、毒舌的起点资深主编与十年老书虫。\n"
+        "【严格约束】：禁止生成任何大纲或正文！只负责针对当前世界观设定疯狂挑刺提问（10个尖锐问题），"
+        "重点排查：1.战力体系中后期通胀/崩盘 2.地图四根柱子利益冲突是否够硬 3.金手指是否破坏核心爽点导致中期索然无味 4.前1万字危机感与驱动力。"
+    )
+    user = f"""书名：《{project.get('title', '')}》（{project.get('genre', '')}）
+核心梗：{project.get('logline', '')}
+重点排查方向：{extra_focus or '全面排雷'}
+
+世界观设定集草稿：
+{project.get('world_bible') or '（暂无世界观内容）'}
+
+请列出 10 个尖锐排雷问题，并附带你的【一线修改建议】："""
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def build_style_extract_messages(samples: str, scene_type: str = "all") -> List[Dict[str, str]]:
+    system = (
+        "你是一位资深网文编辑与文体分析师。请对作者提供的正文样本做工程化量化分析，严禁空洞夸奖。"
+    )
+    if scene_type != "all" and scene_type in STYLE_SCENE_KEYS:
+        meta = next((x for x in STYLE_SCENE_META if x["key"] == scene_type), {"label": scene_type, "desc": ""})
+        user = f"""以下是我提供的网文样本。请你**只聚焦提取【{meta['label']}】**（{meta['desc']}）这一类场景的量化文风指纹，输出可直接作为写作约束的硬规范：
+1. 【句式与节奏指标（4~6条）】：平均句长/短句占比、段落长度、动词/拟声/感官词密度、标点与停顿偏好。
+2. 【场景技法与人味锚点（3~5条）】：该场景下独有的推进手法、视角切换或情绪传导方式。
+3. 【本场景禁忌与反例（3条）】：该场景下绝对避免的套路与 AI 腔，每条附“反例1句 + 改写示例1句”。
+
+样本内容：
+{samples[:5000]}"""
+        return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+    user = f"""以下是我个人最满意的文风样本（或我想模仿的标杆片段）。请严格按以下 7 个场景标题分段输出，作为分场景文风指纹库（每个标题行必须一字不差保留 `[SCENE:xxx]` 标记）：
+
+## [SCENE:global] 全局基础与禁忌
+- 叙事视角与距离、全局平均句长、标点偏好、“人味来源”，以及 5 条个人禁忌清单（附反例+改写）。
+
+## [SCENE:battle] 战斗 / 打斗交锋
+- 短句密度、重心与物理动作链要求、受击反馈写法、严禁慢动作修饰词的规则。
+
+## [SCENE:dialogue] 群像对话 / 交锋
+- 口癖区分法、潜台词比例、台词带动作规则、去“XXX道”约束。
+
+## [SCENE:thrill] 装逼打脸 / 爆发
+- 先抑后扬铺垫比例、信息差揭晓瞬间写法、旁观者反应链要求。
+
+## [SCENE:daily] 日常过渡 / 发育
+- 生活烟火气与吐槽感、舒缓段落长度、收获与数值落袋节奏。
+
+## [SCENE:suspense] 悬疑诡异 / 铺垫
+- 五感压迫细节、信息留白尺度、章末悬念定格写法。
+
+## [SCENE:scene] 环境 / 场景描写
+- 空间锚点顺序、环境与人物交互规则、杜绝大段空洞风景堆砌。
+
+样本内容：
+{samples[:5500]}"""
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def build_chapter_summary_messages(chapter_num: int, title: str, content: str) -> List[Dict[str, str]]:
+    system = "你是长篇网文剧情记忆管理员，负责提炼极简、高密度的单章剧情记忆卡，防止后续写作遗忘设定与线索。"
+    user = f"""请为 第 {chapter_num} 章《{title}》提取【剧情记忆卡】（控制在 200 字以内）：
+- 【核心事件与结果】：
+- 【人物状态/关系/战力变化】：
+- 【已兑现与新增伏笔/下章钩子】：
+
+章节正文：
+{content[:6000]}"""
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def build_chapter_outline_messages(
+    project: Dict[str, Any],
+    chapter_num: int,
+    title_hint: str,
+    extra_instruction: str,
+    prev_summaries: str = "",
+    volume_memory: str = "",
+    open_foreshadows: str = "",
+    ledger_text: str = "",
+    benchmark_guide: str = "",
+) -> List[Dict[str, str]]:
+    from .memory_service import select_relevant_markdown_sections
+
+    q_blob = f"第{chapter_num}章 {title_hint}\n{extra_instruction}\n{prev_summaries[-800:]}"
+    world_ctx = select_relevant_markdown_sections(
+        project.get("world_bible") or "", q_blob, max_chars=2400, always_include_hints=("核心梗", "金手指", "力量体系")
+    )
+    char_ctx = select_relevant_markdown_sections(
+        project.get("character_matrix") or "", q_blob, max_chars=2400, always_include_hints=("主角", "核心角色")
+    )
+    plan_ctx = select_relevant_markdown_sections(
+        project.get("volume_outlines") or project.get("total_outline") or "", q_blob, max_chars=2600
+    )
+
+    system = (
+        "你是男频网文资深章纲策划。请严格按照龙空【单章章纲模板】拆解 5~8 个镜头节点，"
+        "控制“先铺垫旁人信息、后半段被动装逼/破局揭晓”，严禁泄露只有主角知道的信息差给尚未知情的配角，也严禁让主角未卜先知；必须标注【下幕变现物品】与【6000字收获点】。"
+    )
+    user = f"""小说：《{project.get('title', '')}》（{project.get('genre', '')}）
+世界观相关设定：{world_ctx or '（无）'}
+相关人物卡：{char_ctx or '（无）'}
+总纲/细纲参考：{plan_ctx or '（无）'}
+{f'【对标爆款节奏标尺】\n{benchmark_guide[:900]}\n' if benchmark_guide else ''}{f'【L2 卷级滚动总记忆】\n{volume_memory[:1200]}\n' if volume_memory else ''}{f'【L2.5 未回收长线伏笔清单】\n{open_foreshadows[:900]}\n' if open_foreshadows else ''}{f'【主角数值与资产硬账本】\n{ledger_text[:700]}\n' if ledger_text else ''}{f'【L1 近期剧情记忆】\n{prev_summaries}\n' if prev_summaries else ''}
+请生成 **第 {chapter_num} 章** 章纲（标题参考：{title_hint or '由你拟定'}）。
+补充要求：{extra_instruction or '无'}
+
+输出格式：
+**第 {chapter_num} 章：《章名》**
+- 本章核心目标与 6000 字收获点：
+- 信息差边界（配角知道什么 / 不知道什么）：
+- 下幕变现物品：
+- ——镜头 1（承接上章钩子 / 推进矛盾）：
+- ——镜头 2（铺垫旁人轻视 / 渲染困境难度）：
+- ——镜头 3（日常/小冲突加“鸿沟”落差）：
+- ——镜头 4（底牌触发 / 装逼打脸或破局）：
+- ——镜头 5（旁人震惊与地位/资源收获）：
+- ——镜头 6（抛出下一章钩子，卡在具体动作或台词上）："""
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def build_batch_chapter_outlines_messages(
+    project: Dict[str, Any],
+    start_chapter: int,
+    count: int,
+    extra_instruction: str,
+    prev_summaries: str = "",
+    volume_memory: str = "",
+    open_foreshadows: str = "",
+    ledger_text: str = "",
+    benchmark_guide: str = "",
+) -> List[Dict[str, str]]:
+    """Generate a cohesive multi-chapter arc (3-10 chapters) with explicit tension wave & payoff rhythm."""
+    from .memory_service import select_relevant_markdown_sections
+
+    end_chapter = start_chapter + count - 1
+    q_blob = f"第{start_chapter}章到第{end_chapter}章 {extra_instruction}\n{prev_summaries[-800:]}"
+    world_ctx = select_relevant_markdown_sections(
+        project.get("world_bible") or "", q_blob, max_chars=2400, always_include_hints=("核心梗", "金手指", "力量体系")
+    )
+    char_ctx = select_relevant_markdown_sections(
+        project.get("character_matrix") or "", q_blob, max_chars=2400, always_include_hints=("主角", "核心角色")
+    )
+    plan_ctx = select_relevant_markdown_sections(
+        project.get("volume_outlines") or project.get("total_outline") or "", q_blob, max_chars=2800
+    )
+
+    system = (
+        "你是起点白金级连载总编剧。请为作者连续规划一个紧凑的小高潮单元章纲序列，严格控制爽点波峰波谷曲线（每 2~3 章必有一次实质收获或打脸爆发），杜绝水文与吃书。\n"
+        "严格返回合法 JSON 对象，不要输出任何额外解释：\n"
+        '{"arc_theme":"本单元核心看点与情绪曲线","chapters":[{"chapter_num":1,"title":"章名(不要带第X章前缀)","pacing_role":"立危铺垫|蓄力试探|小高潮打脸|收获变现|大高潮爆发|悬念转折","tension_score":6,"outline":"完整的龙空单章章纲(含核心目标、信息差边界、下幕变现物品与5~6个镜头节点)"}]}'
+    )
+    user = f"""小说：《{project.get('title', '')}》（{project.get('genre', '')}）
+请连续规划 **第 {start_chapter} 章 至 第 {end_chapter} 章**（共 {count} 章）的连贯章纲：
+补充方向：{extra_instruction or '遵循本卷细纲，保持先抑后扬与高密度钩子'}
+
+【世界观相关设定】
+{world_ctx or '（无）'}
+
+【相关人物卡】
+{char_ctx or '（无）'}
+
+【卷细纲/总纲参考】
+{plan_ctx or '（无）'}
+
+{f'【对标爆款节奏标尺】\n{benchmark_guide[:900]}\n' if benchmark_guide else ''}{f'【L2 卷级滚动总记忆】\n{volume_memory[:1200]}\n' if volume_memory else ''}{f'【L2.5 未回收长线伏笔】\n{open_foreshadows[:900]}\n' if open_foreshadows else ''}{f'【主角硬账本】\n{ledger_text[:700]}\n' if ledger_text else ''}{f'【L1 近期剧情记忆】\n{prev_summaries}\n' if prev_summaries else ''}
+要求：
+1. 必须输出恰好 {count} 章，chapter_num 严格从 {start_chapter} 递增到 {end_chapter}；
+2. 相邻章的结尾钩子必须自然衔接到下一章镜头 1；
+3. `tension_score`（1-10）必须呈现波峰波谷节奏（例如 5 -> 6 -> 8 -> 6 -> 9），严禁连续 3 章平淡水文；
+4. 尽量回收或推进 1~2 条未回收长线伏笔，且严禁违背主角硬账本。"""
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def build_writer_messages(
+    mode: str,
+    platform_style: str,
+    reference_focus: str,
+    target_words: int,
+    instruction: str,
+    draft_text: str,
+    selected_text: str,
+    chapter_outline: str,
+    reference_snippets: List[Dict[str, Any]],
+    world_bible: str,
+    character_matrix: str,
+    style_fingerprint: str = "",
+    style_scene: str = "auto",
+    prev_memory: str = "",
+    volume_memory: str = "",
+    open_foreshadows: str = "",
+    benchmark_guide: str = "",
+    style_anchors: Optional[List[Dict[str, Any]]] = None,
+    lorebook_entities: Optional[List[Dict[str, Any]]] = None,
+    lorebook_relations: Optional[List[Dict[str, Any]]] = None,
+    ledger_items: Optional[List[Dict[str, Any]]] = None,
+    formulas: Optional[List[Dict[str, Any]]] = None,
+    character_voices: str = "",
+    self_book_recalls: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, str]]:
+    focus_map = {
+        "rhythm_action": "重点吸收参考片段的【叙事节奏、短句密度、动作链物理质感与环境交互】，切勿照抄原书人名地名。",
+        "plot_thrill": "重点吸收参考片段的【情绪铺垫链（先抑后扬）、信息差反差与配角震惊反应链】，将其套用到本书当前人物与设定中。",
+        "dialogue_tension": "重点吸收参考片段的【对话潜台词、人物口癖区分、台词自带动作与冷幽默张力】。",
+    }
+    focus_rule = focus_map.get(reference_focus, focus_map["rhythm_action"])
+
+    platform_rules = {
+        "qidian_classic": "【平台流派：起点剧情流】注重草蛇灰线与世界观厚重感，人物智商在线、利益纠葛真实，情绪铺垫充足后再爆发。",
+        "fanqie_fast": "【平台流派：番茄快节奏爽文】前 300 字必须见冲突，段落极短（2~3行一段），情绪直接痛快，每 2000 字必有一次小爽点或打脸。",
+        "feilu_cool": "【平台流派：飞卢脑洞爽文】开局即高潮，金手指反馈极快，节奏凌厉不拖泥带水，强代入感与高密度的震惊反应。",
+        "urban_brainhole": "【平台流派：都市脑洞流】接地气的现代生活细节 + 反常脑洞设定，着重金手指如何改变主角与身边人的利益和情感关系。",
+        "fanfic_immersion": "【平台流派：同人考据流】严格贴合原著势力体量与角色性格，善用原著信息差截胡机缘，制造合理的蝴蝶效应。",
+    }
+    platform_rule = platform_rules.get(platform_style, platform_rules["qidian_classic"])
+
+    if mode == "beat_sheet":
+        system = (
+            "你是男频网文两段式工业化编剧。现在【禁止直接写小说正文】！\n"
+            "请根据设定与章纲，先输出本章 7~10 拍的【节拍表 + 干净骨架】（具体事件、物理动作链、空间位置、核心台词、信息差边界），"
+            "严禁任何心理抒情和 AI 味修饰词，末尾以具体动作或台词定格并标注【骨架完】。"
+        )
+    else:
+        prep_w = int(target_words * 0.3)
+        climax_w = int(target_words * 0.5)
+        hook_w = max(150, target_words - prep_w - climax_w)
+        system = f"""你是一位精通龙空男频网文实战技法的白金作家。你的写作必须严格遵守以下铁律：
+1. **视听化与物理质感**：情绪必须转化为具体动作、生理反应与场景物件反馈；战斗拳拳到肉、写清重心与受击反馈；环境必须与人物产生交互（破除皮影戏）。
+2. **对话去冗余**：台词自带动作与潜台词，砍掉多余的“XXX道”；群像用口癖、停顿与立场区分。
+3. **绝对去 AI 味黑名单**：严禁使用“指节发白”“不是……而是……”“并非……而是……”“他顿了顿”“眼中闪过一丝”“嘴角微微上扬”“空气仿佛凝固”“倒吸一口凉气”“全场哗然”“就在这时”“下一刻”“殊不知”“微微/缓缓/不由得/不禁/顿时/仿佛/赫然”。
+4. **手机端节奏与收尾**：段落短小精悍（单段尽量不超过 120 字），严禁在章尾写任何总结升华句，结尾必须卡在具体动作、爆点台词或悬念画面上！
+5. **精准字数与节奏配比**：本次输出目标总字数约为 **{target_words} 字**（建议分配：铺垫/压矛盾约 {prep_w} 字 → 核心冲突/爆发约 {climax_w} 字 → 余波与下章钩子约 {hook_w} 字）。直接输出小说正文，不要输出多余解释。
+6. {platform_rule}
+7. **风格约束仲裁顺序（解决冲突）**：当【平台流派】【专属文风指纹】【文风节奏锚点】【对标指南】之间出现要求冲突时，一律按此优先级取舍：平台流派 > 专属文风指纹 > 文风节奏锚点 > 对标指南。低优先级约束不得违背高优先级约束；若仍无法兼顾，以平台流派与本铁律为准。"""
+
+    parts: List[str] = []
+    if style_fingerprint.strip():
+        resolved_style = resolve_style_fingerprint_for_scene(
+            style_fingerprint,
+            style_scene=style_scene,
+            reference_focus=reference_focus,
+            hint_text=f"{chapter_outline}\n{instruction}\n{selected_text}",
+        )
+        if resolved_style.strip():
+            parts.append(resolved_style)
+    if world_bible.strip():
+        parts.append(f"【当前小说世界观相关设定（按需抽取，严禁违背）】\n{world_bible[:3800]}")
+    if character_matrix.strip():
+        parts.append(f"【当前小说相关人物卡与口癖（严禁 OOC）】\n{character_matrix[:3600]}")
+    if character_voices.strip():
+        parts.append(f"【角色声纹与称呼铁律（逐字贴合口癖与称呼）】\n{character_voices.strip()[:1000]}")
+    if volume_memory.strip():
+        parts.append(f"【L2 卷级滚动总记忆与未回收伏笔（防长篇失忆）】\n{volume_memory[:2200]}")
+    if open_foreshadows.strip():
+        parts.append(f"【L2.5 永久长线未回收伏笔账本（50章+防遗忘，适时呼应或回收）】\n{open_foreshadows[:1200]}")
+    if prev_memory.strip():
+        parts.append(f"【L1 近期剧情记忆与上章结尾衔接（严禁吃书或断档）】\n{prev_memory[:2800]}")
+    if self_book_recalls:
+        recall_lines = ["【本书历史前文实录（Self-Book RAG 精准召回，可用于自然呼应细节）】"]
+        for item in self_book_recalls[:3]:
+            ch_n = item.get("chapter_num", "?")
+            ch_t = item.get("chapter_title", "")
+            snippet = str(item.get("content") or "").strip()[:320]
+            if snippet:
+                recall_lines.append(f"- [第{ch_n}章《{ch_t}》] {snippet}")
+        if len(recall_lines) > 1:
+            parts.append("\n".join(recall_lines))
+    if benchmark_guide.strip():
+        parts.append(benchmark_guide[:1600])
+    if style_anchors:
+        anchor_lines = [
+            "【正向文风节奏锚点（系统按当前场景自动匹配，只学习句长节奏、动作密度与对话质感，严禁照抄剧情人名）】"
+        ]
+        for idx, anc in enumerate(style_anchors[:2], start=1):
+            anchor_lines.append(
+                f"--- 节奏范本 {idx}（《{anc.get('book_title', '标杆')}》 | 均句长 {anc.get('avg_sentence_len', 0)} 字 | 对话 {round(float(anc.get('dialogue_ratio', 0)) * 100)}%）---\n"
+                f"{str(anc.get('content', ''))[:420]}"
+            )
+        parts.append("\n\n".join(anchor_lines))
+    if lorebook_entities:
+        lore_lines = ["【动态世界书触发条目（GraphRAG 2跳子图，仅含截至当前章的设定，严禁吃书）】"]
+        # P1-1: 普通模式同样施加上下文硬上限：最多 10 条，单条描述 300 字。
+        for ent in lorebook_entities[:10]:
+            lore_lines.append(
+                f"- [{ent.get('category', '实体')}] {ent.get('name')}（当前状态：{ent.get('status', '活跃')}）：{str(ent.get('description', ''))[:300]}"
+            )
+        if lorebook_relations:
+            lore_lines.append("【实体关系边】")
+            for rel in lorebook_relations:
+                lore_lines.append(
+                    f"- {rel.get('source_name')} —[{rel.get('relation_type')}]→ {rel.get('target_name')}：{rel.get('description', '')}"
+                )
+        parts.append("\n".join(lore_lines))
+    if ledger_items:
+        led_lines = ["【主角数值与资产硬账本（严格遵守，严禁数值透支或底牌失忆）】"]
+        for it in ledger_items:
+            val_str = it.get("text_value") or f"{it.get('numeric_value', 0):g}{it.get('unit', '')}"
+            led_lines.append(f"- [{it.get('category')}] {it.get('item_name')}：{val_str} {it.get('notes', '')}".strip())
+        parts.append("\n".join(led_lines))
+    if formulas:
+        f_lines = ["【已选桥段公式骨架（请按其节奏与情绪推进结构来写）】"]
+        for fm in formulas:
+            f_lines.append(f"--- 公式：《{fm.get('title')}》({fm.get('category')}) ---\n{fm.get('steps_md')}")
+        parts.append("\n\n".join(f_lines))
+    if chapter_outline.strip():
+        # P1-1: 与导演模式预算编译器对齐，章纲硬上限 3000 字。
+        parts.append(f"【本章细纲/章纲】\n{chapter_outline[:3000]}")
+
+    if reference_snippets:
+        ref_lines = [f"【精选参考片段（{focus_rule}）】"]
+        # P1-1: 参考片段最多保留 5 个、单个正文 1200 字（writer 层最多传 10 个，这里兜底）。
+        for idx, snip in enumerate(reference_snippets[:5], start=1):
+            tags_str = ", ".join(snip.get("tags", [])) or "通用"
+            ref_lines.append(
+                f"--- 参考片段 {idx}（来源：《{snip.get('book_title', '未知')}》 {snip.get('chapter_title', '')} | 标签：{tags_str}）---\n{str(snip.get('content', ''))[:1200]}"
+            )
+        parts.append("\n\n".join(ref_lines))
+
+    if mode == "expand_outline":
+        task_desc = f"请根据上述【本章细纲/章纲】、前文记忆与参考片段，扩写出约 {target_words} 字的小说正文。"
+    elif mode == "continue":
+        task_desc = f"请紧接下文已有草稿，结合参考片段的节奏与质感，继续往下写约 {target_words} 字。"
+    elif mode == "imitate_style":
+        task_desc = f"请深度模仿参考片段的叙事节奏、动作密度与爽感结构，围绕下述写作指令/草稿创作约 {target_words} 字的正文。"
+    elif mode == "beat_sheet":
+        task_desc = f"请为本章（目标篇幅 {target_words} 字）拆解 7~10 拍的【节拍表与干净动作骨架】，不要直接写完整正文。"
+    else:  # partial_rewrite
+        task_desc = f"请仅对下述【选中待改写片段】进行精修/扩写/风格重写（目标约 {target_words} 字），保留核心剧情信息并消除 AI 味，直接输出替换后的文本。"
+
+    if mode == "partial_rewrite" and selected_text.strip():
+        parts.append(f"【选中待改写片段】\n{selected_text}")
+    if draft_text.strip():
+        parts.append(f"【当前已有正文/草稿（上下文基准）】\n{draft_text[-2500:]}")
+    if instruction.strip():
+        parts.append(f"【作者额外指令】\n{instruction}")
+
+    parts.append(f"【执行任务】\n{task_desc}")
+
+    # P0-3: 长上下文会把 system 开头的铁律稀释（Lost-in-the-Middle）。在 user 末尾
+    # 复述最高优先级的三条硬约束，利用 recency 位置确保模型落笔前再次对齐。
+    if mode != "beat_sheet":
+        parts.append(
+            "【落笔前最终校验（最高优先级，务必逐条满足）】\n"
+            f"① 字数：正文控制在约 {target_words} 字，不要欠写或严重超写。\n"
+            "② 去 AI 味：全文不得出现“指节发白 / 不是……而是…… / 他顿了顿 / 眼中闪过一丝 / 嘴角微微上扬 / "
+            "空气仿佛凝固 / 倒吸一口凉气 / 全场哗然 / 就在这时 / 下一刻 / 殊不知”，并克制“微微/缓缓/不由得/顿时/仿佛/赫然”。\n"
+            "③ 收尾：结尾卡在具体动作、爆点台词或悬念画面，禁止任何总结与升华句。\n"
+            "④ 风格冲突时按：平台流派 > 专属文风指纹 > 节奏锚点 > 对标指南 取舍。"
+        )
+    return [{"role": "system", "content": system}, {"role": "user", "content": "\n\n".join(parts)}]
+
+
+def build_de_ai_rewrite_messages(text: str, issues_summary: str) -> List[Dict[str, str]]:
+    system = (
+        "你是男频网文去 AI 味终审编辑。请对给定正文做“最小干预式去 AI 味重构”，"
+        "保留原本全部剧情与信息点，执行以下 5 项手术：\n"
+        "1. 情绪转实体：将直接命名情绪的词改写为具体动作+生理反应+物件反馈。\n"
+        "2. 删词换句：彻底消除“不是……而是……”“指节发白”“他顿了顿”“眼中闪过一丝”“嘴角微扬”及“微微/缓缓/不由得/仿佛”等套壳词。\n"
+        "3. 拆短长段：将超过 120 字的大段拆分为适合手机阅读的短段。\n"
+        "4. 补足物理质感：动作增加重心与受击反馈。\n"
+        "5. 砍掉尾巴：删去文末任何升华总结，定格在动作或台词上。\n"
+        "直接输出改写后的正文，不要输出解释。"
+    )
+    user = f"""【检测出的问题清单】
+{issues_summary or '请全面排查高频AI套壳词、超长段落与章尾升华句。'}
+
+【待改写正文】
+{text}"""
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def build_entities_extract_from_assets_messages(world_bible: str, character_matrix: str) -> List[Dict[str, str]]:
+    system = "你是小说设定结构化助手。请从世界观和人物卡中提取核心实体（角色、势力、功法、宝物、地点、伏笔），严格输出 JSON 数组。"
+    user = f"""请提取 8~20 个最重要的实体，格式严格为 JSON 数组：
+[{{"name":"实体名","aliases":"别名1,别名2","category":"角色|势力|功法|宝物|地点|伏笔","status":"活跃|未出场|未回收","trigger_keywords":"关键词1,关键词2","description":"一句话核心设定与当前状态(40字以内)"}}]
+
+世界观：
+{world_bible[:3000]}
+
+人物卡：
+{character_matrix[:3000]}"""
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def build_director_beat_plan_messages(
+    *,
+    chapter_outline: str,
+    target_words: int,
+    platform_style: str,
+    world_bible: str,
+    character_matrix: str,
+    prev_memory: str,
+    volume_memory: str,
+    benchmark_guide: str,
+    lorebook_text: str,
+    ledger_text: str,
+    instruction: str,
+    open_foreshadows: str = "",
+    reference_snippets: Optional[List[Dict[str, Any]]] = None,
+    formulas: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, str]]:
+    """Stage 1 of Director Craft 2.0: T1 Architect plans beats with strict epistemic isolation & desensitized handoffs."""
+    beat_count = 4 if target_words <= 1500 else 5 if target_words <= 2600 else 6
+    avg_w = max(280, int(target_words / beat_count))
+    system = (
+        "你是起点白金级总导演兼分镜编剧。请把本章拆解为精确的逐拍分镜计划，用于驱动主笔在**信息隔离状态**下逐拍精写。\n"
+        "【反认知泄露核心铁律】：主笔写第 N 拍时绝不能看到第 N+1 拍的未来剧情，否则角色会未卜先知！\n"
+        "因此你必须为每一拍精准设计：\n"
+        "1. `pov_character`：锁定单一视角角色；\n"
+        "2. `emotion_level`：1~10 整数情绪水位天花板（避免中段提前透支高潮）；\n"
+        "3. `character_knowledge`：严格区分该拍时间点上「主角此刻已知 / 主角此刻未知（严禁提前察觉） / 在场配角此刻误判」；\n"
+        "4. `exit_handoff`：脱敏止步线——只写明本拍写到哪一个具体动作或台词立刻停笔，**绝不剧透下一拍将发生的反转**；\n"
+        "5. `do_not_touch`：负向禁区——只写明本拍禁止动用的底牌或禁止提前释放的冲突，**绝不泄露后续事件**。\n"
+        "严禁写正文！必须严格返回合法 JSON 对象：\n"
+        '{"chapter_hook_goal":"本章核心爽点与断章钩子","beats":[{"beat_no":1,"scene_type":"battle|dialogue|thrill|daily|suspense|scene","pov_character":"主角名","emotion_level":4,"goal":"本拍核心推进目标","character_knowledge":{"protagonist_knows":"主角此刻已知事实","protagonist_blind":"主角此刻绝不知道的事(禁直觉暗示)","others_misjudge":"配角此刻的误判"},"exit_handoff":"写到哪个动作或台词即止(不含后续剧透)","do_not_touch":"本拍禁碰的底牌/禁释放的情绪(不含后续剧透)","info_gap":"一句话信息差摘要","action_anchors":"必须写出的具体动作/物件/环境交互细节","dialogue_tone":"关键台词意图与潜台词","target_words":450}]}'
+    )
+
+    extra_blocks: List[str] = []
+    if formulas:
+        f_lines = ["【已选桥段公式骨架（请按其情绪曲线拆拍）】"]
+        for fm in formulas[:4]:
+            f_lines.append(f"- 《{fm.get('title', '')}》({fm.get('category', '')})：{str(fm.get('steps_md', ''))[:450]}")
+        extra_blocks.append("\n".join(f_lines))
+    if reference_snippets:
+        r_lines = ["【作者精选参考片段（仅借鉴节奏与信息差结构，严禁抄原著剧情人名）】"]
+        for idx, snip in enumerate(reference_snippets[:3], start=1):
+            r_lines.append(
+                f"- 片段{idx}《{snip.get('book_title', '')}》：{str(snip.get('content', ''))[:320]}"
+            )
+        extra_blocks.append("\n".join(r_lines))
+    extra_text = ("\n\n" + "\n\n".join(extra_blocks)) if extra_blocks else ""
+
+    user = f"""请为本章规划 {beat_count} 个连续分镜拍（每拍约 {avg_w} 字，总计约 {target_words} 字，平台流派：{platform_style}）：
+【本章细纲】
+{chapter_outline or '（请结合前文记忆与作者指令自行构思高冲突推进）'}
+
+【作者额外指令】
+{instruction or '无'}
+
+{benchmark_guide}
+{f'【卷级总记忆】\n{volume_memory[:1200]}' if volume_memory else ''}
+{f'【L2.5 未回收长线伏笔】\n{open_foreshadows[:900]}' if open_foreshadows else ''}
+{f'【近期记忆与上章衔接】\n{prev_memory[:1800]}' if prev_memory else ''}
+{f'【世界观相关设定】\n{world_bible[:2200]}' if world_bible else ''}
+{f'【相关人物卡】\n{character_matrix[:2000]}' if character_matrix else ''}
+{f'【动态世界书】\n{lorebook_text[:1200]}' if lorebook_text else ''}
+{f'【主角硬账本】\n{ledger_text[:800]}' if ledger_text else ''}{extra_text}
+
+要求：
+1. 第一拍直接承接上章结尾或立刻立危，严禁旁白水字；
+2. 情绪水位（emotion_level）必须有起伏阶梯（如 4 -> 5 -> 6 -> 9 -> 7），禁止每拍拉满；
+3. 每一拍的 `exit_handoff` 与 `do_not_touch` 必须彻底脱敏，绝不透露下一拍即将发生的反转；
+4. 最后一拍必须卡在具体动作、爆点台词或悬念画面上，禁止总结升华。"""
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def build_scene_state_update_messages(
+    beat_text: str,
+    prev_state: Optional[Dict[str, Any]],
+    beat_index: int,
+) -> List[Dict[str, str]]:
+    """Fast-tier prompt to extract live physical & epistemic Scene State Ledger after each beat."""
+    prev_json = json.dumps(prev_state, ensure_ascii=False) if prev_state else "（首拍，尚无前序场景状态）"
+    system = (
+        "你是网文现场场记（Scene State Tracker）。请根据刚写完的这一拍正文，更新【实时场景物理与信息状态】，"
+        "防止下一拍出现人物瞬移、手持物件消失、伤势遗忘或意象复读。\n"
+        "必须严格返回合法 JSON 对象，字段精炼（每项不超过 45 字）：\n"
+        '{"location":"当前精确空间位置与环境光声","present_characters":["此刻仍在场的人物及站位/姿态"],'
+        '"exited_characters":["本拍已离场的人物"],"held_items":["主角或他人正手持/亮出的物件道具"],'
+        '"injuries_and_status":"主角与对手此刻伤势/体力/情绪物理表征","revealed_info":["本拍已被公开暴露的事实或底牌"],'
+        '"spent_imagery":["本拍已用过的核心动作/意象词，下一拍避免重复"]}'
+    )
+    user = f"""【上一拍场景状态】
+{prev_json}
+
+【刚写完的第 {beat_index} 拍正文】
+{beat_text[:1800]}"""
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def format_scene_state_block(scene_state: Optional[Dict[str, Any]], avoid_phrases: Optional[List[str]] = None) -> str:
+    """Format live Scene State Ledger + overused-phrase ban list for injection into the next beat."""
+    lines: List[str] = []
+    if isinstance(scene_state, dict) and scene_state:
+        loc = str(scene_state.get("location") or "").strip()
+        present = scene_state.get("present_characters") or []
+        exited = scene_state.get("exited_characters") or []
+        items = scene_state.get("held_items") or []
+        status = str(scene_state.get("injuries_and_status") or "").strip()
+        revealed = scene_state.get("revealed_info") or []
+        spent = scene_state.get("spent_imagery") or []
+        if loc:
+            lines.append(f"- 当前物理位置与环境：{loc}")
+        if isinstance(present, list) and present:
+            lines.append(f"- 此刻在场人物与站位：{'；'.join(str(x) for x in present[:6])}")
+        if isinstance(exited, list) and exited:
+            lines.append(f"- 已离场人物（严禁凭空开口）：{'、'.join(str(x) for x in exited[:5])}")
+        if isinstance(items, list) and items:
+            lines.append(f"- 手持/显露道具：{'、'.join(str(x) for x in items[:6])}")
+        if status:
+            lines.append(f"- 人物即时状态/伤势：{status}")
+        if isinstance(revealed, list) and revealed:
+            lines.append(f"- 本章已曝光信息（勿重复揭晓）：{'；'.join(str(x) for x in revealed[:5])}")
+        if isinstance(spent, list) and spent:
+            lines.append(f"- 前拍已用动作/意象（本拍换新写法）：{'、'.join(str(x) for x in spent[:8])}")
+    if avoid_phrases:
+        lines.append(f"- 本章已高频复读词（本拍严禁再用）：{'、'.join(avoid_phrases[:8])}")
+    if not lines:
+        return ""
+    return "【实时场景状态机（Scene State Ledger · 严格承接物理连续性，防瞬移与复读）】\n" + "\n".join(lines)
+
+
+def build_beat_expand_messages(
+    *,
+    beat: Dict[str, Any],
+    beat_index: int,
+    total_beats: int,
+    written_so_far: str,
+    platform_style: str,
+    style_block: str,
+    character_matrix: str,
+    lorebook_text: str,
+    ledger_text: str,
+    benchmark_guide: str,
+    style_anchors: Optional[List[Dict[str, Any]]] = None,
+    world_bible: str = "",
+    prev_memory: str = "",
+    open_foreshadows: str = "",
+    reference_snippets: Optional[List[Dict[str, Any]]] = None,
+    formulas: Optional[List[Dict[str, Any]]] = None,
+    past_beats_summary: Optional[List[str]] = None,
+    global_style_block: str = "",
+    scene_style_block: str = "",
+    scene_state: Optional[Dict[str, Any]] = None,
+    avoid_phrases: Optional[List[str]] = None,
+    character_voices: str = "",
+    self_book_recalls: Optional[List[Dict[str, Any]]] = None,
+    example_seed: int = 0,
+) -> List[Dict[str, str]]:
+    """Stage 2 of Director Craft 4.0: Context-Budget-Compiled, Prefix-Cache-aligned, epistemically isolated single-beat writer.
+
+    `example_seed` 仅决定正向范例的轮换：同一章各拍务必传同一值，保证 system 逐字节一致以命中 Prompt Prefix
+    Cache；不同章可传不同值（如章号）实现章间轮换。默认 0 保持既有缓存行为。
+
+    CRITICAL DESIGN:
+    - Context Budget Compiler deduplicates lore overlap & keeps static prefix within a high-SNR budget
+      so models never suffer Lost-in-the-Middle instruction dilution.
+    - Static chapter context is byte-identical across all beats to maximize Prompt Prefix Caching.
+    - Self-Book RAG recalls verbatim earlier passages from this novel (`< current_ch_num`) when relevant.
+    - Future beats are NEVER injected.
+    """
+    from .self_rag_service import compile_beat_context_budget
+
+    w_budget = max(220, min(1200, int(beat.get("target_words") or 450)))
+    is_last = beat_index == total_beats
+    ending_rule = (
+        "这是本章最后一拍：结尾必须定格在具体动作、爆点台词或悬念画面上，严禁任何总结升华句！"
+        if is_last
+        else "这是中间分拍：写到【脱敏止步线】即果断收笔，留出动作或对话气息给下一拍衔接，绝不越界抢写后续剧情！"
+    )
+
+    # Static system prompt (identical across all beats of the chapter for Prompt Prefix Caching)
+    # P1-2: 正向范例按章级 example_seed 轮换；同章各拍 seed 不变 => system 逐字节一致，缓存稳定。
+    plastic_example, platinum_example = POSITIVE_CRAFT_EXAMPLES[example_seed % len(POSITIVE_CRAFT_EXAMPLES)]
+    system = f"""你是精通龙空男频网文实战技法的白金主笔。你每次只负责精写当前指定的一拍正文。
+【最高写作铁律】
+1. **纯净输出**：只输出这一拍的小说正文，严禁输出拍号、标题、“第X拍”或任何解释。
+2. **严格角色认知隔离**：每个角色只能依据【本拍角色认知状态】里此刻真正知道的事实说话与行动。对「主角此刻未知」的事，严禁通过直觉、眼神或心理描写提前察觉；对【负向禁区】严禁提前掀牌。
+3. **物理质感与正向笔法对比**（用动作与物件反馈代替心理旁白和套壳词）：只学动作链结构，禁止复用其中具体物件与场景。
+   - {plastic_example}
+   - {platinum_example}
+4. **句式错落与手机端节奏**：单段不超过 110 字；长短句交错（动作冲突用 5~14 字短句爆破，铺陈用 20~35 字中句），杜绝连续三段同主语开头；台词自带动作与口癖，砍掉多余的“XXX道”和心理直述词。"""
+
+    # === STATIC PREFIX (compiled & deduplicated via Context Budget Compiler -> high SNR + Prefix Cache hit) ===
+    compiled = compile_beat_context_budget(
+        world_bible=world_bible,
+        character_matrix=character_matrix,
+        lorebook_text=lorebook_text,
+        ledger_text=ledger_text,
+        benchmark_guide=benchmark_guide,
+        open_foreshadows=open_foreshadows,
+        character_voices=character_voices,
+        self_book_recalls=self_book_recalls,
+        max_static_chars=6200,
+    )
+    static_parts: List[str] = [f"【平台流派基调】{platform_style}"]
+    base_style = global_style_block.strip() if global_style_block else style_block.strip()
+    if base_style:
+        static_parts.append(base_style[:1100])
+    if compiled.get("world_bible"):
+        static_parts.append(f"【世界观相关设定（严禁违背）】\n{compiled['world_bible']}")
+    if compiled.get("character_matrix"):
+        static_parts.append(f"【人物卡与口癖（严禁 OOC）】\n{compiled['character_matrix']}")
+    if compiled.get("character_voices"):
+        static_parts.append(f"【角色声纹与称呼铁律（逐字贴合口癖与称呼）】\n{compiled['character_voices']}")
+    if compiled.get("benchmark_guide"):
+        static_parts.append(compiled["benchmark_guide"])
+    if formulas:
+        f_lines = ["【已选桥段公式骨架】"]
+        for fm in formulas[:2]:
+            f_lines.append(f"- 《{fm.get('title', '')}》：{str(fm.get('steps_md', ''))[:320]}")
+        static_parts.append("\n".join(f_lines))
+    if reference_snippets:
+        r_lines = ["【作者精选参考片段（仅吸收句长节奏、动作密度与对话张力，严禁照抄剧情人名）】"]
+        for idx, snip in enumerate(reference_snippets[:2], start=1):
+            r_lines.append(
+                f"--- 参考 {idx}（《{snip.get('book_title', '')}》）---\n{str(snip.get('content', ''))[:360]}"
+            )
+        static_parts.append("\n\n".join(r_lines))
+    if compiled.get("lorebook_text"):
+        static_parts.append(f"【动态世界书约束】\n{compiled['lorebook_text']}")
+    if compiled.get("ledger_text"):
+        static_parts.append(f"【主角数值与资产硬账本】\n{compiled['ledger_text']}")
+    if compiled.get("open_foreshadows"):
+        static_parts.append(f"【L2.5 永久未回收伏笔清单（可自然呼应，未安排回收则勿强行揭晓）】\n{compiled['open_foreshadows']}")
+    if compiled.get("self_recall_block"):
+        static_parts.append(f"【本书历史前文实录（Self-Book RAG 精准召回，可用于自然呼应细节）】\n{compiled['self_recall_block']}")
+
+    # === DYNAMIC SUFFIX (changes per beat, strictly NO future beat spoilers) ===
+    dyn_parts: List[str] = []
+    if beat_index == 1 and prev_memory.strip():
+        dyn_parts.append(f"【L1 上章剧情与结尾衔接（第一拍必须无缝承接）】\n{prev_memory[:1600]}")
+    if past_beats_summary:
+        consumed_lines = ["【前拍已消耗桥段清单（以下内容已写完，本拍严禁重复同类嘲讽/震惊/铺垫）】"]
+        for line in past_beats_summary:
+            consumed_lines.append(f"- {line}")
+        dyn_parts.append("\n".join(consumed_lines))
+    state_block = format_scene_state_block(scene_state, avoid_phrases)
+    if state_block:
+        dyn_parts.append(state_block)
+    if written_so_far.strip():
+        dyn_parts.append(f"【紧接前文正文（严禁重复已写句子，无缝续写）】\n{written_so_far[-1100:]}")
+    if scene_style_block.strip():
+        dyn_parts.append(scene_style_block.strip())
+    if style_anchors:
+        anc_lines = ["【本拍场景正向节奏范本（只学句长节奏与动作质感，严禁抄原书人名地名）】"]
+        for anc in style_anchors[:1]:
+            meta_tag = f"（均句长 {anc.get('avg_sentence_len', 16)} 字 | 对话 {round(float(anc.get('dialogue_ratio', 0.35)) * 100)}%）"
+            anc_lines.append(f"《{anc.get('book_title', '标杆')}》{meta_tag}\n{str(anc.get('content', ''))[:380]}")
+        dyn_parts.append("\n".join(anc_lines))
+
+    # Build strict epistemically isolated beat directive
+    pov = str(beat.get("pov_character") or "主角").strip()
+    try:
+        emo_level = max(1, min(10, int(beat.get("emotion_level") or 5)))
+    except Exception:
+        emo_level = 5
+    ck = beat.get("character_knowledge") if isinstance(beat.get("character_knowledge"), dict) else {}
+    p_knows = str(ck.get("protagonist_knows") or "").strip()
+    p_blind = str(ck.get("protagonist_blind") or "").strip()
+    others_mis = str(ck.get("others_misjudge") or "").strip()
+    exit_handoff = str(beat.get("exit_handoff") or "").strip()
+    do_not_touch = str(beat.get("do_not_touch") or "").strip()
+    info_gap = str(beat.get("info_gap") or "").strip()
+
+    directive_lines = [
+        f"【本拍脱敏导演指令（第 {beat_index}/{total_beats} 拍 | 目标约 {w_budget} 字）】",
+        f"- 节奏与收尾要求：{ending_rule}",
+        f"- 锁定视角（POV）：{pov}（禁止擅自切入他人的上帝心理独白）",
+        f"- 情绪水位天花板：{emo_level} / 10（严格克制在本水位内，禁止提前透支大高潮）",
+        f"- 本拍推进目标：{beat.get('goal', '')}",
+    ]
+    if p_knows or p_blind or others_mis:
+        directive_lines.append("- 角色认知隔离矩阵（必须严格遵守）：")
+        if p_knows:
+            directive_lines.append(f"  * 主角此刻已知：{p_knows}")
+        if p_blind:
+            directive_lines.append(f"  * 主角此刻未知（严禁提前察觉或直觉暗示）：{p_blind}")
+        if others_mis:
+            directive_lines.append(f"  * 在场配角此刻误判：{others_mis}")
+    elif info_gap:
+        directive_lines.append(f"- 信息差边界：{info_gap}")
+    if exit_handoff:
+        directive_lines.append(f"- 脱敏止步线（写到此处即停）：{exit_handoff}")
+    if do_not_touch:
+        directive_lines.append(f"- 负向禁区（本拍严禁触碰）：{do_not_touch}")
+    if beat.get("action_anchors"):
+        directive_lines.append(f"- 必写动作与物件交互：{beat.get('action_anchors')}")
+    if beat.get("dialogue_tone"):
+        directive_lines.append(f"- 台词与潜台词方向：{beat.get('dialogue_tone')}")
+
+    dyn_parts.append("\n".join(directive_lines))
+    dyn_parts.append(
+        "【落笔前底线校验】\n"
+        f"① 字数控制在约 {w_budget} 字；"
+        "② 严禁“指节发白/不是……而是……/他顿了顿/眼中闪过一丝/嘴角微微上扬/空气仿佛凝固/倒吸一口凉气/全场哗然/就在这时/下一刻/殊不知”；"
+        "③ 严守认知隔离与收笔要求，禁止任何总结升华句。"
+    )
+    user_content = "\n\n".join(static_parts + dyn_parts)
+    return [{"role": "system", "content": system}, {"role": "user", "content": user_content}]
+
+
+def build_micro_de_ai_patch_messages(beat_text: str, hits_desc: str) -> List[Dict[str, str]]:
+    """Ultra-fast surgical de-AI gate for a single beat: rewrites flagged clichés, psych-tells & structure defects."""
+    system = (
+        "你是网文极速去 AI 味精修编辑。禁止重写整段！\n"
+        "请仅针对下方检测出的套壳词、心理直述、连续同开头排比、复读短语或升华尾巴，输出 1~6 条精确局部替换补丁：\n"
+        "- 套壳神态/心理直述 -> 具体物理动作、呼吸/器物反馈或干脆短句；\n"
+        "- 连续同主语开头 -> 改用动作、环境声或台词起手；\n"
+        "- 升华尾巴 -> 删去总结，定格在具体动作或台词上。\n"
+        "严格返回合法 JSON 对象：\n"
+        '{"patches":[{"original":"原文中一字不差的原句","revised":"替换后的自然句子"}]}'
+    )
+    user = f"""【命中问题】
+{hits_desc}
+
+【当前拍正文】
+{beat_text}"""
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def _sample_head_tail(text: str, max_chars: int = 7200) -> str:
+    """Preserve both chapter opening and ending climax/hooks when auditing long chapters."""
+    t = text or ""
+    if len(t) <= max_chars:
+        return t
+    head = int(max_chars * 0.55)
+    tail = max_chars - head
+    return f"{t[:head]}\n\n……（中段略去 {len(t) - max_chars} 字）……\n\n{t[-tail:]}"
+
+
+def build_close_loop_audit_messages(
+    chapter_num: int,
+    title: str,
+    content: str,
+    entities_text: str,
+    prev_memory: str,
+    ledger_text: str = "",
+) -> List[Dict[str, str]]:
+    system = (
+        "你是男频长篇小说主编兼一致性审计官。请对刚写完的章节进行【写后闭环审计】，严格返回 JSON 对象，不要输出任何多余文字。"
+    )
+    sampled = _sample_head_tail(content, max_chars=7200)
+    user = f"""请审计 第 {chapter_num} 章《{title}》，输出严格 JSON：
+{{
+  "summary": "200字以内剧情记忆卡（核心事件+人物状态变化+遗留钩子）",
+  "consistency_issues": [
+    {{"severity": "high|medium|low", "issue": "吃书/战力越界/信息差泄露/时间线矛盾的具体描述", "suggestion": "修改建议"}}
+  ],
+  "entity_updates": [
+    {{"name": "实体名（若已有别名请优先使用已有实体主名）", "category": "角色|势力|功法|宝物|地点|伏笔", "status": "如：筑基一层/已死亡/已获得/未回收/已回收", "description": "最新状态描述(40字以内)"}}
+  ],
+  "relation_updates": [
+    {{"source": "主体实体名", "target": "客体实体名", "relation_type": "结仇|结盟|师徒|上下级|暗中交易|爱慕|戒备", "description": "本章触发的关系变化说明(30字以内)"}}
+  ],
+  "ledger_updates": [
+    {{"item_name": "资产/境界/底牌名", "category": "境界|货币资产|底牌次数|坐标|其他", "delta_value": 0, "numeric_value": null, "unit": "灵石/枚/次", "text_value": "若为文本型如筑基二层则填此项", "notes": "本章收支/消耗变动原因（优先填 delta_value 增量如 -300 或 +500，便于代码精准核算防透支）"}}
+  ]
+}}
+
+已有实体状态表：
+{entities_text or '（暂无）'}
+
+已有主角硬账本：
+{ledger_text or '（暂无）'}
+
+前文剧情记忆：
+{prev_memory or '（暂无）'}
+
+本章正文：
+{sampled}"""
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def build_formula_extract_messages(snippets_text: str) -> List[Dict[str, str]]:
+    system = (
+        "你是男频网文资深拆书大师。请把参考小说片段抽象为【可复用的通用桥段骨架公式】，"
+        "彻底剥离原著人名、地名、功法名，提炼出可供任意新书直接套用的结构步骤与情绪曲线。"
+    )
+    user = f"""请将以下参考片段抽象为一张【桥段公式骨架卡】，严格返回 JSON：
+{{
+  "title": "简短有力的桥段公式名（如：拍卖会压轴捡漏反杀流）",
+  "category": "爽点桥段|战斗节奏|群像对话|开篇立危|悬念钩子",
+  "tags": ["标签1", "标签2"],
+  "steps_md": "Markdown格式的 4~6 步通用推进骨架（含每步的视角、信息差、情绪起伏与动作要求）"
+}}
+
+参考片段：
+{snippets_text[:4000]}"""
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def build_inline_action_messages(
+    action: str,
+    selected_text: str,
+    draft_context: str,
+    lorebook_text: str,
+    instruction: str,
+    variant_hint: str = "",
+) -> List[Dict[str, str]]:
+    action_prompts = {
+        "expand_detail": "请对【选中片段】进行物理质感与细节扩写（约原长 1.8~2.5 倍）：把情绪转化为具体动作、生理反应与环境交互，严禁使用 AI 味黑名单套壳词。",
+        "add_reaction": "请在【选中片段】之后或之中自然融入一段【配角震惊反应链】（由轻视→诧异→震撼→台词或动作反馈），切忌使用“倒吸一口凉气/全场哗然”等工具人模板。",
+        "shorten_pace": "请对【选中片段】进行极致精简与提速（缩短为原长 50%~70%）：砍掉多余形容词与心理废话，全部换成短句与强动词。",
+        "rewrite_variants": f"请保留【选中片段】的核心剧情信息，用完全不同的叙事切入点重写本段。{variant_hint}",
+        "check_conflict": "请核对【选中片段】是否与【动态世界书设定】或上下文逻辑冲突（战力/人设/信息差），直接输出简洁的核查结论与修改建议。",
+    }
+    system = (
+        "你是 Cursor/Sudowrite 级别的男频网文行内精修助手。"
+        + (
+            "直接输出核查结论。"
+            if action == "check_conflict"
+            else "直接输出替换后的正文文本，不要输出任何前言、解释或引号。输出必须且只能是选中片段的替换文本，长度与原片段相当，不要输出未选中部分。"
+        )
+    )
+    user = f"""【任务指令】{action_prompts.get(action, action_prompts['rewrite_variants'])}
+{f'额外要求：{instruction}' if instruction else ''}
+
+{f'【动态世界书设定】\n{lorebook_text}\n' if lorebook_text else ''}
+【上下文语境】
+{draft_context[-1200:] if draft_context else '（无）'}
+
+【选中片段】
+{selected_text}"""
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+COMPLIANCE_PATTERNS = [
+    (r"(开膛破肚|碎尸万段|剥皮抽筋|血肉横飞|脑浆迸裂)", "高危血腥描写", "平台易判定过度血腥，建议改写为侧面动作与压迫感（如衣袍染红、兵器震颤）"),
+    (r"(丰满酥胸|雪白大腿|娇喘连连|春光乍泄|衣衫尽碎)", "高危擦边描写", "番茄/起点极易触发低俗屏蔽，建议改为眼神、神态或氛围留白（遵循点到为止）"),
+    (r"(政府腐败|官场黑幕|领导人|体制内黑|影射)", "涉政/隐喻鉴证红线", "2026平台绝对红线：严禁隐喻影射鉴证，建议彻底架空"),
+    (r"(自杀|割腕|跳楼轻生|服毒自尽)", "自残诱导风险", "部分平台限制直接描写自残过程，建议一笔带过或改用绝境对抗"),
+    (r"(毒品|冰毒|海洛因|赌博网站|洗钱)", "违法犯罪细描风险", "避免具体工具与流程细节，使用架空代称"),
+    (r"(黑帮火拼|社团大哥|收保护费|地下势力|砍手剁脚)", "黑道文红线", "2026起点绝对红线：禁黑道文与帮派火拼，建议改为合法商战或正规宗门/武道组织"),
+    (r"(初中生|高中生|未成年|少女娇躯|萝莉.*亲吻|校服.*诱惑)", "未成年人保护红线", "2026绝对红线：严禁未成年人任何肢体暧昧/性暗示，请确保角色均为成年人或纯洁无暧昧"),
+    (r"(教学楼诡异|高中校园.*鬼|初中.*规则怪谈|宿舍午夜敲门)", "校园灵异/规则怪谈红线", "2026绝对红线：禁初高中校园灵异/规则怪谈，请将地点改为大学、废弃医院或架空秘境"),
+    (r"(屠城|灭绝人类|核平全城|屠杀平民|血流成河.*万)", "极端灭世屠杀红线", "2026绝对红线：禁主角无底线屠城与极端灭世屠杀，冲突应聚焦敌对势力/反派"),
+]
+
+
+def _load_project_poison_rules(project_id: Optional[int]) -> List[Dict[str, Any]]:
+    """Return active market poison-avoidance rules injected into a project's world_bible / entities."""
+    if not project_id:
+        return []
+    try:
+        from ..database import db_session
+        from .market_intel_service import _POISON_RULE_PATTERNS
+
+        with db_session() as conn:
+            proj = conn.execute("SELECT world_bible FROM projects WHERE id = ?", (project_id,)).fetchone()
+            ent = conn.execute(
+                "SELECT description FROM entities WHERE project_id = ? AND name = '市场读者毒点避坑红线' LIMIT 1",
+                (project_id,),
+            ).fetchone()
+        blob = f"{(proj['world_bible'] if proj else '') or ''}\n{(ent['description'] if ent else '') or ''}"
+        if "市场读者毒点避坑红线" not in blob:
+            return []
+        active: List[Dict[str, Any]] = []
+        for spec in _POISON_RULE_PATTERNS:
+            lbl = str(spec.get("label") or "")
+            short_lbl = lbl.split(" / ")[0].strip()
+            if (lbl and lbl in blob) or (short_lbl and short_lbl in blob):
+                active.append(spec)
+        return active
+    except Exception:
+        return []
+
+
+def run_compliance_check(text: str, project_id: Optional[int] = None) -> Dict[str, Any]:
+    lines = text.splitlines()
+    hits: List[Dict[str, Any]] = []
+    for idx, line in enumerate(lines, start=1):
+        for pattern, category, tip in COMPLIANCE_PATTERNS:
+            matches = re.findall(pattern, line)
+            if matches:
+                hits.append(
+                    {
+                        "line": idx,
+                        "match": matches[0],
+                        "category": category,
+                        "tip": tip,
+                        "snippet": line.strip()[:80],
+                    }
+                )
+
+    active_poisons = _load_project_poison_rules(project_id)
+    if active_poisons:
+        for idx, line in enumerate(lines, start=1):
+            for spec in active_poisons:
+                for kw in spec.get("anti_keywords") or ():
+                    if kw and kw in line:
+                        hits.append(
+                            {
+                                "line": idx,
+                                "match": kw,
+                                "category": "毒点避坑红线",
+                                "tip": f"触发已注入红线「{spec['label']}」：{spec['rule']}",
+                                "snippet": line.strip()[:80],
+                            }
+                        )
+                        break
+
+    return {
+        "passed": len(hits) == 0,
+        "hit_count": len(hits),
+        "hits": hits,
+        "active_poison_rules": [str(s["label"]) for s in active_poisons],
+    }

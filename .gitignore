@@ -1,0 +1,54 @@
+# ===== 敏感数据：数据库含 API 密钥与用户创作内容，绝不入库 =====
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlitedb
+backend/data/
+
+# ===== 环境变量 / 密钥文件 =====
+.env
+.env.*
+*.pem
+*.key
+credentials*.json
+secrets*.json
+
+# ===== 依赖与虚拟环境 =====
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# ===== 构建 / 打包产物（内部嵌套含密钥的数据库副本与本地路径） =====
+dist/
+build/
+desktop_dist*/
+releases/
+installer/*.exe
+exported_rag_chunks/
+out/
+
+# ===== 前端 / 编译缓存 =====
+frontend/dist/
+*.tsbuildinfo
+.vite/
+*.log
+
+# ===== Flutter / IDE =====
+.dart_tool/
+.idea/
+*.iml
+.metadata
+.packages
+pubspec.lock.bak
+
+# ===== 本地小说样本（版权内容/数据，非源码） =====
+/*.txt
+
+# ===== 系统文件 =====
+.DS_Store
+Thumbs.db

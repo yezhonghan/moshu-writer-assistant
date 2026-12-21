@@ -1,0 +1,257 @@
+@import "tailwindcss";
+
+/* ==========================================================================
+   Minimalist Editorial Design System (Editorial Light & Graphite Dark)
+   Re-maps Tailwind v4 color tokens cleanly across the entire workbench so
+   legacy neon-dark AI aesthetics become calm, refined, high-contrast surfaces.
+   ========================================================================== */
+
+:root,
+html[data-theme="light"] {
+  color-scheme: light;
+
+  /* Neutral paper-and-ink scale (inverted semantically from legacy dark slate) */
+  --color-slate-950: #f9f9f8;
+  --color-slate-900: #ffffff;
+  --color-slate-800: #ededec;
+  --color-slate-700: #d6d6d4;
+  --color-slate-600: #a8a8a5;
+  --color-slate-500: #737370;
+  --color-slate-400: #575754;
+  --color-slate-300: #3d3d3a;
+  --color-slate-200: #262624;
+  --color-slate-100: #141413;
+  --color-slate-50: #0a0a09;
+
+  /* RGB triplets for universal rgba() alpha compatibility on Android System WebView */
+  --slate-950-rgb: 249, 249, 248;
+  --slate-900-rgb: 255, 255, 255;
+  --slate-800-rgb: 237, 237, 236;
+  --slate-700-rgb: 214, 214, 212;
+  --slate-600-rgb: 168, 168, 165;
+  --slate-500-rgb: 115, 115, 112;
+
+  /* Semantic amber for running / unsaved / warning / low-confidence badges */
+  --color-amber-900: #78350f;
+  --color-amber-700: #b45309;
+  --color-amber-600: #92400e;
+  --color-amber-500: #b45309;
+  --color-amber-400: #b45309;
+  --color-amber-300: #92400e;
+  --color-amber-200: #78350f;
+  --color-amber-100: #78350f;
+
+  /* Readable semantic tones on paper surface (explicit hex for older WebViews without oklch) */
+  --color-emerald-600: #047857;
+  --color-emerald-500: #059669;
+  --color-emerald-400: #059669;
+  --color-emerald-300: #047857;
+  --color-emerald-200: #065f46;
+  --color-sky-600: #1d4ed8;
+  --color-sky-500: #2563eb;
+  --color-sky-400: #2563eb;
+  --color-sky-300: #1d4ed8;
+  --color-sky-200: #1e40af;
+  --color-cyan-500: #0e7490;
+  --color-cyan-400: #0e7490;
+  --color-cyan-300: #155e75;
+  --color-cyan-200: #164e63;
+  --color-cyan-100: #164e63;
+  --color-indigo-500: #4f46e5;
+  --color-indigo-400: #4338ca;
+  --color-indigo-300: #3730a3;
+  --color-indigo-200: #312e81;
+  --color-violet-500: #6d28d9;
+  --color-violet-400: #6d28d9;
+  --color-violet-300: #5b21b6;
+  --color-violet-200: #4c1d95;
+  --color-purple-500: #7c3aed;
+  --color-purple-400: #7c3aed;
+  --color-purple-300: #6d28d9;
+  --color-purple-200: #581c87;
+  --color-rose-600: #be123c;
+  --color-rose-500: #e11d48;
+  --color-rose-400: #e11d48;
+  --color-rose-300: #be123c;
+  --color-rose-200: #9f1239;
+  --color-red-400: #dc2626;
+  --color-red-300: #b91c1c;
+  --color-red-200: #991b1b;
+  --color-stone-400: #a8a29e;
+  --color-stone-500: #78716c;
+  --color-stone-600: #57534e;
+  --color-stone-700: #44403c;
+  --color-stone-900: #1c1917;
+
+  --surface-hairline: #e6e6e4;
+  --surface-elevated-shadow: 0 1px 2px rgba(20, 20, 19, 0.04), 0 8px 24px rgba(20, 20, 19, 0.06);
+}
+
+html[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Pure neutral graphite dark (no muddy blue-slate) */
+  --color-slate-950: #0c0c0d;
+  --color-slate-900: #131315;
+  --color-slate-800: #222226;
+  --color-slate-700: #323238;
+  --color-slate-600: #52525b;
+  --color-slate-500: #71717a;
+  --color-slate-400: #a1a1aa;
+  --color-slate-300: #d4d4d8;
+  --color-slate-200: #e4e4e7;
+  --color-slate-100: #f4f4f5;
+  --color-slate-50: #fafafa;
+
+  --slate-950-rgb: 12, 12, 13;
+  --slate-900-rgb: 19, 19, 21;
+  --slate-800-rgb: 34, 34, 38;
+  --slate-700-rgb: 50, 50, 56;
+  --slate-600-rgb: 82, 82, 91;
+  --slate-500-rgb: 113, 113, 122;
+
+  /* Semantic amber in dark mode for running / unsaved / warning indicators */
+  --color-amber-900: #78350f;
+  --color-amber-700: #b45309;
+  --color-amber-600: #d97706;
+  --color-amber-500: #f59e0b;
+  --color-amber-400: #fbbf24;
+  --color-amber-300: #fcd34d;
+  --color-amber-200: #fde68a;
+  --color-emerald-600: #059669;
+  --color-emerald-500: #10b981;
+  --color-emerald-400: #34d399;
+  --color-emerald-300: #6ee7b7;
+  --color-sky-600: #0284c7;
+  --color-sky-500: #0ea5e9;
+  --color-sky-400: #38bdf8;
+  --color-sky-300: #7dd3fc;
+  --color-violet-500: #8b5cf6;
+  --color-violet-300: #c4b5fd;
+  --color-rose-600: #e11d48;
+  --color-rose-500: #f43f5e;
+  --color-rose-400: #fb7185;
+  --color-rose-300: #fda4af;
+  --color-rose-200: #fecdd3;
+
+  --surface-hairline: #232328;
+  --surface-elevated-shadow: 0 2px 6px rgba(0, 0, 0, 0.35), 0 16px 40px rgba(0, 0, 0, 0.45);
+}
+
+@layer base {
+  html,
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    letter-spacing: -0.006em;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    transition: background-color 160ms ease, color 160ms ease;
+  }
+
+  /* Soften harsh focus outlines into crisp hairline rings */
+  input,
+  textarea,
+  select {
+    transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+  }
+
+  input:focus,
+  textarea:focus,
+  select:focus {
+    outline: none;
+    border-color: var(--color-slate-500) !important;
+  }
+
+  /* Editorial prose typography for chapter draft textareas */
+  textarea {
+    line-height: 1.85;
+  }
+}
+
+/* Unlayered override so Tailwind v4 @layer utilities hover:text-white stays legible on light surfaces */
+html[data-theme="light"] .hover\:text-white:hover {
+  color: #141413;
+}
+
+/* Unlayered rgba() overrides for Tailwind v4 slate opacity utilities:
+   Tailwind v4 emits hardcoded dark-navy hex fallbacks (#0f172b / #020618 / #1d293d) outside
+   `@supports (color: color-mix(in lab, red, red))`, which breaks Light Mode on Android System
+   WebViews lacking `color-mix(in lab, ...)`. Using rgba(var(--slate-*-rgb), alpha) guarantees
+   identical Editorial Light & Graphite Dark rendering across every WebView & browser version. */
+.bg-slate-950\/40 { background-color: rgba(var(--slate-950-rgb), 0.40); }
+.bg-slate-950\/50 { background-color: rgba(var(--slate-950-rgb), 0.50); }
+.bg-slate-950\/60 { background-color: rgba(var(--slate-950-rgb), 0.60); }
+.bg-slate-950\/70 { background-color: rgba(var(--slate-950-rgb), 0.70); }
+.bg-slate-950\/80 { background-color: rgba(var(--slate-950-rgb), 0.80); }
+.bg-slate-950\/90 { background-color: rgba(var(--slate-950-rgb), 0.90); }
+.bg-slate-950\/95 { background-color: rgba(var(--slate-950-rgb), 0.95); }
+
+.bg-slate-900\/40 { background-color: rgba(var(--slate-900-rgb), 0.40); }
+.bg-slate-900\/50 { background-color: rgba(var(--slate-900-rgb), 0.50); }
+.bg-slate-900\/60 { background-color: rgba(var(--slate-900-rgb), 0.60); }
+.bg-slate-900\/70 { background-color: rgba(var(--slate-900-rgb), 0.70); }
+.bg-slate-900\/80 { background-color: rgba(var(--slate-900-rgb), 0.80); }
+.bg-slate-900\/90 { background-color: rgba(var(--slate-900-rgb), 0.90); }
+.bg-slate-900\/95 { background-color: rgba(var(--slate-900-rgb), 0.95); }
+
+.bg-slate-800\/45 { background-color: rgba(var(--slate-800-rgb), 0.45); }
+.bg-slate-800\/60 { background-color: rgba(var(--slate-800-rgb), 0.60); }
+.bg-slate-800\/75 { background-color: rgba(var(--slate-800-rgb), 0.75); }
+.bg-slate-800\/80 { background-color: rgba(var(--slate-800-rgb), 0.80); }
+.bg-slate-800\/90 { background-color: rgba(var(--slate-800-rgb), 0.90); }
+
+.hover\:bg-slate-800\/60:hover { background-color: rgba(var(--slate-800-rgb), 0.60); }
+.hover\:bg-slate-800\/70:hover { background-color: rgba(var(--slate-800-rgb), 0.70); }
+.hover\:bg-slate-950\/40:hover { background-color: rgba(var(--slate-950-rgb), 0.40); }
+.hover\:bg-slate-950\/60:hover { background-color: rgba(var(--slate-950-rgb), 0.60); }
+
+.border-slate-800\/60 { border-color: rgba(var(--slate-800-rgb), 0.60); }
+.border-slate-800\/70 { border-color: rgba(var(--slate-800-rgb), 0.70); }
+.border-slate-800\/80 { border-color: rgba(var(--slate-800-rgb), 0.80); }
+.border-slate-600\/70 { border-color: rgba(var(--slate-600-rgb), 0.70); }
+
+.divide-slate-800\/60 > :not(:last-child) { border-color: rgba(var(--slate-800-rgb), 0.60); }
+.divide-slate-800\/70 > :not(:last-child) { border-color: rgba(var(--slate-800-rgb), 0.70); }
+
+/* Editorial prose typography for chapter draft textareas */
+.nf-manuscript-sans {
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+}
+
+.nf-manuscript-serif {
+  font-family: "Noto Serif SC", "Songti SC", "STSong", "Source Han Serif SC", "Georgia", serif;
+}
+
+/* Hairline resize divider */
+.nf-resizer {
+  position: relative;
+  width: 1px;
+  flex-shrink: 0;
+  cursor: col-resize;
+  background-color: var(--surface-hairline);
+  transition: background-color 150ms ease;
+}
+.nf-resizer::after {
+  content: "";
+  position: absolute;
+  inset: 0 -3px;
+}
+.nf-resizer:hover {
+  background-color: var(--color-slate-500);
+}
+
+/* Minimalist scrollbars */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(var(--slate-500-rgb), 0.28);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(var(--slate-500-rgb), 0.52);
+}

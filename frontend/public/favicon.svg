@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="#141413" stroke="#2E2E2C" stroke-width="8"/>
+  <text
+    x="256"
+    y="354"
+    text-anchor="middle"
+    fill="#F9F9F8"
+    font-family="'Noto Serif SC', 'Source Han Serif SC', 'Songti SC', 'Microsoft YaHei', 'PingFang SC', serif"
+    font-size="296"
+    font-weight="700"
+  >墨</text>
+</svg>
