@@ -1,8 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:archive/archive.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/app_models.dart';
+import '../ui/theme/app_theme.dart';
 import 'bridge_handlers_projects_rag.dart';
 import 'bridge_handlers_trends.dart';
 import 'bridge_http_helpers.dart';
@@ -165,6 +167,30 @@ class LocalDesktopBridgeServer {
       }
 
       bool handled = false;
+      if (path == '/api/_mobile/theme') {
+        if (req.method == 'GET') {
+          await BridgeHttp.sendJson(res, {
+            'theme': AppTheme.themeModeNotifier.value == ThemeMode.dark ? 'dark' : 'light',
+            'preset': AppTheme.themePresetNotifier.value,
+          });
+          return;
+        }
+        if (req.method == 'POST') {
+          final body = await BridgeHttp.readJsonBody(req);
+          final target = (body['theme'] ?? 'light').toString().trim().toLowerCase();
+          final wantsDark = target == 'dark';
+          final isDark = AppTheme.themeModeNotifier.value == ThemeMode.dark;
+          if (wantsDark != isDark) {
+            AppTheme.toggleDarkMode();
+          }
+          await BridgeHttp.sendJson(res, {
+            'ok': true,
+            'theme': AppTheme.themeModeNotifier.value == ThemeMode.dark ? 'dark' : 'light',
+            'preset': AppTheme.themePresetNotifier.value,
+          });
+          return;
+        }
+      }
       if (path.startsWith('/api/settings')) {
         handled = await _handleSettings(req, path);
       } else if (path.startsWith('/api/tasks')) {
@@ -224,6 +250,52 @@ class LocalDesktopBridgeServer {
     }
   }
 
+  Future<Map<String, dynamic>> _testEmbeddingConnectivity(AppSettings s) async {
+    final mode = ((await _db.getSettingValue('embedding_mode')) ?? 'local_hybrid').trim();
+    if (mode != 'api') {
+      return {
+        'ok': true,
+        'model': 'local_hybrid',
+        'reply': '本地中文分词 + FTS5 混合检索就绪（无需 API）',
+      };
+    }
+    final rawBase = ((await _db.getSettingValue('embedding_base_url')) ?? '').trim();
+    final base = (rawBase.isNotEmpty ? rawBase : s.llmBaseUrl).replaceAll(RegExp(r'/+$'), '');
+    final rawKey = ((await _db.getSettingValue('embedding_api_key')) ?? '').trim();
+    final key = rawKey.isNotEmpty ? rawKey : s.llmApiKey.trim();
+    final rawModel = ((await _db.getSettingValue('embedding_model')) ?? '').trim();
+    final model = rawModel.isNotEmpty ? rawModel : 'text-embedding-3-small';
+    if (base.isEmpty || key.isEmpty) {
+      return {'ok': false, 'model': model, 'reply': 'Embedding API Key 或 Base URL 未配置'};
+    }
+    final uri = Uri.parse(base.endsWith('/embeddings') ? base : '$base/embeddings');
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+    try {
+      final hReq = await client.postUrl(uri);
+      hReq.headers.contentType = ContentType.json;
+      hReq.headers.set('Authorization', 'Bearer $key');
+      hReq.write(jsonEncode({'model': model, 'input': ['连通性测试']}));
+      final hRes = await hReq.close().timeout(const Duration(seconds: 20));
+      final txt = await utf8.decodeStream(hRes);
+      if (hRes.statusCode >= 400) {
+        return {'ok': false, 'model': model, 'reply': 'HTTP ${hRes.statusCode}: ${txt.length > 160 ? txt.substring(0, 160) : txt}'};
+      }
+      final parsed = jsonDecode(txt);
+      int dim = 0;
+      if (parsed is Map && parsed['data'] is List && (parsed['data'] as List).isNotEmpty) {
+        final first = (parsed['data'] as List).first;
+        if (first is Map && first['embedding'] is List) {
+          dim = (first['embedding'] as List).length;
+        }
+      }
+      return {'ok': true, 'model': model, 'reply': '向量接口连通成功（维度 $dim）'};
+    } catch (e) {
+      return {'ok': false, 'model': model, 'reply': e.toString()};
+    } finally {
+      client.close(force: true);
+    }
+  }
+
   Future<bool> _handleSettings(HttpRequest req, String path) async {
     final m = req.method;
     final res = req.response;
@@ -240,10 +312,10 @@ class LocalDesktopBridgeServer {
         'fast_llm_base_url': s.fastBaseUrl,
         'fast_llm_api_key': s.fastApiKey,
         'fast_llm_model': s.fastModel,
-        'embedding_mode': 'local_hybrid',
-        'embedding_base_url': '',
-        'embedding_api_key': '',
-        'embedding_model': '',
+        'embedding_mode': (await _db.getSettingValue('embedding_mode')) ?? 'local_hybrid',
+        'embedding_base_url': (await _db.getSettingValue('embedding_base_url')) ?? 'https://api.openai.com/v1',
+        'embedding_api_key': (await _db.getSettingValue('embedding_api_key')) ?? '',
+        'embedding_model': (await _db.getSettingValue('embedding_model')) ?? 'text-embedding-3-small',
         'compliance_enabled': s.complianceEnabled ? 'true' : 'false',
         'reviews_in_ai_enabled': s.reviewsInAiEnabled ? 'true' : 'false',
       });
@@ -257,6 +329,11 @@ class LocalDesktopBridgeServer {
       body.forEach((k, v) {
         if (v != null) mergedMap[k] = v.toString();
       });
+      for (final ek in const ['embedding_mode', 'embedding_base_url', 'embedding_api_key', 'embedding_model']) {
+        if (body.containsKey(ek)) {
+          await _db.setSettingValue(ek, (body[ek] ?? '').toString().trim());
+        }
+      }
       final updated = AppSettings.fromMap(mergedMap);
       await _db.saveSettings(updated);
       await BridgeHttp.sendJson(res, {
@@ -269,10 +346,10 @@ class LocalDesktopBridgeServer {
         'fast_llm_base_url': updated.fastBaseUrl,
         'fast_llm_api_key': updated.fastApiKey,
         'fast_llm_model': updated.fastModel,
-        'embedding_mode': 'local_hybrid',
-        'embedding_base_url': '',
-        'embedding_api_key': '',
-        'embedding_model': '',
+        'embedding_mode': (await _db.getSettingValue('embedding_mode')) ?? 'local_hybrid',
+        'embedding_base_url': (await _db.getSettingValue('embedding_base_url')) ?? 'https://api.openai.com/v1',
+        'embedding_api_key': (await _db.getSettingValue('embedding_api_key')) ?? '',
+        'embedding_model': (await _db.getSettingValue('embedding_model')) ?? 'text-embedding-3-small',
         'compliance_enabled': updated.complianceEnabled ? 'true' : 'false',
         'reviews_in_ai_enabled': updated.reviewsInAiEnabled ? 'true' : 'false',
       });
@@ -293,7 +370,20 @@ class LocalDesktopBridgeServer {
             results[t] = {'ok': false, 'model': _llm.resolveTier(s, t).model, 'reply': e.toString()};
           }
         }
-        await BridgeHttp.sendJson(res, {'ok': true, 'results': results});
+        results['embedding'] = await _testEmbeddingConnectivity(s);
+        await BridgeHttp.sendJson(res, {
+          'ok': results.values.every((r) => r['ok'] == true),
+          'results': results,
+        });
+        return true;
+      }
+      if (tier == 'embedding') {
+        final emb = await _testEmbeddingConnectivity(s);
+        if (emb['ok'] == true) {
+          await BridgeHttp.sendJson(res, emb);
+        } else {
+          await BridgeHttp.sendError(res, 400, (emb['reply'] ?? 'Embedding 连通失败').toString());
+        }
         return true;
       }
       try {
@@ -342,13 +432,16 @@ class LocalDesktopBridgeServer {
       if (m == 'PUT') {
         final body = await BridgeHttp.readJsonBody(req);
         final cur = await _db.getSettings();
-        cur.remoteDbUrl = (body['pg_dsn'] ?? cur.remoteDbUrl).toString();
-        cur.objProvider = (body['obj_provider'] ?? cur.objProvider).toString();
-        cur.objEndpoint = (body['obj_endpoint'] ?? cur.objEndpoint).toString();
-        cur.objBucket = (body['obj_bucket'] ?? cur.objBucket).toString();
-        cur.objRegion = (body['obj_region'] ?? cur.objRegion).toString();
-        cur.objAccessKey = (body['obj_access_key'] ?? cur.objAccessKey).toString();
-        cur.objSecretKey = (body['obj_secret_key'] ?? cur.objSecretKey).toString();
+        cur.remoteDbUrl = (body['pg_dsn'] ?? cur.remoteDbUrl).toString().trim();
+        cur.objProvider = (body['obj_provider'] ?? cur.objProvider).toString().trim();
+        cur.objEndpoint = (body['obj_endpoint'] ?? cur.objEndpoint).toString().trim();
+        cur.objBucket = (body['obj_bucket'] ?? cur.objBucket).toString().trim();
+        cur.objRegion = (body['obj_region'] ?? cur.objRegion).toString().trim();
+        cur.objAccessKey = (body['obj_access_key'] ?? cur.objAccessKey).toString().trim();
+        cur.objSecretKey = (body['obj_secret_key'] ?? cur.objSecretKey).toString().trim();
+        if (cur.storageMode == 'local' && cur.objEndpoint.isNotEmpty && cur.objBucket.isNotEmpty) {
+          cur.storageMode = 'object_storage';
+        }
         await _db.saveSettings(cur);
         await BridgeHttp.sendJson(res, {
           'pg_dsn': cur.remoteDbUrl,
@@ -372,6 +465,10 @@ class LocalDesktopBridgeServer {
         data: bytes,
         contentType: 'text/plain; charset=utf-8',
       );
+      if (s.storageMode != 'object_storage') {
+        s.storageMode = 'object_storage';
+        await _db.saveSettings(s);
+      }
       await BridgeHttp.sendJson(res, {'ok': true, 'url': url, 'key': 'moshu_writer_probe.txt', 'size': bytes.length});
       return true;
     }
@@ -383,6 +480,10 @@ class LocalDesktopBridgeServer {
       try {
         rCnt = await _obj.pushRagLibraryToCloud(s, _db);
       } catch (_) {}
+      if (s.storageMode != 'object_storage') {
+        s.storageMode = 'object_storage';
+        await _db.saveSettings(s);
+      }
       await BridgeHttp.sendJson(res, {'ok': true, 'projects_count': pCnt, 'chapters_count': 0, 'rag_books_count': rCnt});
       return true;
     }
@@ -391,6 +492,10 @@ class LocalDesktopBridgeServer {
       final s = await _db.getSettings();
       final pCnt = await _obj.pullWorkspaceFromCloud(s, _db);
       final disc = await _obj.pullAllDiscoveryFromCloud(s, _db);
+      if (s.storageMode != 'object_storage') {
+        s.storageMode = 'object_storage';
+        await _db.saveSettings(s);
+      }
       await BridgeHttp.sendJson(res, {
         'ok': true,
         'projects_count': pCnt,
@@ -424,10 +529,16 @@ class LocalDesktopBridgeServer {
       final s = await _db.getSettings();
       final redact = req.uri.queryParameters['redact_secrets'] == 'true';
       final map = s.toSettingsMap();
+      map['pg_dsn'] = s.remoteDbUrl;
+      map['embedding_mode'] = (await _db.getSettingValue('embedding_mode')) ?? 'local_hybrid';
+      map['embedding_base_url'] = (await _db.getSettingValue('embedding_base_url')) ?? 'https://api.openai.com/v1';
+      map['embedding_api_key'] = (await _db.getSettingValue('embedding_api_key')) ?? '';
+      map['embedding_model'] = (await _db.getSettingValue('embedding_model')) ?? 'text-embedding-3-small';
       if (redact) {
         for (final k in map.keys.toList()) {
           final low = k.toLowerCase();
-          if (map[k]!.isNotEmpty && (low.contains('key') || low.contains('secret') || low.contains('token'))) {
+          if (map[k]!.isNotEmpty &&
+              (low.contains('key') || low.contains('secret') || low.contains('token') || low.contains('dsn'))) {
             map[k] = '***REDACTED***';
           }
         }
@@ -439,9 +550,14 @@ class LocalDesktopBridgeServer {
     if (path == '/api/settings/import' && m == 'POST') {
       final body = await BridgeHttp.readJsonBody(req);
       final raw = body['settings'] is Map ? Map<String, dynamic>.from(body['settings'] as Map) : body;
-      final strMap = raw.map((k, v) => MapEntry(k.toString(), v.toString()));
-      final s = AppSettings.fromMap(strMap);
+      final norm = AppSettings.normalizeImportedMap(raw);
+      final s = AppSettings.fromMap(norm);
       await _db.saveSettings(s);
+      for (final ek in const ['embedding_mode', 'embedding_base_url', 'embedding_api_key', 'embedding_model']) {
+        if (norm.containsKey(ek)) {
+          await _db.setSettingValue(ek, norm[ek]!);
+        }
+      }
       await BridgeHttp.sendJson(res, {'ok': true, 'settings': s.toSettingsMap()});
       return true;
     }
@@ -584,9 +700,34 @@ class LocalDesktopBridgeServer {
           '<meta name="viewport" content="width=1440, initial-scale=$scale, minimum-scale=$scale, maximum-scale=2.0, user-scalable=no" />',
         );
       }
+      final currentTheme = AppTheme.themeModeNotifier.value == ThemeMode.dark ? 'dark' : 'light';
+      final themeSyncScript = '''
+<script>
+(function(){
+  try {
+    var initTheme = '$currentTheme';
+    try { localStorage.setItem('moshu:theme', initTheme); } catch(_){}
+    try { document.documentElement.setAttribute('data-theme', initTheme); } catch(_){}
+    var origSet = localStorage.setItem.bind(localStorage);
+    localStorage.setItem = function(k, v) {
+      origSet(k, v);
+      if (k === 'moshu:theme') {
+        try {
+          fetch('/api/_mobile/theme', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ theme: String(v || 'light') })
+          }).catch(function(){});
+        } catch(_){}
+      }
+    };
+  } catch(_){}
+})();
+</script>''';
+      final shimWithTheme = '$_saveFileShim$themeSyncScript';
       final injected = html.contains('</head>')
-          ? html.replaceFirst('</head>', '$_saveFileShim</head>')
-          : '$_saveFileShim$html';
+          ? html.replaceFirst('</head>', '$shimWithTheme</head>')
+          : '$shimWithTheme$html';
       res.add(utf8.encode(injected));
     } else {
       res.headers.set('Cache-Control', 'public, max-age=86400');

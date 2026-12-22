@@ -12,9 +12,14 @@ import 'ui/widgets/desktop_webview_shell.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   try {
-    final savedTheme = await LocalDbService.instance.getSettingValue('ui_theme_mode');
-    if (savedTheme == 'dark') {
-      AppTheme.themeModeNotifier.value = ThemeMode.dark;
+    final savedPreset = await LocalDbService.instance.getSettingValue('ui_theme_preset');
+    if (savedPreset != null && savedPreset.trim().isNotEmpty) {
+      AppTheme.setPreset(savedPreset.trim());
+    } else {
+      final savedTheme = await LocalDbService.instance.getSettingValue('ui_theme_mode');
+      if (savedTheme == 'dark') {
+        AppTheme.setPreset('obsidian');
+      }
     }
   } catch (_) {}
   runApp(const MoshuWriterApp());
@@ -29,15 +34,16 @@ class MoshuWriterApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<ThemeMode>(
-      valueListenable: AppTheme.themeModeNotifier,
-      builder: (context, mode, _) {
+    return ValueListenableBuilder<String>(
+      valueListenable: AppTheme.themePresetNotifier,
+      builder: (context, presetId, _) {
+        final preset = AppTheme.presetById(presetId);
         return MaterialApp(
           title: '墨枢作家助手',
           debugShowCheckedModeBanner: false,
-          theme: AppTheme.lightTheme(),
+          theme: AppTheme.themeForPreset(preset.isDark ? 'editorial' : presetId),
           darkTheme: AppTheme.graphiteDarkTheme(),
-          themeMode: mode,
+          themeMode: preset.isDark ? ThemeMode.dark : ThemeMode.light,
           home: MainWorkspacePage(
             useDesktopWebViewOnLargeScreen: useDesktopWebViewOnLargeScreen,
           ),
@@ -57,14 +63,15 @@ class MainWorkspacePage extends StatefulWidget {
 }
 
 class _MainWorkspacePageState extends State<MainWorkspacePage> {
-  int _navIndex = 0;
-  int _discoveryInitialTab = 0;
+  int _navIndex = 0; // Default Home: 项目库 (0) -> 写作台 (1) -> 拆书库 (2) -> 设置 (3)
+  int _discoveryInitialTab = 4; // Default to 榜单 for high-frequency rank scanning
   int? _activeProjectId;
   bool _zenMode = false;
+  bool _inProjectDetail = false;
 
   static const _navItems = [
-    NavItem(label: '写作台', icon: Icons.edit_note),
     NavItem(label: '项目库', icon: Icons.book_outlined),
+    NavItem(label: '写作台', icon: Icons.edit_note),
     NavItem(label: '拆书库', icon: Icons.explore_outlined),
     NavItem(label: '设置', icon: Icons.settings_outlined),
   ];
@@ -81,28 +88,32 @@ class _MainWorkspacePageState extends State<MainWorkspacePage> {
         }
 
         final body = switch (_navIndex) {
-          0 => WriterWorkbenchScreen(
+          0 => ProjectAssetsScreen(
               activeProjectId: _activeProjectId,
               onSelectProject: (id) => setState(() => _activeProjectId = id),
-              onZenModeChanged: (z) => setState(() => _zenMode = z),
-            ),
-          1 => ProjectAssetsScreen(
-              activeProjectId: _activeProjectId,
-              onSelectProject: (id) => setState(() => _activeProjectId = id),
+              onDetailOpenChanged: (open) => setState(() => _inProjectDetail = open),
               onJumpToWriter: (pid) => setState(() {
                 _activeProjectId = pid;
-                _navIndex = 0;
+                _inProjectDetail = false;
+                _navIndex = 1;
               }),
               onOpenFusion: () => setState(() {
                 _discoveryInitialTab = 1;
+                _inProjectDetail = false;
                 _navIndex = 2;
               }),
+            ),
+          1 => WriterWorkbenchScreen(
+              activeProjectId: _activeProjectId,
+              onSelectProject: (id) => setState(() => _activeProjectId = id),
+              onZenModeChanged: (z) => setState(() => _zenMode = z),
             ),
           2 => DiscoveryHubScreen(
               initialTab: _discoveryInitialTab,
               onProjectCreated: (pid) => setState(() {
                 _activeProjectId = pid;
-                _navIndex = 1;
+                _inProjectDetail = true;
+                _navIndex = 0;
               }),
             ),
           _ => const SettingsScreen(),
@@ -112,10 +123,12 @@ class _MainWorkspacePageState extends State<MainWorkspacePage> {
           currentIndex: _navIndex,
           onIndexChanged: (i) => setState(() {
             _navIndex = i;
-            if (i != 0) _zenMode = false;
+            if (i != 1) _zenMode = false;
+            if (i != 0) _inProjectDetail = false;
           }),
           items: _navItems,
-          hideChrome: _zenMode && _navIndex == 0,
+          hideChrome: _zenMode && _navIndex == 1,
+          hideBottomBar: _inProjectDetail && _navIndex == 0,
           body: body,
         );
       },

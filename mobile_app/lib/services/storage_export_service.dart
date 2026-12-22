@@ -29,6 +29,121 @@ class StorageExportService {
   }
 
   /// Auto-detects UTF-8 (with/without BOM), UTF-16 LE/BE, or GBK/GB18030 Chinese novel encodings.
+  /// Extracts readable text from `.txt`, `.md`, `.json`, or `.epub` bytes (auto-detecting UTF-8/UTF-16/GBK and EPUB XHTML chapters).
+  String extractTextFromFileBytes(String filename, List<int> bytes) {
+    final lower = filename.trim().toLowerCase();
+    if (lower.endsWith('.epub')) {
+      final extracted = _extractTextFromEpubBytes(bytes);
+      if (extracted.trim().isNotEmpty) return extracted;
+    }
+    return decodeTextBytes(bytes);
+  }
+
+  String _extractTextFromEpubBytes(List<int> bytes) {
+    try {
+      final archive = ZipDecoder().decodeBytes(bytes);
+      final byLowerPath = <String, ArchiveFile>{};
+      for (final f in archive.files) {
+        if (!f.isFile) continue;
+        byLowerPath[f.name.replaceAll('\\', '/').toLowerCase()] = f;
+      }
+
+      ArchiveFile? findEntry(String rawPath) {
+        final norm = rawPath.replaceAll('\\', '/').replaceFirst(RegExp(r'^/+'), '').toLowerCase();
+        return byLowerPath[norm];
+      }
+
+      final orderedPaths = <String>[];
+      final containerFile = findEntry('META-INF/container.xml');
+      if (containerFile != null) {
+        final cXml = decodeTextBytes(containerFile.content);
+        final rootM = RegExp(r'full-path\s*=\s*"([^"]+)"', caseSensitive: false).firstMatch(cXml);
+        final opfPath = rootM?.group(1)?.trim() ?? '';
+        final opfFile = opfPath.isNotEmpty ? findEntry(opfPath) : null;
+        if (opfFile != null) {
+          final opfDir = opfPath.contains('/') ? opfPath.substring(0, opfPath.lastIndexOf('/') + 1) : '';
+          final opfXml = decodeTextBytes(opfFile.content);
+          final idToHref = <String, String>{};
+          for (final m in RegExp(r'<item\b([^>]+)>', caseSensitive: false).allMatches(opfXml)) {
+            final attrs = m.group(1) ?? '';
+            final idM = RegExp(r'\bid\s*=\s*"([^"]+)"', caseSensitive: false).firstMatch(attrs);
+            final hrefM = RegExp(r'\bhref\s*=\s*"([^"]+)"', caseSensitive: false).firstMatch(attrs);
+            final mtM = RegExp(r'\bmedia-type\s*=\s*"([^"]+)"', caseSensitive: false).firstMatch(attrs);
+            final id = idM?.group(1) ?? '';
+            final href = hrefM?.group(1) ?? '';
+            final mt = (mtM?.group(1) ?? '').toLowerCase();
+            if (id.isNotEmpty &&
+                href.isNotEmpty &&
+                (mt.contains('html') || href.toLowerCase().endsWith('.xhtml') || href.toLowerCase().endsWith('.html') || href.toLowerCase().endsWith('.htm'))) {
+              idToHref[id] = Uri.decodeFull('$opfDir$href');
+            }
+          }
+          for (final m in RegExp(r'<itemref\b[^>]*\bidref\s*=\s*"([^"]+)"', caseSensitive: false).allMatches(opfXml)) {
+            final pth = idToHref[m.group(1) ?? ''];
+            if (pth != null && pth.isNotEmpty) orderedPaths.add(pth.replaceAll('\\', '/').toLowerCase());
+          }
+        }
+      }
+
+      if (orderedPaths.isEmpty) {
+        final htmlKeys = byLowerPath.keys
+            .where((k) =>
+                (k.endsWith('.xhtml') || k.endsWith('.html') || k.endsWith('.htm')) &&
+                !k.endsWith('nav.xhtml') &&
+                !k.endsWith('toc.xhtml'))
+            .toList()
+          ..sort();
+        orderedPaths.addAll(htmlKeys);
+      }
+
+      final sections = <String>[];
+      for (final key in orderedPaths) {
+        final entry = byLowerPath[key];
+        if (entry == null) continue;
+        final rawHtml = decodeTextBytes(entry.content);
+        final text = _stripEpubHtml(rawHtml);
+        if (text.trim().isNotEmpty) {
+          sections.add(text);
+        }
+      }
+      return sections.join('\n\n');
+    } catch (_) {
+      return '';
+    }
+  }
+
+  String _stripEpubHtml(String html) {
+    var s = html
+        .replaceAll(RegExp(r'<head[\s\S]*?</head>', caseSensitive: false), ' ')
+        .replaceAll(RegExp(r'<script[\s\S]*?</script>', caseSensitive: false), ' ')
+        .replaceAll(RegExp(r'<style[\s\S]*?</style>', caseSensitive: false), ' ')
+        .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n')
+        .replaceAll(RegExp(r'</(?:p|div|h[1-6]|li|tr|section|article|blockquote)>', caseSensitive: false), '\n')
+        .replaceAll(RegExp(r'<[^>]+>'), '')
+        .replaceAll('&nbsp;', ' ')
+        .replaceAll('&amp;', '&')
+        .replaceAll('&lt;', '<')
+        .replaceAll('&gt;', '>')
+        .replaceAll('&quot;', '"')
+        .replaceAll('&#39;', "'")
+        .replaceAll('&apos;', "'");
+    s = s.replaceAllMapped(RegExp(r'&#x([0-9a-fA-F]+);'), (m) {
+      final cp = int.tryParse(m.group(1) ?? '', radix: 16);
+      return cp != null ? String.fromCharCode(cp) : '';
+    });
+    s = s.replaceAllMapped(RegExp(r'&#(\d+);'), (m) {
+      final cp = int.tryParse(m.group(1) ?? '');
+      return cp != null ? String.fromCharCode(cp) : '';
+    });
+    final lines = s
+        .replaceAll('\r\n', '\n')
+        .split('\n')
+        .map((l) => l.replaceAll(RegExp(r'[ \t\u00A0]+'), ' ').trim())
+        .where((l) => l.isNotEmpty)
+        .toList();
+    return lines.join('\n');
+  }
+
   String decodeTextBytes(List<int> bytes) {
     if (bytes.isEmpty) return '';
     // UTF-8 BOM
@@ -68,7 +183,7 @@ class StorageExportService {
     } else if (f.path != null) {
       rawBytes = await File(f.path!).readAsBytes();
     }
-    return PickedTextFile(name: f.name, content: decodeTextBytes(rawBytes));
+    return PickedTextFile(name: f.name, content: extractTextFromFileBytes(f.name, rawBytes));
   }
 
   /// Picks a binary file (e.g. `.json.gz` or `.json` backup) preserving exact raw bytes without UTF-8 corruption.
@@ -174,13 +289,11 @@ class StorageExportService {
     required Map<String, String> settingsMap,
     String? customDirPath,
   }) async {
-    final root = await resolveExportRoot(customDirPath);
-    final outFile = File(p.join(root.path, 'moshu_writer_config.json'));
-    await outFile.writeAsString(
-      const JsonEncoder.withIndent('  ').convert({'app': 'moshu_writer_settings', 'settings': settingsMap}),
-      flush: true,
+    return savePlainTextFile(
+      filename: 'moshu_writer_config.json',
+      content: const JsonEncoder.withIndent('  ').convert({'app': 'moshu_writer_settings', 'settings': settingsMap}),
+      customDirPath: customDirPath,
     );
-    return outFile.path;
   }
 
   Future<String> exportRagBookJsonFile({
@@ -188,13 +301,17 @@ class StorageExportService {
     required String title,
     String? customDirPath,
   }) async {
-    final root = await resolveExportRoot(customDirPath);
-    final outFile = File(p.join(root.path, '${_sanitize(title)}_rag_chunks.json'));
-    await outFile.writeAsString(const JsonEncoder.withIndent('  ').convert(data), flush: true);
-    return outFile.path;
+    return savePlainTextFile(
+      filename: '${_sanitize(title)}_rag_chunks.json',
+      content: const JsonEncoder.withIndent('  ').convert(data),
+      customDirPath: customDirPath,
+    );
   }
 
   static const _androidExportChannel = MethodChannel('com.moshu.writer/external_url');
+
+  bool shouldUseAndroidPublicDownloads(String? customDirPath) =>
+      _shouldUseAndroidPublicDownloads(customDirPath);
 
   bool _shouldUseAndroidPublicDownloads(String? customDirPath) {
     if (!Platform.isAndroid) return false;
@@ -269,34 +386,36 @@ class StorageExportService {
     required Map<String, dynamic> backupData,
     String? customDirPath,
   }) async {
-    final root = await resolveExportRoot(customDirPath);
     final ts = DateTime.now()
         .toIso8601String()
         .replaceAll(':', '')
         .replaceAll('-', '')
         .split('.')
         .first;
-    final outFile = File(p.join(root.path, 'moshu_backup_$ts.json'));
-    await outFile.writeAsString(const JsonEncoder.withIndent('  ').convert(backupData), flush: true);
-    return outFile.path;
+    return savePlainTextFile(
+      filename: 'moshu_backup_$ts.json',
+      content: const JsonEncoder.withIndent('  ').convert(backupData),
+      customDirPath: customDirPath,
+    );
   }
 
-  /// Exports a Desktop/Web-compatible gzip-compressed Schema v3 full backup (`.json.gz`).
+  /// Exports a Desktop/Web-compatible gzip-compressed Schema v4 full backup (`.json.gz`).
   Future<String> exportFullBackupGz({
     required Map<String, dynamic> backupData,
     String? customDirPath,
   }) async {
-    final root = await resolveExportRoot(customDirPath);
     final ts = DateTime.now()
         .toIso8601String()
         .replaceAll(':', '')
         .replaceAll('-', '')
         .split('.')
         .first;
-    final outFile = File(p.join(root.path, 'moshu_full_backup_$ts.json.gz'));
     final gzBytes = GZipEncoder().encode(utf8.encode(jsonEncode(backupData)));
-    await outFile.writeAsBytes(gzBytes, flush: true);
-    return outFile.path;
+    return saveBinaryFile(
+      filename: 'moshu_full_backup_$ts.json.gz',
+      bytes: gzBytes,
+      customDirPath: customDirPath,
+    );
   }
 
   List<int> _buildEpubBytes(NovelProject project, List<Chapter> chapters) {

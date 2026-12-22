@@ -16,6 +16,7 @@ class ProjectAssetsScreen extends StatefulWidget {
   final ValueChanged<int?> onSelectProject;
   final ValueChanged<int> onJumpToWriter;
   final VoidCallback onOpenFusion;
+  final ValueChanged<bool>? onDetailOpenChanged;
 
   const ProjectAssetsScreen({
     super.key,
@@ -23,6 +24,7 @@ class ProjectAssetsScreen extends StatefulWidget {
     required this.onSelectProject,
     required this.onJumpToWriter,
     required this.onOpenFusion,
+    this.onDetailOpenChanged,
   });
 
   @override
@@ -40,9 +42,13 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
   int _assetTab = 0; // 0: 世界观, 1: 人物卡, 2: 总纲, 3: 分卷细纲, 4: 分场景文风指纹
   final _assetCtrl = TextEditingController();
   final _styleSampleCtrl = TextEditingController();
+  final _phoneSearchCtrl = TextEditingController();
+  bool _phoneSearchOpen = false;
+  bool _phoneDetailOpen = false;
   String _activeStyleScene = 'global';
   String _styleExtractTarget = 'all';
   bool _generatingAsset = false;
+  bool _assetPreviewMode = false;
 
   // 5-Step Wizard state (persists across close/reopen + supports background streaming)
   int _wizStep = 1;
@@ -74,6 +80,7 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
   void dispose() {
     _assetCtrl.dispose();
     _styleSampleCtrl.dispose();
+    _phoneSearchCtrl.dispose();
     super.dispose();
   }
 
@@ -240,7 +247,29 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
       customDirPath: settings.storageDirPath,
       includeEpub: true,
     );
-    _showSnack('已导出 MD / 全本 TXT / EPUB 至：\n$path');
+    var displayPath = path;
+    if (_storage.shouldUseAndroidPublicDownloads(settings.storageDirPath)) {
+      final safeTitle = p.title.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim().isEmpty
+          ? 'moshu_novel'
+          : p.title.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
+      final merged = StringBuffer()..writeln('# ${p.title}');
+      if (p.logline.trim().isNotEmpty) merged.writeln('\n> ${p.logline.trim()}\n');
+      for (final ch in _chapters) {
+        merged.writeln('\n\n## ${ch.title}\n\n${ch.content}');
+      }
+      await _storage.savePlainTextFile(
+        filename: '${safeTitle}_全本.txt',
+        content: merged.toString(),
+        customDirPath: settings.storageDirPath,
+      );
+      final epubBytes = _storage.buildEpubBytes(p, _chapters);
+      displayPath = await _storage.saveBinaryFile(
+        filename: '$safeTitle.epub',
+        bytes: epubBytes,
+        customDirPath: settings.storageDirPath,
+      );
+    }
+    _showSnack('已导出 MD / 全本 TXT / EPUB 至：\n$displayPath');
   }
 
   Future<void> _uploadToObjectStorage() async {
@@ -453,7 +482,7 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
     _showSnack('已导入《$bookTitle》（共 ${chapters.length} 章）');
   }
 
-  void _openCreateDialog() {
+  Future<void> _openCreateDialog() async {
     final isWide = MediaQuery.of(context).size.width >= kPadBreakpoint;
     final titleCtrl = TextEditingController();
     final genreCtrl = TextEditingController(text: '玄幻');
@@ -481,126 +510,132 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
     }
 
     if (isWide) {
-      showDialog(
+      await showDialog<void>(
         context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('快速立项新小说', style: TextStyle(fontSize: 16)),
-          content: SizedBox(
-            width: 440,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  TextField(controller: titleCtrl, decoration: const InputDecoration(labelText: '书名')),
-                  const SizedBox(height: 10),
-                  TextField(controller: genreCtrl, decoration: const InputDecoration(labelText: '题材流派')),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: loglineCtrl,
-                    maxLines: 3,
-                    decoration: const InputDecoration(labelText: '核心梗 / 金手指'),
-                  ),
-                ],
+        builder: (ctx) => DisposableScope(
+          disposables: [titleCtrl, genreCtrl, loglineCtrl],
+          child: AlertDialog(
+            title: const Text('快速立项新小说', style: TextStyle(fontSize: 16)),
+            content: SizedBox(
+              width: 440,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextField(controller: titleCtrl, decoration: const InputDecoration(labelText: '书名')),
+                    const SizedBox(height: 10),
+                    TextField(controller: genreCtrl, decoration: const InputDecoration(labelText: '题材流派')),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: loglineCtrl,
+                      maxLines: 3,
+                      decoration: const InputDecoration(labelText: '核心梗 / 金手指'),
+                    ),
+                  ],
+                ),
               ),
             ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+              FilledButton(
+                onPressed: () => submitCreate(ctx),
+                child: const Text('确认立项'),
+              ),
+            ],
           ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
-            FilledButton(
-              onPressed: () => submitCreate(ctx),
-              child: const Text('确认立项'),
-            ),
-          ],
         ),
       );
       return;
     }
 
     // Phone (< 840dp): full-screen editorial creation page (zero cramped dialog)
-    Navigator.of(context).push<void>(
+    await Navigator.of(context).push<void>(
       MaterialPageRoute(
-        builder: (pageCtx) => StatefulBuilder(
-          builder: (sCtx, setPage) {
-            const quickGenres = ['玄幻', '仙侠', '都市脑洞', '西方奇幻', '历史', '悬疑诡异', '科幻末世', '轻小说'];
-            return Scaffold(
-              appBar: AppBar(
-                title: const Text('快速立项新小说', style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w700)),
-                bottom: PreferredSize(
-                  preferredSize: const Size.fromHeight(1),
-                  child: Divider(height: 1, color: AppTheme.borderOf(sCtx)),
+        builder: (pageCtx) => DisposableScope(
+          disposables: [titleCtrl, genreCtrl, loglineCtrl],
+          child: StatefulBuilder(
+            builder: (sCtx, setPage) {
+              const quickGenres = ['玄幻', '仙侠', '都市脑洞', '西方奇幻', '历史', '悬疑诡异', '科幻末世', '轻小说'];
+              return Scaffold(
+                appBar: AppBar(
+                  title: const Text('快速立项新小说', style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w700)),
+                  bottom: PreferredSize(
+                    preferredSize: const Size.fromHeight(1),
+                    child: Divider(height: 1, color: AppTheme.borderOf(sCtx)),
+                  ),
                 ),
-              ),
-              body: SingleChildScrollView(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    EditorialCard(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text('作品基础设定', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: AppTheme.inkOf(sCtx))),
-                          const SizedBox(height: 12),
-                          TextField(
-                            controller: titleCtrl,
-                            autofocus: true,
-                            decoration: const InputDecoration(labelText: '书名（如：我的熟练度没有上限）'),
-                          ),
-                          const SizedBox(height: 12),
-                          TextField(
-                            controller: genreCtrl,
-                            decoration: const InputDecoration(labelText: '题材流派'),
-                            onChanged: (_) => setPage(() {}),
-                          ),
-                          const SizedBox(height: 8),
-                          Wrap(
-                            spacing: 6,
-                            runSpacing: 6,
-                            children: quickGenres
-                                .map(
-                                  (g) => ChoiceChip(
-                                    label: Text(g, style: const TextStyle(fontSize: 11)),
-                                    visualDensity: VisualDensity.compact,
-                                    selected: genreCtrl.text.trim() == g,
-                                    onSelected: (_) => setPage(() => genreCtrl.text = g),
-                                  ),
-                                )
-                                .toList(),
-                          ),
-                          const SizedBox(height: 12),
-                          TextField(
-                            controller: loglineCtrl,
-                            maxLines: 4,
-                            decoration: const InputDecoration(
-                              labelText: '一句话核心梗 / 金手指',
-                              hintText: '概括主角处境、金手指变现闭环与开篇冲突...',
+                body: SingleChildScrollView(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      EditorialCard(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text('作品基础设定', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: AppTheme.inkOf(sCtx))),
+                            const SizedBox(height: 12),
+                            TextField(
+                              controller: titleCtrl,
+                              autofocus: true,
+                              decoration: const InputDecoration(labelText: '书名（如：我的熟练度没有上限）'),
                             ),
-                          ),
-                        ],
+                            const SizedBox(height: 12),
+                            TextField(
+                              controller: genreCtrl,
+                              decoration: const InputDecoration(labelText: '题材流派'),
+                              onChanged: (_) => setPage(() {}),
+                            ),
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: quickGenres
+                                  .map(
+                                    (g) => ChoiceChip(
+                                      label: Text(g, style: const TextStyle(fontSize: 11)),
+                                      visualDensity: VisualDensity.compact,
+                                      selected: genreCtrl.text.trim() == g,
+                                      onSelected: (_) => setPage(() => genreCtrl.text = g),
+                                    ),
+                                  )
+                                  .toList(),
+                            ),
+                            const SizedBox(height: 12),
+                            TextField(
+                              controller: loglineCtrl,
+                              maxLines: 4,
+                              decoration: const InputDecoration(
+                                labelText: '一句话核心梗 / 金手指',
+                                hintText: '概括主角处境、金手指变现闭环与开篇冲突...',
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
-              bottomNavigationBar: Container(
-                decoration: BoxDecoration(
-                  color: AppTheme.surfaceOf(sCtx),
-                  border: Border(top: BorderSide(color: AppTheme.borderOf(sCtx))),
-                ),
-                child: SafeArea(
-                  top: false,
-                  child: Padding(
-                    padding: const EdgeInsets.all(14),
-                    child: FilledButton(
-                      onPressed: () => submitCreate(sCtx),
-                      style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 13)),
-                      child: const Text('确认立项', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                bottomNavigationBar: Container(
+                  decoration: BoxDecoration(
+                    color: AppTheme.surfaceOf(sCtx),
+                    border: Border(top: BorderSide(color: AppTheme.borderOf(sCtx))),
+                  ),
+                  child: SafeArea(
+                    top: false,
+                    child: Padding(
+                      padding: const EdgeInsets.all(14),
+                      child: FilledButton(
+                        onPressed: () => submitCreate(sCtx),
+                        style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 13)),
+                        child: const Text('确认立项', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                      ),
                     ),
                   ),
                 ),
-              ),
-            );
-          },
+              );
+            },
+          ),
         ),
       ),
     );
@@ -956,57 +991,75 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
           if (_wizStep == 1)
             Expanded(
               child: SingleChildScrollView(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    TextField(
-                      controller: titleCtrl,
-                      onChanged: (v) => _wizTitle = v,
-                      decoration: const InputDecoration(labelText: '书名（如：我的熟练度没有上限）'),
-                    ),
-                    const SizedBox(height: 10),
-                    DropdownButtonFormField<String>(
-                      initialValue: _wizGenre.isEmpty ? '都市脑洞' : _wizGenre,
-                      decoration: const InputDecoration(labelText: '流派'),
-                      items: {
-                        if (_wizGenre.isNotEmpty) _wizGenre,
-                        '都市脑洞',
-                        '泛同人',
-                        '历史小众切口',
-                        '仙侠',
-                        '玄幻',
-                      }.map((g) => DropdownMenuItem(value: g, child: Text(g))).toList(),
-                      onChanged: (v) => setDlg(() => _wizGenre = v ?? '都市脑洞'),
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: loglineCtrl,
-                      maxLines: 3,
-                      onChanged: (v) => _wizLogline = v,
-                      decoration: const InputDecoration(labelText: '一句话核心梗与金手指'),
-                    ),
-                    const SizedBox(height: 14),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        FilledButton(
-                          onPressed: () async {
-                            if (titleCtrl.text.trim().isEmpty) return;
-                            final now = DateTime.now().toIso8601String().substring(0, 19);
-                            final p = await _db.createProject(
-                              NovelProject(
-                                title: titleCtrl.text.trim(),
-                                genre: _wizGenre,
-                                logline: loglineCtrl.text.trim(),
-                                createdAt: now,
-                                updatedAt: now,
-                              ),
-                            );
-                            _wizProjId = p.id;
-                            _wizContent = '';
-                            contentCtrl.clear();
-                            _wizStep = 2;
+                child: EditorialCard(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text('第 1 步 · 核心卖点与题材定位', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: AppTheme.inkOf(ctx))),
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: titleCtrl,
+                        onChanged: (v) => _wizTitle = v,
+                        decoration: const InputDecoration(labelText: '书名（如：我的熟练度没有上限）'),
+                      ),
+                      const SizedBox(height: 12),
+                      Text('题材流派', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppTheme.mutedOf(ctx))),
+                      const SizedBox(height: 7),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: {
+                          if (_wizGenre.isNotEmpty) _wizGenre,
+                          '都市脑洞',
+                          '玄幻',
+                          '仙侠',
+                          '历史小众切口',
+                          '悬疑民俗',
+                          '科幻末世',
+                          '泛同人',
+                        }.map((g) {
+                          final active = (_wizGenre.isEmpty ? '都市脑洞' : _wizGenre) == g;
+                          return ChoiceChip(
+                            label: Text(g, style: const TextStyle(fontSize: 11.5)),
+                            visualDensity: VisualDensity.compact,
+                            selected: active,
+                            onSelected: (_) => setDlg(() => _wizGenre = g),
+                          );
+                        }).toList(),
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: loglineCtrl,
+                        maxLines: 3,
+                        onChanged: (v) => _wizLogline = v,
+                        decoration: const InputDecoration(labelText: '一句话核心梗与金手指'),
+                      ),
+                      const SizedBox(height: 14),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          FilledButton(
+                            onPressed: () async {
+                              if (titleCtrl.text.trim().isEmpty) {
+                                _showSnack('请先填写书名再进入下一步');
+                                return;
+                              }
+                              final now = DateTime.now().toIso8601String().substring(0, 19);
+                              final p = await _db.createProject(
+                                NovelProject(
+                                  title: titleCtrl.text.trim(),
+                                  genre: _wizGenre,
+                                  logline: loglineCtrl.text.trim(),
+                                  createdAt: now,
+                                  updatedAt: now,
+                                ),
+                              );
+                              _wizProjId = p.id;
+                              _wizContent = '';
+                              contentCtrl.clear();
+                              _wizStep = 2;
                             _wizLog = '已创建项目《${p.title}》，请点击下方生成世界观';
                             widget.onSelectProject(p.id);
                             await _loadProjects();
@@ -1044,6 +1097,7 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
                     ),
                   ],
                 ),
+              ),
               ),
             ),
           if (_wizStep >= 2 && _wizStep <= 4) ...[
@@ -1084,10 +1138,9 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
                 expands: true,
                 onChanged: (v) => _wizContent = v,
                 textAlignVertical: TextAlignVertical.top,
-                style: const TextStyle(fontSize: 13, height: 1.65),
+                style: TextStyle(fontSize: 13, height: 1.65, color: AppTheme.inkOf(ctx)),
                 decoration: const InputDecoration(
-                  hintText: '生成的内容将实时显示在这里，支持直接手动修改...',
-                  border: OutlineInputBorder(),
+                  hintText: '生成的内容将实时显示在这里，支持直接手动修改…',
                 ),
               ),
             ),
@@ -1185,106 +1238,109 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
       await showDialog<void>(
         context: context,
         barrierDismissible: false,
-        builder: (ctx) => StatefulBuilder(
-          builder: (ctx, setDlg) {
-            _wizDialogSetState = setDlg;
-            return AlertDialog(
-              titlePadding: const EdgeInsets.fromLTRB(20, 18, 20, 8),
-              contentPadding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
-              actionsPadding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
-              title: Text(
-                '5步立项向导（第 $_wizStep / 5 步）',
-                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-              ),
-              content: SizedBox(
-                width: 680,
-                height: 440,
-                child: buildWizardCore(ctx, setDlg),
-              ),
-              actions: [
-                if (!_generatingAsset && (_wizStep > 1 || _wizProjId != null))
-                  TextButton.icon(
-                    onPressed: () {
-                      _resetWizard();
-                      titleCtrl.clear();
-                      loglineCtrl.clear();
-                      contentCtrl.clear();
-                      setDlg(() {});
-                    },
-                    style: TextButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        builder: (ctx) => DisposableScope(
+          disposables: [titleCtrl, loglineCtrl, contentCtrl, chatCtrl],
+          child: StatefulBuilder(
+            builder: (ctx, setDlg) {
+              _wizDialogSetState = setDlg;
+              return AlertDialog(
+                titlePadding: const EdgeInsets.fromLTRB(20, 18, 20, 8),
+                contentPadding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
+                actionsPadding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+                title: Text(
+                  '5步立项向导（第 $_wizStep / 5 步）',
+                  style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                ),
+                content: SizedBox(
+                  width: 680,
+                  height: 440,
+                  child: buildWizardCore(ctx, setDlg),
+                ),
+                actions: [
+                  if (!_generatingAsset && (_wizStep > 1 || _wizProjId != null))
+                    TextButton.icon(
+                      onPressed: () {
+                        _resetWizard();
+                        titleCtrl.clear();
+                        loglineCtrl.clear();
+                        contentCtrl.clear();
+                        setDlg(() {});
+                      },
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      icon: const Icon(Icons.restart_alt, size: 15),
+                      label: const Text('重开新书', style: TextStyle(fontSize: 12)),
+                    ),
+                  OutlinedButton(
+                    onPressed: () => handleCloseWizard(ctx),
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
                       minimumSize: Size.zero,
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     ),
-                    icon: const Icon(Icons.restart_alt, size: 15),
-                    label: const Text('重开新书', style: TextStyle(fontSize: 12)),
+                    child: Text(
+                      _generatingAsset ? '后台继续并关闭' : '关闭（保留进度）',
+                      style: const TextStyle(fontSize: 12),
+                    ),
                   ),
-                OutlinedButton(
-                  onPressed: () => handleCloseWizard(ctx),
-                  style: OutlinedButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                    minimumSize: Size.zero,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                  child: Text(
-                    _generatingAsset ? '后台继续并关闭' : '关闭（保留进度）',
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                ),
-              ],
-            );
-          },
+                ],
+              );
+            },
+          ),
         ),
       );
     } else {
       // Phone (< 840dp): full-screen pushed page for 5-step wizard
       await Navigator.of(context).push<void>(
         MaterialPageRoute(
-          builder: (pageCtx) => StatefulBuilder(
-            builder: (sCtx, setDlg) {
-              _wizDialogSetState = setDlg;
-              return Scaffold(
-                appBar: AppBar(
-                  leading: IconButton(
-                    icon: const Icon(Icons.arrow_back),
-                    onPressed: () => handleCloseWizard(sCtx),
+          builder: (pageCtx) => DisposableScope(
+            disposables: [titleCtrl, loglineCtrl, contentCtrl, chatCtrl],
+            child: StatefulBuilder(
+              builder: (sCtx, setDlg) {
+                _wizDialogSetState = setDlg;
+                return Scaffold(
+                  backgroundColor: AppTheme.canvasOf(sCtx),
+                  appBar: AppBar(
+                    leading: IconButton(
+                      icon: const Icon(Icons.arrow_back),
+                      onPressed: () => handleCloseWizard(sCtx),
+                    ),
+                    title: Text('5步立项向导（$_wizStep / 5）', style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w700)),
+                    bottom: PreferredSize(
+                      preferredSize: const Size.fromHeight(0.8),
+                      child: Divider(height: 0.8, color: AppTheme.borderOf(sCtx)),
+                    ),
+                    actions: [
+                      if (!_generatingAsset && (_wizStep > 1 || _wizProjId != null))
+                        TextButton(
+                          onPressed: () {
+                            _resetWizard();
+                            titleCtrl.clear();
+                            loglineCtrl.clear();
+                            contentCtrl.clear();
+                            setDlg(() {});
+                          },
+                          child: const Text('重开', style: TextStyle(fontSize: 12)),
+                        ),
+                    ],
                   ),
-                  title: Text('5步立项向导（$_wizStep / 5）', style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w700)),
-                  bottom: PreferredSize(
-                    preferredSize: const Size.fromHeight(1),
-                    child: Divider(height: 1, color: AppTheme.borderOf(sCtx)),
+                  body: SafeArea(
+                    child: Padding(
+                      padding: const EdgeInsets.all(14),
+                      child: buildWizardCore(sCtx, setDlg),
+                    ),
                   ),
-                  actions: [
-                    if (!_generatingAsset && (_wizStep > 1 || _wizProjId != null))
-                      TextButton(
-                        onPressed: () {
-                          _resetWizard();
-                          titleCtrl.clear();
-                          loglineCtrl.clear();
-                          contentCtrl.clear();
-                          setDlg(() {});
-                        },
-                        child: const Text('重开', style: TextStyle(fontSize: 12)),
-                      ),
-                  ],
-                ),
-                body: SafeArea(
-                  child: Padding(
-                    padding: const EdgeInsets.all(14),
-                    child: buildWizardCore(sCtx, setDlg),
-                  ),
-                ),
-              );
-            },
+                );
+              },
+            ),
           ),
         ),
       );
     }
     _wizDialogSetState = null;
-    titleCtrl.dispose();
-    loglineCtrl.dispose();
-    contentCtrl.dispose();
-    chatCtrl.dispose();
   }
 
   void _showSnack(String msg) {
@@ -1306,11 +1362,17 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
             ],
           );
         }
-        // Phone (< 840dp): Editorial Project Hub -> clean full-screen Detail
-        if (_project == null) {
+        // Phone (< 840dp): Editorial Project Hub -> Full-Screen Detail (no bottom nav bar)
+        if (!_phoneDetailOpen || _project == null) {
           return _buildPhoneProjectHub();
         }
-        return _buildPhoneProjectDetail();
+        return PopScope(
+          canPop: false,
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop) _closePhoneProjectDetail();
+          },
+          child: _buildPhoneProjectDetail(),
+        );
       },
     );
   }
@@ -1344,41 +1406,56 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
       MaterialPageRoute(
         builder: (pageCtx) => StatefulBuilder(
           builder: (sCtx, setPage) => Scaffold(
+            backgroundColor: AppTheme.canvasOf(sCtx),
             appBar: AppBar(
               title: const Text('AI 提取分场景文风指纹', style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w700)),
               bottom: PreferredSize(
-                preferredSize: const Size.fromHeight(1),
-                child: Divider(height: 1, color: AppTheme.borderOf(sCtx)),
+                preferredSize: const Size.fromHeight(0.8),
+                child: Divider(height: 0.8, color: AppTheme.borderOf(sCtx)),
               ),
             ),
             body: SingleChildScrollView(
-              padding: const EdgeInsets.all(16),
+              padding: const EdgeInsets.all(14),
               child: EditorialCard(
+                padding: const EdgeInsets.all(13),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    DropdownButtonFormField<String>(
-                      initialValue: _styleExtractTarget,
-                      isExpanded: true,
-                      decoration: const InputDecoration(labelText: '提取目标场景'),
-                      items: [
-                        const DropdownMenuItem(value: 'all', child: Text('一键全场景拆解 (7合1)', style: TextStyle(fontSize: 12.5))),
+                    Text('提取目标场景', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: AppTheme.inkOf(sCtx))),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        ChoiceChip(
+                          label: const Text('一键全场景 (7合1)', style: TextStyle(fontSize: 11.5)),
+                          visualDensity: VisualDensity.compact,
+                          selected: _styleExtractTarget == 'all',
+                          onSelected: (_) {
+                            setState(() => _styleExtractTarget = 'all');
+                            setPage(() {});
+                          },
+                        ),
                         for (final m in WebnovelEngine.styleSceneMeta)
-                          DropdownMenuItem(value: m['key']!, child: Text('仅提取：${m['label']}', style: const TextStyle(fontSize: 12.5))),
+                          ChoiceChip(
+                            label: Text(m['short']!, style: const TextStyle(fontSize: 11.5)),
+                            visualDensity: VisualDensity.compact,
+                            selected: _styleExtractTarget == m['key'],
+                            onSelected: (_) {
+                              setState(() => _styleExtractTarget = m['key']!);
+                              setPage(() {});
+                            },
+                          ),
                       ],
-                      onChanged: (v) {
-                        setState(() => _styleExtractTarget = v ?? 'all');
-                        setPage(() {});
-                      },
                     ),
-                    const SizedBox(height: 12),
+                    const SizedBox(height: 14),
                     TextField(
                       controller: _styleSampleCtrl,
                       maxLines: 10,
-                      style: const TextStyle(fontSize: 13, height: 1.6),
+                      style: TextStyle(fontSize: 13, height: 1.6, color: AppTheme.inkOf(sCtx)),
                       decoration: const InputDecoration(
                         labelText: '标杆样章正文',
-                        hintText: '粘贴 500~5000 字标杆样章，AI 将量化句式节奏、场景技法与禁忌...',
+                        hintText: '粘贴 500~5000 字标杆样章，AI 将量化句式节奏、场景技法与禁忌…',
                         alignLabelWithHint: true,
                       ),
                     ),
@@ -1389,7 +1466,7 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
             bottomNavigationBar: Container(
               decoration: BoxDecoration(
                 color: AppTheme.surfaceOf(sCtx),
-                border: Border(top: BorderSide(color: AppTheme.borderOf(sCtx))),
+                border: Border(top: BorderSide(color: AppTheme.borderOf(sCtx), width: 0.7)),
               ),
               child: SafeArea(
                 top: false,
@@ -1489,8 +1566,22 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
     );
   }
 
-  /// Brand-new Phone Bookshelf (< 840dp): Qidian/作家助手 clean flat bookshelf list.
-  /// Zero 2x2 bulky launchpad blocks, zero card-in-card borders.
+  void _openPhoneProjectDetail(NovelProject p) {
+    setState(() {
+      _project = p;
+      _phoneDetailOpen = true;
+    });
+    widget.onSelectProject(p.id);
+    widget.onDetailOpenChanged?.call(true);
+    _loadProjects();
+  }
+
+  void _closePhoneProjectDetail() {
+    setState(() => _phoneDetailOpen = false);
+    widget.onDetailOpenChanged?.call(false);
+  }
+
+  /// Scheme-B Phone Bookshelf (< 840dp): Warm paper canvas + 4-tile shortcut strip + crisp 10px book cards.
   Widget _buildPhoneProjectHub() {
     final surface = AppTheme.surfaceOf(context);
     final canvas = AppTheme.canvasOf(context);
@@ -1498,82 +1589,265 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
     final border = AppTheme.borderOf(context);
     final ink = AppTheme.inkOf(context);
     final muted = AppTheme.mutedOf(context);
+    final accent = AppTheme.accentOf(context);
+    final q = _phoneSearchCtrl.text.trim().toLowerCase();
+    final filtered = q.isEmpty
+        ? _projects
+        : _projects.where((p) => '${p.title} ${p.genre} ${p.logline}'.toLowerCase().contains(q)).toList();
+
+    Widget shortcutTile({
+      required IconData icon,
+      required String label,
+      required VoidCallback onTap,
+    }) {
+      return Expanded(
+        child: EditorialCard(
+          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+          radius: 10,
+          onTap: onTap,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 28,
+                height: 28,
+                decoration: BoxDecoration(
+                  color: AppTheme.accentSoftOf(context),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                alignment: Alignment.center,
+                child: Icon(icon, size: 15, color: accent),
+              ),
+              const SizedBox(height: 5),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: ink),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
 
     return Container(
-      color: surface,
+      color: canvas,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           PhoneTopBar(
             leading: Row(
               children: [
-                Text('我的作品', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700, color: ink, letterSpacing: -0.2)),
+                Container(
+                  width: 24,
+                  height: 24,
+                  decoration: BoxDecoration(
+                    color: ink,
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  alignment: Alignment.center,
+                  child: Text(
+                    '墨',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      color: AppTheme.onAccentOf(context),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text('项目库', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: ink, letterSpacing: -0.2)),
                 if (_projects.isNotEmpty) ...[
                   const SizedBox(width: 6),
-                  Text('${_projects.length}', style: TextStyle(fontSize: 13, color: muted, fontWeight: FontWeight.w500)),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                    decoration: BoxDecoration(
+                      color: card,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text('${_projects.length}', style: TextStyle(fontSize: 11, color: muted, fontWeight: FontWeight.w600)),
+                  ),
                 ],
               ],
             ),
             actions: [
-              TextButton(
-                onPressed: widget.onOpenFusion,
-                style: TextButton.styleFrom(
-                  foregroundColor: muted,
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                  minimumSize: Size.zero,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              InkWell(
+                borderRadius: BorderRadius.circular(8),
+                onTap: () => setState(() {
+                  _phoneSearchOpen = !_phoneSearchOpen;
+                  if (!_phoneSearchOpen) _phoneSearchCtrl.clear();
+                }),
+                child: Padding(
+                  padding: const EdgeInsets.all(6),
+                  child: Icon(
+                    _phoneSearchOpen ? Icons.search_off_rounded : Icons.search_rounded,
+                    size: 18,
+                    color: _phoneSearchOpen ? accent : muted,
+                  ),
                 ),
-                child: const Text('多本融书', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500)),
               ),
-              const SizedBox(width: 4),
-              EditorialPillButton(
-                label: '新建',
-                icon: Icons.add_rounded,
-                primary: true,
-                onTap: _showPhoneCreateBookSheet,
+              InkWell(
+                borderRadius: BorderRadius.circular(8),
+                onTap: () => showMoshuThemePickerSheet(context),
+                child: Padding(
+                  padding: const EdgeInsets.all(6),
+                  child: Icon(Icons.palette_outlined, size: 18, color: muted),
+                ),
+              ),
+              PopupMenuButton<String>(
+                tooltip: '更多立项方式',
+                padding: EdgeInsets.zero,
+                onSelected: (v) {
+                  if (v == 'chat') _openArchitectChatDialog();
+                  if (v == 'import') _smartImportTxt();
+                  if (v == 'sheet') _showPhoneCreateBookSheet();
+                },
+                itemBuilder: (_) => const [
+                  PopupMenuItem(value: 'chat', child: Text('AI 对话立项', style: TextStyle(fontSize: 13))),
+                  PopupMenuItem(value: 'import', child: Text('导入半成品小说 (TXT/MD)', style: TextStyle(fontSize: 13))),
+                  PopupMenuDivider(),
+                  PopupMenuItem(value: 'sheet', child: Text('全部立项方式…', style: TextStyle(fontSize: 13))),
+                ],
+                child: SizedBox(
+                  width: 30,
+                  height: 30,
+                  child: Icon(Icons.more_horiz_rounded, size: 19, color: muted),
+                ),
               ),
             ],
           ),
+          if (_phoneSearchOpen)
+            Container(
+              color: surface,
+              padding: const EdgeInsets.fromLTRB(12, 6, 12, 8),
+              child: Container(
+                height: 34,
+                decoration: BoxDecoration(
+                  color: canvas,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: border, width: 0.7),
+                ),
+                child: TextField(
+                  controller: _phoneSearchCtrl,
+                  autofocus: true,
+                  onChanged: (_) => setState(() {}),
+                  style: TextStyle(fontSize: 12.5, color: ink),
+                  decoration: InputDecoration(
+                    hintText: '搜索作品名、题材或核心梗…',
+                    hintStyle: TextStyle(fontSize: 12, color: muted),
+                    prefixIcon: Icon(Icons.search, size: 15, color: muted),
+                    suffixIcon: q.isNotEmpty
+                        ? IconButton(
+                            icon: const Icon(Icons.clear, size: 14),
+                            padding: EdgeInsets.zero,
+                            onPressed: () {
+                              _phoneSearchCtrl.clear();
+                              setState(() {});
+                            },
+                          )
+                        : null,
+                    border: InputBorder.none,
+                    enabledBorder: InputBorder.none,
+                    focusedBorder: InputBorder.none,
+                    filled: false,
+                    contentPadding: const EdgeInsets.symmetric(vertical: 7),
+                  ),
+                ),
+              ),
+            ),
           Expanded(
-            child: _projects.isEmpty
-                ? Center(
-                    child: EditorialEmptyState(
-                      icon: Icons.auto_stories_outlined,
-                      title: '书架空空如也',
-                      message: '点击下方新建作品，支持快速立项、5步开书向导、AI 对话共创或导入半成品。',
-                      action: EditorialPillButton(
-                        label: '新建我的第一部作品',
-                        icon: Icons.add_rounded,
-                        primary: true,
-                        onTap: _showPhoneCreateBookSheet,
-                      ),
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 20),
+              children: [
+                // 3A: Compact 4-tile shortcut strip
+                Row(
+                  children: [
+                    shortcutTile(
+                      icon: Icons.casino_outlined,
+                      label: '灵感抽卡',
+                      onTap: _openGachaDialog,
                     ),
+                    const SizedBox(width: 8),
+                    shortcutTile(
+                      icon: Icons.add_circle_outline_rounded,
+                      label: '快速立项',
+                      onTap: _openCreateDialog,
+                    ),
+                    const SizedBox(width: 8),
+                    shortcutTile(
+                      icon: Icons.auto_fix_high_outlined,
+                      label: _wizProjId != null ? '向导($_wizStep/5)' : '5步向导',
+                      onTap: () => _openWizardForProject(_wizProjId != _project?.id ? _project : null),
+                    ),
+                    const SizedBox(width: 8),
+                    shortcutTile(
+                      icon: Icons.merge_type_rounded,
+                      label: '多本融书',
+                      onTap: widget.onOpenFusion,
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                if (filtered.isEmpty)
+                  EditorialEmptyState(
+                    icon: Icons.auto_stories_outlined,
+                    title: _projects.isEmpty ? '书架空空如也' : '未找到匹配作品',
+                    message: _projects.isEmpty
+                        ? '轻点上方「灵感抽卡」「快速立项」或「5步向导」开启你的下一部作品。'
+                        : '试试更换关键词或清空搜索条件。',
+                    action: _projects.isEmpty
+                        ? EditorialPillButton(
+                            label: '新建我的第一部作品',
+                            icon: Icons.add_rounded,
+                            primary: true,
+                            onTap: _showPhoneCreateBookSheet,
+                          )
+                        : null,
                   )
-                : ListView.separated(
-                    padding: const EdgeInsets.only(bottom: 24),
-                    itemCount: _projects.length,
-                    separatorBuilder: (_, __) => Divider(height: 0.6, thickness: 0.6, indent: 74, color: border),
-                    itemBuilder: (ctx, i) {
-                      final p = _projects[i];
-                      final spineChar = p.genre.trim().isNotEmpty
-                          ? p.genre.trim().substring(0, 1)
-                          : (p.title.trim().isNotEmpty ? p.title.trim().substring(0, 1) : '书');
-                      final dateStr = p.updatedAt.length >= 10 ? p.updatedAt.substring(0, 10) : p.updatedAt;
-
-                      return InkWell(
-                        onTap: () {
-                          widget.onSelectProject(p.id);
-                          _loadProjects();
-                        },
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                else ...[
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(2, 0, 2, 8),
+                    child: Row(
+                      children: [
+                        Text(
+                          '进行中项目 (${filtered.length})',
+                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: muted),
+                        ),
+                        const Spacer(),
+                        Text(
+                          '点击卡片进入设定集',
+                          style: TextStyle(fontSize: 11, color: muted.withAlpha(180)),
+                        ),
+                      ],
+                    ),
+                  ),
+                  for (final p in filtered) ...[
+                    Builder(
+                      builder: (ctx) {
+                        final spineChar = p.genre.trim().isNotEmpty
+                            ? p.genre.trim().substring(0, 1)
+                            : (p.title.trim().isNotEmpty ? p.title.trim().substring(0, 1) : '书');
+                        final dateStr = p.updatedAt.length >= 10 ? p.updatedAt.substring(0, 10) : p.updatedAt;
+                        final assetDone = [
+                          p.worldBible.trim().isNotEmpty,
+                          p.characterMatrix.trim().isNotEmpty,
+                          p.totalOutline.trim().isNotEmpty,
+                          p.volumeOutlines.trim().isNotEmpty,
+                        ].where((e) => e).length;
+                        final assetRatio = (assetDone / 4.0).clamp(0.12, 1.0);
+                        return EditorialCard(
+                          margin: const EdgeInsets.only(bottom: 10),
+                          padding: const EdgeInsets.all(12),
+                          radius: 10,
+                          onTap: () => _openPhoneProjectDetail(p),
                           child: Row(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              // Minimalist typographic editorial book cover
+                              // Classic vertical literary book-spine cover
                               Container(
-                                width: 46,
-                                height: 64,
+                                width: 44,
+                                height: 62,
                                 decoration: BoxDecoration(
                                   color: canvas,
                                   borderRadius: BorderRadius.circular(6),
@@ -1588,7 +1862,7 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
                                       child: Container(
                                         width: 4,
                                         decoration: BoxDecoration(
-                                          color: ink,
+                                          color: accent,
                                           borderRadius: const BorderRadius.only(
                                             topLeft: Radius.circular(6),
                                             bottomLeft: Radius.circular(6),
@@ -1599,16 +1873,27 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
                                     Center(
                                       child: Padding(
                                         padding: const EdgeInsets.only(left: 3),
-                                        child: Text(
-                                          spineChar,
-                                          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: ink),
+                                        child: Column(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Text(
+                                              spineChar,
+                                              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: ink),
+                                            ),
+                                            const SizedBox(height: 2),
+                                            Container(
+                                              width: 12,
+                                              height: 1.5,
+                                              color: accent.withAlpha(120),
+                                            ),
+                                          ],
                                         ),
                                       ),
                                     ),
                                   ],
                                 ),
                               ),
-                              const SizedBox(width: 12),
+                              const SizedBox(width: 11),
                               Expanded(
                                 child: Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -1620,12 +1905,12 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
                                             p.title,
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: ink),
+                                            style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w700, color: ink),
                                           ),
                                         ),
                                         const SizedBox(width: 6),
                                         EditorialPillButton(
-                                          label: '码字',
+                                          label: '续写',
                                           onTap: p.id == null ? null : () => widget.onJumpToWriter(p.id!),
                                         ),
                                         PopupMenuButton<String>(
@@ -1643,20 +1928,30 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
                                             ),
                                           ],
                                           child: SizedBox(
-                                            width: 28,
-                                            height: 28,
-                                            child: Icon(Icons.more_horiz, size: 18, color: muted),
+                                            width: 26,
+                                            height: 26,
+                                            child: Icon(Icons.more_horiz, size: 17, color: muted),
                                           ),
                                         ),
                                       ],
                                     ),
-                                    const SizedBox(height: 2),
+                                    const SizedBox(height: 3),
                                     Text(
-                                      '${p.genre.isNotEmpty ? p.genre : '未分类'} · 更新于 $dateStr',
-                                      style: TextStyle(fontSize: 11.5, color: muted),
+                                      '${p.genre.isNotEmpty ? p.genre : '未分类'} · 设定 $assetDone/4 · $dateStr',
+                                      style: TextStyle(fontSize: 11, color: muted),
+                                    ),
+                                    const SizedBox(height: 6),
+                                    ClipRRect(
+                                      borderRadius: BorderRadius.circular(2),
+                                      child: LinearProgressIndicator(
+                                        value: assetRatio,
+                                        minHeight: 2.5,
+                                        backgroundColor: card,
+                                        valueColor: AlwaysStoppedAnimation<Color>(accent),
+                                      ),
                                     ),
                                     if (p.logline.trim().isNotEmpty) ...[
-                                      const SizedBox(height: 5),
+                                      const SizedBox(height: 6),
                                       Text(
                                         p.logline.trim().replaceAll('\n', ' '),
                                         maxLines: 2,
@@ -1669,21 +1964,14 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
                               ),
                             ],
                           ),
-                        ),
-                      );
-                    },
-                  ),
-          ),
-          if (_projects.isNotEmpty)
-            Container(
-              color: card.withAlpha(110),
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              child: Text(
-                '轻点作品进入世界观、人物卡、总纲与文风设定',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 11, color: muted),
-              ),
+                        );
+                      },
+                    ),
+                  ],
+                ],
+              ],
             ),
+          ),
         ],
       ),
     );
@@ -1707,7 +1995,7 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
               children: [
                 InkWell(
                   borderRadius: BorderRadius.circular(8),
-                  onTap: () => widget.onSelectProject(null),
+                  onTap: _closePhoneProjectDetail,
                   child: Padding(
                     padding: const EdgeInsets.only(right: 8, top: 4, bottom: 4),
                     child: Icon(Icons.arrow_back_rounded, size: 20, color: ink),
@@ -1835,47 +2123,84 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
               ),
             ),
           Expanded(
-            child: TextField(
-              controller: _assetCtrl,
-              maxLines: null,
-              expands: true,
-              textAlignVertical: TextAlignVertical.top,
-              style: TextStyle(fontSize: 14, height: 1.8, color: ink),
-              decoration: InputDecoration(
-                filled: false,
-                contentPadding: const EdgeInsets.fromLTRB(18, 14, 18, 24),
-                hintText: '在此编辑设定集 Markdown，或点击右下角 AI 补全…',
-                hintStyle: TextStyle(fontSize: 13.5, color: muted.withAlpha(150)),
-                border: InputBorder.none,
-                enabledBorder: InputBorder.none,
-                focusedBorder: InputBorder.none,
-              ),
-            ),
+            child: _assetPreviewMode && !_generatingAsset
+                ? (_assetCtrl.text.trim().isEmpty
+                    ? Center(
+                        child: Text(
+                          '当前设定为空，请切换到「编辑」编写或点击 AI 补全',
+                          style: TextStyle(fontSize: 13, color: muted),
+                        ),
+                      )
+                    : SingleChildScrollView(
+                        padding: const EdgeInsets.fromLTRB(18, 14, 18, 28),
+                        child: EditorialMarkdownView(
+                          data: _assetCtrl.text,
+                          fontSize: 14,
+                          lineHeight: 1.8,
+                        ),
+                      ))
+                : TextField(
+                    controller: _assetCtrl,
+                    maxLines: null,
+                    expands: true,
+                    textAlignVertical: TextAlignVertical.top,
+                    style: TextStyle(fontSize: 14, height: 1.8, color: ink),
+                    decoration: InputDecoration(
+                      filled: false,
+                      contentPadding: const EdgeInsets.fromLTRB(18, 14, 18, 24),
+                      hintText: _assetTab == 4
+                          ? '在此编辑「${WebnovelEngine.styleSceneMeta.firstWhere((m) => m['key'] == _activeStyleScene, orElse: () => {'label': '当前场景'})['label']}」文风规范，或点击上方「样章提取」自动提炼…'
+                          : '在此编辑设定集 Markdown，或点击下方「AI 补全设定」…',
+                      hintStyle: TextStyle(fontSize: 13.5, color: muted.withAlpha(150)),
+                      border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                    ),
+                  ),
           ),
           Container(
-            height: 48,
-            padding: const EdgeInsets.symmetric(horizontal: 14),
             decoration: BoxDecoration(
               color: surface,
               border: Border(top: BorderSide(color: border, width: 0.7)),
             ),
-            child: Row(
-              children: [
-                if (_assetTab != 4)
-                  EditorialPillButton(
-                    label: _generatingAsset ? '生成中…' : 'AI 补全设定',
-                    icon: Icons.auto_awesome,
-                    loading: _generatingAsset,
-                    onTap: _generatingAsset ? null : _generateAssetWithAi,
+            child: SafeArea(
+              top: false,
+              child: SizedBox(
+                height: 48,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  child: Row(
+                    children: [
+                      if (_assetTab != 4) ...[
+                        EditorialPillButton(
+                          label: _generatingAsset ? '生成中…' : 'AI 补全设定',
+                          icon: Icons.auto_awesome,
+                          loading: _generatingAsset,
+                          onTap: _generatingAsset
+                              ? null
+                              : () {
+                                  if (_assetPreviewMode) setState(() => _assetPreviewMode = false);
+                                  _generateAssetWithAi();
+                                },
+                        ),
+                        const SizedBox(width: 8),
+                      ],
+                      EditorialPillButton(
+                        label: _assetPreviewMode ? '编辑' : '预览',
+                        icon: _assetPreviewMode ? Icons.edit_outlined : Icons.visibility_outlined,
+                        onTap: _generatingAsset ? null : () => setState(() => _assetPreviewMode = !_assetPreviewMode),
+                      ),
+                      const Spacer(),
+                      EditorialPillButton(
+                        label: '保存设定',
+                        icon: Icons.check_rounded,
+                        primary: true,
+                        onTap: _saveCurrentAsset,
+                      ),
+                    ],
                   ),
-                const Spacer(),
-                EditorialPillButton(
-                  label: '保存设定',
-                  icon: Icons.check_rounded,
-                  primary: true,
-                  onTap: _saveCurrentAsset,
                 ),
-              ],
+              ),
             ),
           ),
         ],
@@ -2210,14 +2535,25 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
             const SizedBox(height: 8),
           ],
           Expanded(
-            child: TextField(
-              controller: _assetCtrl,
-              maxLines: null,
-              expands: true,
-              textAlignVertical: TextAlignVertical.top,
-              style: const TextStyle(fontSize: 13, height: 1.6),
-              decoration: const InputDecoration(hintText: '在此编辑设定集 Markdown，或点击下方 AI 生成...'),
-            ),
+            child: _assetPreviewMode && !_generatingAsset
+                ? SingleChildScrollView(
+                    padding: const EdgeInsets.all(12),
+                    child: _assetCtrl.text.trim().isEmpty
+                        ? Text('当前设定为空，可点击下方 AI 生成/补全。', style: TextStyle(fontSize: 13, color: AppTheme.mutedOf(context)))
+                        : EditorialMarkdownView(data: _assetCtrl.text, fontSize: 13.5, lineHeight: 1.7),
+                  )
+                : TextField(
+                    controller: _assetCtrl,
+                    maxLines: null,
+                    expands: true,
+                    textAlignVertical: TextAlignVertical.top,
+                    style: const TextStyle(fontSize: 13, height: 1.6),
+                    decoration: InputDecoration(
+                      hintText: _assetTab == 4
+                          ? '在此编辑「${WebnovelEngine.styleSceneMeta.firstWhere((m) => m['key'] == _activeStyleScene, orElse: () => {'label': '当前场景'})['label']}」文风规范，或使用右侧样章提取…'
+                          : '在此编辑设定集 Markdown，或点击下方 AI 生成...',
+                    ),
+                  ),
           ),
           const SizedBox(height: 10),
           Wrap(
@@ -2225,6 +2561,11 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
             runSpacing: 8,
             alignment: WrapAlignment.end,
             children: [
+              OutlinedButton.icon(
+                onPressed: _generatingAsset ? null : () => setState(() => _assetPreviewMode = !_assetPreviewMode),
+                icon: Icon(_assetPreviewMode ? Icons.edit_outlined : Icons.visibility_outlined, size: 16),
+                label: Text(_assetPreviewMode ? '切换编辑' : '排版预览', style: const TextStyle(fontSize: 12)),
+              ),
               OutlinedButton.icon(
                 onPressed: _generatingAsset ? null : _generateAssetWithAi,
                 icon: _generatingAsset
@@ -2250,9 +2591,9 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
       children: [
         const Text('开始你的下一部网文长篇', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
         const SizedBox(height: 6),
-        const Text(
+        Text(
           '100% 本地离线存储，支持自定义导出文件夹与外接大模型',
-          style: TextStyle(fontSize: 12, color: Colors.grey),
+          style: TextStyle(fontSize: 12, color: AppTheme.mutedOf(context)),
           textAlign: TextAlign.center,
         ),
         const SizedBox(height: 16),
@@ -2445,142 +2786,338 @@ class _GachaDialogState extends State<_GachaDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final surface = AppTheme.surfaceOf(context);
+    final canvas = AppTheme.canvasOf(context);
+    final card = AppTheme.cardOf(context);
+    final border = AppTheme.borderOf(context);
+    final ink = AppTheme.inkOf(context);
+    final muted = AppTheme.mutedOf(context);
+    final accent = AppTheme.accentOf(context);
+    const genres = [
+      ('', '不限流派'),
+      ('都市脑洞', '都市脑洞'),
+      ('玄幻高武', '玄幻高武'),
+      ('仙侠修真', '仙侠修真'),
+      ('悬疑民俗', '悬疑民俗'),
+      ('科幻末世', '科幻末世'),
+      ('历史架空', '历史架空'),
+    ];
+
     final formBody = SingleChildScrollView(
-      padding: widget.fullScreen ? const EdgeInsets.all(16) : EdgeInsets.zero,
+      padding: widget.fullScreen ? const EdgeInsets.fromLTRB(14, 12, 14, 42) : EdgeInsets.zero,
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
         children: [
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              SizedBox(
-                width: 180,
-                child: DropdownButtonFormField<String>(
-                  initialValue: _genre,
-                  isExpanded: true,
-                  decoration: const InputDecoration(labelText: '流派'),
-                  items: const [
-                        DropdownMenuItem(value: '', child: Text('不限')),
-                        DropdownMenuItem(value: '都市脑洞', child: Text('都市脑洞')),
-                        DropdownMenuItem(value: '玄幻高武', child: Text('玄幻高武')),
-                        DropdownMenuItem(value: '仙侠修真', child: Text('仙侠修真')),
-                        DropdownMenuItem(value: '悬疑民俗', child: Text('悬疑民俗')),
-                      ],
-                      onChanged: (v) => setState(() => _genre = v ?? ''),
-                    ),
-                  ),
-                  SizedBox(
-                    width: 140,
-                    child: DropdownButtonFormField<int>(
-                      initialValue: _count,
-                      isExpanded: true,
-                      decoration: const InputDecoration(labelText: '抽卡数'),
-                      items: const [
-                        DropdownMenuItem(value: 3, child: Text('3 张方案')),
-                        DropdownMenuItem(value: 4, child: Text('4 张方案')),
-                      ],
-                      onChanged: (v) => setState(() => _count = v ?? 3),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: _tagPool.map((t) {
-                  final active = _selectedTags.contains(t);
-                  return FilterChip(
-                    label: Text(t, style: const TextStyle(fontSize: 11)),
-                    selected: active,
-                    onSelected: (sel) {
-                      setState(() {
-                        if (sel) {
-                          _selectedTags.add(t);
-                        } else {
-                          _selectedTags.remove(t);
-                        }
-                      });
-                    },
-                  );
-                }).toList(),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: _ideaCtrl,
-                maxLines: 2,
-                decoration: const InputDecoration(hintText: '输入碎片脑洞（可选）...'),
-              ),
-              const SizedBox(height: 10),
-              Align(
-                alignment: Alignment.centerRight,
-                child: FilledButton.icon(
-                  onPressed: _loading ? null : _draw,
-                  icon: _loading
-                      ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
-                      : const Icon(Icons.casino, size: 16),
-                  label: Text(_loading ? '推演中...' : '开始抽卡'),
-                ),
-              ),
-              if (_error.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(top: 8),
-                  child: Text(_error, style: const TextStyle(color: Color(0xFFF43F5E), fontSize: 12)),
-                ),
-              if (_results.isNotEmpty) ...[
-                const Divider(),
-                ..._results.map(
-                  (p) => Card(
-                    margin: const EdgeInsets.only(bottom: 8),
-                    child: Padding(
-                      padding: const EdgeInsets.all(10),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  '[${p.rarity}] 《${p.title}》 · ${p.genre}',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(fontWeight: FontWeight.bold, color: AppTheme.inkOf(context)),
-                                ),
-                              ),
-                              FilledButton(
-                                onPressed: () async {
-                                  await widget.onCreateProject(p);
-                                  if (context.mounted) Navigator.pop(context);
-                                },
-                                style: FilledButton.styleFrom(
-                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                                  minimumSize: Size.zero,
-                                ),
-                                child: const Text('直接立项', style: TextStyle(fontSize: 11)),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 4),
-                          Text(p.logline, style: const TextStyle(fontSize: 12)),
-                          const SizedBox(height: 4),
-                          Text('金手指：${p.goldfinger}', style: const TextStyle(fontSize: 11, color: Colors.grey)),
-                          Text('开篇冲突：${p.openingConflict}', style: const TextStyle(fontSize: 11, color: Colors.grey)),
-                        ],
+          // Card 1: Genre + Count (zero clunky Material dropdowns)
+          EditorialCard(
+            padding: const EdgeInsets.all(12),
+            margin: const EdgeInsets.only(bottom: 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Text('题材赛道', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: ink)),
+                    const Spacer(),
+                    SizedBox(
+                      width: 118,
+                      child: EditorialSegmentedControl<int>(
+                        items: const [(3, '3 套'), (4, '4 套')],
+                        selected: _count,
+                        onChanged: (v) => setState(() => _count = v),
                       ),
                     ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: genres.map((g) {
+                    final active = _genre == g.$1;
+                    return GestureDetector(
+                      onTap: () => setState(() => _genre = g.$1),
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 140),
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5.5),
+                        decoration: BoxDecoration(
+                          color: active ? ink : canvas,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: active ? ink : border, width: 0.8),
+                        ),
+                        child: Text(
+                          g.$2,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                            color: active ? AppTheme.onAccentOf(context) : ink,
+                          ),
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ],
+            ),
+          ),
+
+          // Card 2: Core Trope Tags (high-contrast editorial pills)
+          EditorialCard(
+            padding: const EdgeInsets.all(12),
+            margin: const EdgeInsets.only(bottom: 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Text('核心爆款标签', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: ink)),
+                    const SizedBox(width: 6),
+                    Text('已选 ${_selectedTags.length}', style: TextStyle(fontSize: 11, color: accent, fontWeight: FontWeight.w600)),
+                    const Spacer(),
+                    if (_selectedTags.isNotEmpty)
+                      GestureDetector(
+                        onTap: () => setState(() => _selectedTags.clear()),
+                        child: Text('清空', style: TextStyle(fontSize: 11.5, color: muted)),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 9),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 7,
+                  children: _tagPool.map((t) {
+                    final active = _selectedTags.contains(t);
+                    return GestureDetector(
+                      onTap: () {
+                        setState(() {
+                          if (active) {
+                            _selectedTags.remove(t);
+                          } else {
+                            _selectedTags.add(t);
+                          }
+                        });
+                      },
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 140),
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: active ? AppTheme.accentSoftOf(context) : canvas,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: active ? accent : border,
+                            width: active ? 1.1 : 0.8,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (active) ...[
+                              Icon(Icons.check_rounded, size: 12.5, color: accent),
+                              const SizedBox(width: 4),
+                            ],
+                            Text(
+                              t,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                                color: active ? accent : ink,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ],
+            ),
+          ),
+
+          // Card 3: Free-form brainstorm prompt
+          EditorialCard(
+            padding: const EdgeInsets.all(12),
+            margin: const EdgeInsets.only(bottom: 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('碎片脑洞（可选）', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: ink)),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _ideaCtrl,
+                  maxLines: 3,
+                  style: TextStyle(fontSize: 13, height: 1.55, color: ink),
+                  decoration: InputDecoration(
+                    hintText: '例如：主角表面是镇夜司杂役，暗地里靠解剖诡异提取词条升级…',
+                    hintStyle: TextStyle(fontSize: 12, color: muted),
+                    fillColor: canvas,
+                    contentPadding: const EdgeInsets.all(10),
                   ),
                 ),
               ],
-            ],
+            ),
           ),
-        );
+
+          if (!widget.fullScreen)
+            Align(
+              alignment: Alignment.centerRight,
+              child: FilledButton.icon(
+                onPressed: _loading ? null : _draw,
+                icon: _loading
+                    ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                    : Icon(
+                        Icons.auto_awesome,
+                        size: 15,
+                        color: AppTheme.isDarkContext(context) ? AppTheme.warmAmber : accent,
+                      ),
+                label: Text(_loading ? '推演中…' : '开始灵感抽卡'),
+              ),
+            ),
+
+          if (_error.isNotEmpty)
+            Container(
+              margin: const EdgeInsets.only(top: 6, bottom: 8),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: AppTheme.dangerRose.withAlpha(18),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: AppTheme.dangerRose.withAlpha(70)),
+              ),
+              child: Text(_error, style: const TextStyle(color: AppTheme.dangerRose, fontSize: 12)),
+            ),
+
+          if (_results.isNotEmpty) ...[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(2, 4, 2, 8),
+              child: Text('推演方案 (${_results.length})', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: muted)),
+            ),
+            ..._results.map(
+              (p) => EditorialCard(
+                margin: const EdgeInsets.only(bottom: 10),
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        EditorialBadge(
+                          label: p.rarity,
+                          color: p.rarity == 'SSR' ? accent : AppTheme.emeraldAccent,
+                          filled: p.rarity == 'SSR',
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            '《${p.title}》',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w700, color: ink),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        EditorialPillButton(
+                          label: '直接立项',
+                          primary: true,
+                          onTap: () async {
+                            await widget.onCreateProject(p);
+                            if (context.mounted) Navigator.pop(context);
+                          },
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(p.genre, style: TextStyle(fontSize: 11, color: muted)),
+                    const SizedBox(height: 6),
+                    Text(p.logline, style: TextStyle(fontSize: 12.5, height: 1.55, color: ink)),
+                    const SizedBox(height: 8),
+                    Container(
+                      padding: const EdgeInsets.all(9),
+                      decoration: BoxDecoration(
+                        color: canvas,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: border, width: 0.7),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('金手指：${p.goldfinger}', style: TextStyle(fontSize: 11.5, height: 1.45, color: AppTheme.secondaryInkOf(context))),
+                          const SizedBox(height: 4),
+                          Text('前三章冲突：${p.openingConflict}', style: TextStyle(fontSize: 11.5, height: 1.45, color: muted)),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
 
     if (widget.fullScreen) {
       return Scaffold(
-        appBar: AppBar(title: const Text('立项灵感抽卡工坊', style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.bold))),
+        backgroundColor: canvas,
+        appBar: AppBar(
+          backgroundColor: surface,
+          foregroundColor: ink,
+          titleSpacing: 0,
+          title: Text('立项灵感抽卡工坊', style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w700, color: ink)),
+          bottom: PreferredSize(
+            preferredSize: const Size.fromHeight(0.8),
+            child: Divider(height: 0.8, color: border),
+          ),
+        ),
         body: formBody,
+        bottomNavigationBar: Container(
+          decoration: BoxDecoration(
+            color: surface,
+            border: Border(top: BorderSide(color: border, width: 0.7)),
+          ),
+          child: SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+              child: Material(
+                color: _loading ? card : ink,
+                borderRadius: BorderRadius.circular(10),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  onTap: _loading ? null : _draw,
+                  child: SizedBox(
+                    height: 44,
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        if (_loading)
+                          SizedBox(
+                            width: 15,
+                            height: 15,
+                            child: CircularProgressIndicator(strokeWidth: 2, color: accent),
+                          )
+                        else
+                          Icon(
+                            Icons.auto_awesome,
+                            size: 16,
+                            color: AppTheme.isDarkContext(context) ? AppTheme.warmAmber : accent,
+                          ),
+                        const SizedBox(width: 6),
+                        Text(
+                          _loading ? '正在推演 $_count 套差异化方案…' : '开始灵感抽卡（$_count 套方案）',
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                            color: _loading ? muted : AppTheme.onAccentOf(context),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
       );
     }
     return AlertDialog(
@@ -2697,17 +3234,18 @@ class _ArchitectChatDialogState extends State<_ArchitectChatDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final card = AppTheme.cardOf(context);
+    final surface = AppTheme.surfaceOf(context);
     final canvas = AppTheme.canvasOf(context);
     final border = AppTheme.borderOf(context);
     final ink = AppTheme.inkOf(context);
+    final accent = AppTheme.accentOf(context);
     final chatBody = Column(
       children: [
         Expanded(
           child: ListView.separated(
-            padding: widget.fullScreen ? const EdgeInsets.all(12) : EdgeInsets.zero,
+            padding: widget.fullScreen ? const EdgeInsets.fromLTRB(12, 12, 12, 14) : EdgeInsets.zero,
             itemCount: _messages.length,
-            separatorBuilder: (_, __) => const SizedBox(height: 8),
+            separatorBuilder: (_, __) => const SizedBox(height: 10),
             itemBuilder: (ctx, i) {
               final m = _messages[i];
               final isUser = m['role'] == 'user';
@@ -2715,15 +3253,25 @@ class _ArchitectChatDialogState extends State<_ArchitectChatDialog> {
                 alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
                 child: Container(
                   constraints: const BoxConstraints(maxWidth: 520),
-                  padding: const EdgeInsets.all(10),
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                   decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(12),
-                    color: isUser ? card : canvas,
+                    borderRadius: BorderRadius.circular(10),
+                    color: isUser ? AppTheme.accentSoftOf(ctx) : surface,
                     border: Border.all(
-                      color: isUser ? ink.withValues(alpha: 0.35) : border,
+                      color: isUser ? accent.withAlpha(110) : border,
+                      width: 0.8,
                     ),
                   ),
-                  child: Text(m['content'] ?? '', style: const TextStyle(fontSize: 12, height: 1.5)),
+                  child: isUser
+                      ? Text(
+                          m['content'] ?? '',
+                          style: TextStyle(fontSize: 13, height: 1.55, color: ink),
+                        )
+                      : EditorialMarkdownView(
+                          data: m['content'] ?? '',
+                          fontSize: 12.5,
+                          lineHeight: 1.6,
+                        ),
                 ),
               );
             },
@@ -2732,25 +3280,36 @@ class _ArchitectChatDialogState extends State<_ArchitectChatDialog> {
         if (_error.isNotEmpty)
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
-            child: Text(_error, style: const TextStyle(color: Color(0xFFF43F5E), fontSize: 11)),
+            child: Text(_error, style: const TextStyle(color: AppTheme.dangerRose, fontSize: 11.5)),
           ),
-        Padding(
-          padding: widget.fullScreen ? const EdgeInsets.all(12) : const EdgeInsets.only(top: 8),
+        Container(
+          decoration: widget.fullScreen
+              ? BoxDecoration(
+                  color: surface,
+                  border: Border(top: BorderSide(color: border, width: 0.7)),
+                )
+              : null,
+          padding: widget.fullScreen ? const EdgeInsets.fromLTRB(12, 8, 12, 10) : const EdgeInsets.only(top: 8),
           child: Row(
             children: [
               Expanded(
                 child: TextField(
                   controller: _inputCtrl,
-                  decoration: const InputDecoration(hintText: '输入你的脑洞、修改意见或追问...'),
+                  style: TextStyle(fontSize: 13, color: ink),
+                  decoration: const InputDecoration(hintText: '输入你的脑洞、修改意见或追问…'),
                   onSubmitted: (_) => _send(),
                 ),
               ),
               const SizedBox(width: 8),
-              IconButton.filled(
+              FilledButton(
                 onPressed: _sending ? null : _send,
-                icon: _sending
+                style: FilledButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+                  minimumSize: Size.zero,
+                ),
+                child: _sending
                     ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-                    : const Icon(Icons.send, size: 18),
+                    : const Icon(Icons.send_rounded, size: 17),
               ),
             ],
           ),
@@ -2760,8 +3319,13 @@ class _ArchitectChatDialogState extends State<_ArchitectChatDialog> {
 
     if (widget.fullScreen) {
       return Scaffold(
+        backgroundColor: canvas,
         appBar: AppBar(
-          title: const Text('AI 对话式立项工坊', style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.bold)),
+          title: const Text('AI 对话式立项工坊', style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w700)),
+          bottom: PreferredSize(
+            preferredSize: const Size.fromHeight(0.8),
+            child: Divider(height: 0.8, color: border),
+          ),
           actions: [
             Padding(
               padding: const EdgeInsets.only(right: 10),
@@ -2779,7 +3343,7 @@ class _ArchitectChatDialogState extends State<_ArchitectChatDialog> {
             ),
           ],
         ),
-        body: SafeArea(child: chatBody),
+        body: SafeArea(top: false, child: chatBody),
       );
     }
 

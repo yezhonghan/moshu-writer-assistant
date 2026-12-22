@@ -697,7 +697,7 @@ class RankCrawlerMobileService {
   /// Join leaf text segments inside an HTML fragment with [sep] (mirrors BeautifulSoup `get_text(sep, strip=True)`).
   static String _extractJoinedText(String innerHtml, {String sep = ' | '}) {
     if (innerHtml.isEmpty) return '';
-    final parts = innerHtml
+    final rawParts = innerHtml
         .split(RegExp(r'<[^>]+>'))
         .map((s) => s
             .replaceAll('&nbsp;', ' ')
@@ -707,9 +707,48 @@ class RankCrawlerMobileService {
             .replaceAll('&gt;', '>')
             .replaceAll(RegExp(r'\s+'), ' ')
             .trim())
-        .where((s) => s.isNotEmpty)
+        .where((s) => s.isNotEmpty && s != '|' && s != '·' && s != '•' && s != '/' && s != '-')
         .toList();
-    return parts.join(sep);
+    final merged = <String>[];
+    for (int i = 0; i < rawParts.length; i++) {
+      final part = rawParts[i];
+      if (part.endsWith('：') || part.endsWith(':')) {
+        if (i + 1 < rawParts.length) {
+          merged.add('$part${rawParts[i + 1]}');
+          i++;
+        }
+      } else {
+        merged.add(part);
+      }
+    }
+    return cleanRankStatsText(merged.join(sep));
+  }
+
+  static String cleanRankStatsText(String raw, {String category = ''}) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return '';
+    final fixedLabels = trimmed.replaceAllMapped(
+      RegExp(r'([：:])(?:\s*[|·•]\s*)+'),
+      (m) => m.group(1) ?? ':',
+    );
+    final catNorm = category.trim();
+    final parts = fixedLabels
+        .split(RegExp(r'\s*[|·•]\s*'))
+        .map((s) => s.trim())
+        .where((s) =>
+            s.isNotEmpty &&
+            s != '|' &&
+            s != '·' &&
+            s != '-' &&
+            !RegExp(r'^(在读|最近更新|最新更新|更新)[：:]?$').hasMatch(s) &&
+            (catNorm.isEmpty || s != catNorm))
+        .toList();
+    final dedup = <String>[];
+    final seen = <String>{};
+    for (final p in parts) {
+      if (seen.add(p)) dedup.add(p);
+    }
+    return dedup.join(' · ');
   }
 
   static String _normImgUrl(String raw) {
@@ -950,7 +989,7 @@ class RankCrawlerMobileService {
     final items = <Map<String, dynamic>>[];
     final seenIds = <String>{};
 
-    // 1. Structured PC Qidian <li> card parser (matches desktop rank_crawler_service.py `.book-img-text li, .rank-view-list li`)
+    // 1. Structured PC & Mobile Qidian <li> card parser (handles both PC `<h4><a href="/book/...">` and Mobile `<a class="book-layout" href="/book/..."><h4>Title</h4>...</a>`)
     final liRe = RegExp(r'<li\b[^>]*>([\s\S]*?)</li>', caseSensitive: false);
     for (final lm in liRe.allMatches(html)) {
       if (items.length >= topN) break;
@@ -969,11 +1008,18 @@ class RankCrawlerMobileService {
 
       final href = (titleMatch.group(1) ?? '').trim();
       final bid = (titleMatch.group(2) ?? '').trim();
-      final title = _stripHtml(titleMatch.group(3) ?? '').trim();
+      final rawAnchorInner = titleMatch.group(3) ?? '';
+      // Mobile m.qidian.com wraps the entire card inside `<a href="/book/ID"><h4 class="book-title">Title</h4><p class="book-desc">...</p>...</a>`
+      final innerHeadingMatch = RegExp(
+        r'<(?:h[234]|div|span)[^>]+class="[^"]*(?:book-title|book-info-title)[^"]*"[^>]*>([\s\S]*?)</(?:h[234]|div|span)>',
+        caseSensitive: false,
+      ).firstMatch(rawAnchorInner) ??
+          RegExp(r'<h[234][^>]*>([\s\S]*?)</h[234]>', caseSensitive: false).firstMatch(rawAnchorInner);
+      final title = _stripHtml(innerHeadingMatch != null ? (innerHeadingMatch.group(1) ?? '') : rawAnchorInner).trim();
       if (bid.isEmpty || title.isEmpty || title.length > 50 || seenIds.contains(bid)) continue;
       if (title.contains('书籍详情') || title.contains('免费试读') || title.contains('立即阅读')) continue;
 
-      // Author & Category from `<p class="author">...</p>` (1st <a> is author, 2nd <a> is category)
+      // Author & Category from `<p class="author">...</p>` or Mobile `.book-author` / `.tag-small`
       String author = '';
       String category = '';
       final authorPara = RegExp(
@@ -991,10 +1037,12 @@ class RankCrawlerMobileService {
       }
       if (author.isEmpty) {
         final am = RegExp(
-          r'<a[^>]+(?:class="[^"]*name[^"]*"|href="[^"]*author[^"]*")[^>]*>([\s\S]*?)</a>',
+          r'<(?:a|span|div)[^>]+(?:class="[^"]*(?:book-author|author-name|\bname\b)[^"]*"|href="[^"]*author[^"]*")[^>]*>([\s\S]*?)</(?:a|span|div)>',
           caseSensitive: false,
         ).firstMatch(card);
-        if (am != null) author = _stripHtml(am.group(1) ?? '').replaceAll('作者', '').trim();
+        if (am != null) {
+          author = _stripHtml(am.group(1) ?? '').replaceAll(RegExp(r'^作者[:：\s]*'), '').trim();
+        }
       }
       if (category.isEmpty) {
         final cm = RegExp(
@@ -1004,6 +1052,19 @@ class RankCrawlerMobileService {
         if (cm != null) {
           final ct = _stripHtml(cm.group(1) ?? '').trim();
           if (ct.isNotEmpty && ct != author && ct != title) category = ct;
+        }
+      }
+      // Mobile m.qidian.com `.tag-small` / `.book-meta-r em` badges (category / status / word count)
+      final mobileTags = RegExp(
+        r'<em[^>]+class="[^"]*tag-small[^"]*"[^>]*>([\s\S]*?)</em>',
+        caseSensitive: false,
+      ).allMatches(card).map((m) => _stripHtml(m.group(1) ?? '').trim()).where((s) => s.isNotEmpty).toList();
+      if (category.isEmpty && mobileTags.isNotEmpty) {
+        for (final mt in mobileTags) {
+          if (!mt.contains('字') && !mt.contains('连载') && !mt.contains('完本') && !mt.contains('完结')) {
+            category = mt;
+            break;
+          }
         }
       }
 
@@ -1050,6 +1111,20 @@ class RankCrawlerMobileService {
           }
         }
       }
+      for (final mt in mobileTags) {
+        if (mt == '连载' || mt == '连载中' || mt == '完本' || mt == '完结' || mt == '已完结') {
+          qdStatus = mt.contains('完') ? '已完结' : '连载中';
+          if (!statsParts.contains(mt)) statsParts.add(mt);
+        } else if (mt.contains('字')) {
+          if (qdWordCount.isEmpty) {
+            qdWordCount = mt;
+            qdWordNum = parseCnMetric(mt);
+          }
+          if (!statsParts.contains(mt)) statsParts.add(mt);
+        } else if (!qdTags.contains(mt)) {
+          qdTags.add(mt);
+        }
+      }
 
       for (final pat in [
         r'<div[^>]+class="[^"]*total[^"]*"[^>]*>',
@@ -1093,8 +1168,13 @@ class RankCrawlerMobileService {
       final statsText = statsParts.join(' · ');
       if (qdStatus.isNotEmpty && !qdTags.contains(qdStatus)) qdTags.add(qdStatus);
 
-      // Must look like a real book card (has at least author, synopsis, update, or heading)
-      final hasMeta = author.isNotEmpty || synopsis.isNotEmpty || statsText.isNotEmpty || card.contains('book-mid-info');
+      // Must look like a real book card (has at least author, synopsis, update, heading, or mobile book-layout)
+      final hasMeta = author.isNotEmpty ||
+          synopsis.isNotEmpty ||
+          statsText.isNotEmpty ||
+          card.contains('book-mid-info') ||
+          card.contains('book-layout') ||
+          innerHeadingMatch != null;
       if (!hasMeta) continue;
 
       String coverUrl = '';
@@ -1202,12 +1282,14 @@ class RankCrawlerMobileService {
       }
     }
 
-    // 3. Bare anchor fallback (last resort)
+    // 3. Bare anchor fallback (last resort — also handles mobile anchors containing inner <h4> title)
     if (items.length < 3) {
-      final linkRe = RegExp(r'<a[^>]+href="(?:https?:)?(?://(?:www|m)\.qidian\.com)?/book/(\d+)/?"[^>]*>([\s\S]*?)</a>', caseSensitive: false);
+      final linkRe = RegExp(r'<a[^>]+href="(?:https?:)?(?://(?:www|m)\.qidian\.com)?/book/(\d+)/?[^"]*"[^>]*>([\s\S]*?)</a>', caseSensitive: false);
       for (final m in linkRe.allMatches(html)) {
         final bid = m.group(1) ?? '';
-        final title = _stripHtml(m.group(2) ?? '').trim();
+        final rawInner = m.group(2) ?? '';
+        final hM = RegExp(r'<h[234][^>]*>([\s\S]*?)</h[234]>', caseSensitive: false).firstMatch(rawInner);
+        final title = _stripHtml(hM != null ? (hM.group(1) ?? '') : rawInner).trim();
         if (bid.isEmpty || title.length < 2 || title.length > 45 || seenIds.contains(bid)) continue;
         if (title.contains('书籍详情') || title.contains('免费试读') || title.contains('立即阅读')) continue;
         seenIds.add(bid);
@@ -2058,14 +2140,23 @@ class RankCrawlerMobileService {
           return (items: <Map<String, dynamic>>[], html: '');
         }
 
-        // 1. If we already have Qidian cookies, hit fast PC HTTP first (~250ms)
+        // 1. If we already have Qidian cookies, hit fast PC HTTP first (~250ms, 4.5s timeout)
         if (cookie.isNotEmpty) {
           final r = await tryQidianHttp(board.url, isMob: false, ck: cookie);
           parsed = r.items;
           if (r.html.isNotEmpty) firstPageHtml = r.html;
         }
 
-        // 2. If still empty, run single-flight WebView on PC board (harvests fresh cookies with real Chrome UA)
+        // 2. Fast Mobile HTTP path BEFORE heavy WebView (~300-600ms, returns full structured cards on m.qidian.com!)
+        if (parsed.length < minNeeded && !isSearch) {
+          final r = await tryQidianHttp(mobileUrl, isMob: true, ck: wv.getCachedCookie(mobileUrl));
+          if (r.items.length > parsed.length) {
+            parsed = r.items;
+            if (firstPageHtml.isEmpty && r.html.isNotEmpty) firstPageHtml = r.html;
+          }
+        }
+
+        // 3. If still empty, run single-flight WebView on PC board (harvests fresh cookies with real Chrome UA)
         if (parsed.length < minNeeded) {
           final unlockComp = Completer<void>();
           final isLeader = _qidianUnlockFlight == null;
@@ -2073,11 +2164,11 @@ class RankCrawlerMobileService {
           try {
             final qdReadyJs = isSearch
                 ? "document.querySelectorAll('li.res-book-item, .book-img-text li, .book-li').length >= 1 || document.querySelectorAll('a[href*=\"/book/\"]').length >= 6 || Boolean(document.querySelector('.no-result-wrap, .search-no-result'))"
-                : "document.querySelectorAll('.book-img-text li, .rank-view-list li, .book-li').length >= 5 || document.querySelectorAll('a[href*=\"/book/\"]').length >= 10 || Boolean(document.getElementById('vite-plugin-ssr_pageContext'))";
+                : "document.querySelectorAll('.book-img-text li, .rank-view-list li, .book-li, .book-layout').length >= 4 || document.querySelectorAll('a[href*=\"/book/\"]').length >= 12 || Boolean(document.getElementById('vite-plugin-ssr_pageContext'))";
             final dom = await wv.fetchDom(
               board.url,
               readyJs: qdReadyJs,
-              timeoutMs: 11000,
+              timeoutMs: 9500,
               userAgent: 'desktop',
             );
             if (dom != null && dom.html.length > 400) {
@@ -2085,9 +2176,12 @@ class RankCrawlerMobileService {
               if (html.contains('qd_anti_spider')) {
                 html = await _decodeQidianAntiSpiderHtml(client, html, wv.effectiveDesktopUa);
               }
-              parsed = parseQidianRankHtml(html, topN: topN);
-              firstPageHtml = html;
-              firstPageFinalUrl = dom.finalUrl.isNotEmpty ? dom.finalUrl : board.url;
+              final pItems = parseQidianRankHtml(html, topN: topN);
+              if (pItems.length >= parsed.length) {
+                parsed = pItems;
+                firstPageHtml = html;
+                firstPageFinalUrl = dom.finalUrl.isNotEmpty ? dom.finalUrl : board.url;
+              }
             }
           } finally {
             if (isLeader) {
@@ -2097,20 +2191,22 @@ class RankCrawlerMobileService {
           }
         }
 
-        // 3. Fast mobile-UA HTTP fallback (5s) -> mobile WebView fallback (10s) only if PC failed
-        if (parsed.length < minNeeded) {
+        // 4. Mobile HTTP (for search) or Mobile WebView fallback (8.5s) only if PC still failed
+        if (parsed.length < minNeeded && isSearch) {
           final r = await tryQidianHttp(mobileUrl, isMob: true, ck: wv.getCachedCookie(mobileUrl));
-          parsed = r.items;
-          if (firstPageHtml.isEmpty && r.html.isNotEmpty) firstPageHtml = r.html;
+          if (r.items.length > parsed.length) {
+            parsed = r.items;
+            if (firstPageHtml.isEmpty && r.html.isNotEmpty) firstPageHtml = r.html;
+          }
         }
         if (parsed.length < minNeeded) {
           final qdMobReadyJs = isSearch
-              ? "document.querySelectorAll('.book-li, a[href*=\"/book/\"]').length >= 2"
-              : "document.querySelectorAll('.book-li, a[href*=\"/book/\"]').length >= 6";
+              ? "document.querySelectorAll('.book-li, .book-layout, a[href*=\"/book/\"]').length >= 2"
+              : "document.querySelectorAll('.book-li, .book-layout, a[href*=\"/book/\"]').length >= 5";
           final dom = await wv.fetchDom(
             mobileUrl,
             readyJs: qdMobReadyJs,
-            timeoutMs: 10000,
+            timeoutMs: 8500,
             userAgent: 'mobile',
           );
           if (dom != null && dom.html.length > 400) {
@@ -2118,8 +2214,11 @@ class RankCrawlerMobileService {
             if (html.contains('qd_anti_spider')) {
               html = await _decodeQidianAntiSpiderHtml(client, html, wv.effectiveMobileUa);
             }
-            parsed = parseQidianRankHtml(html, topN: topN);
-            if (firstPageHtml.isEmpty) firstPageHtml = html;
+            final mItems = parseQidianRankHtml(html, topN: topN);
+            if (mItems.length > parsed.length) {
+              parsed = mItems;
+              if (firstPageHtml.isEmpty) firstPageHtml = html;
+            }
           }
         }
         if (isSearch) {

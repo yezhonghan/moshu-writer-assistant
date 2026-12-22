@@ -71,7 +71,25 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
   bool _showHistoryBar = false;
   bool _phoneBatchMode = false;
   bool _phoneRankSearchOpen = false;
+  bool _phoneRankSidebarCollapsed = false;
+  String _phoneRankChannel = 'fanqie'; // 'fanqie' | 'qidian' | 'fanqie_app' | 'drought' | 'search'
+  int? _lastSearchListId;
+  String _fqAppGender = '1';
+  String _fqAppCat = '0';
+  String _fqAppAlgo = '101';
+  String _droughtSortBy = 'heat';
+  int _droughtTotalCount = 0;
+  bool _droughtLoading = false;
   bool _fetchingBoard = false;
+  int _boardFetchSeq = 0;
+
+  // Market Intelligence 2.0 sub-tab state (subTab == 5)
+  String _intelSubTab = 'briefing'; // 'briefing' | 'blue_ocean' | 'poison' | 'drought'
+  bool _intelLoading = false;
+  Map<String, dynamic>? _intelOverview;
+  Map<String, dynamic>? _intelBriefing;
+  List<Map<String, dynamic>> _intelDroughtTopics = const [];
+  List<Map<String, dynamic>> _intelPoisonRules = const [];
   String? _deconstructingItemKey;
   bool _generatingWind = false;
   String _rankError = '';
@@ -163,48 +181,56 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
   String _rankItemKey(MobileRankItem it) => '${it.platform}:${it.bookId.isNotEmpty ? it.bookId : it.title}';
 
   Future<void> _selectPresetBoard(PresetRankBoard board, {bool autoFetch = true}) async {
+    final cached = _rankLists
+        .where((rl) => rl.sourceUrl == board.url || rl.sourceName == board.name)
+        .firstOrNull;
     setState(() {
       _boardPlatformTab = board.platform;
       _expandedBoardGroupKey = board.groupKey;
       _selectedBoardId = board.id;
       _rankError = '';
+      if (cached == null) {
+        _selectedRankList = null;
+        _rankItems = [];
+      }
     });
-    final cached = _rankLists
-        .where((rl) => rl.sourceUrl == board.url || rl.sourceName == board.name)
-        .firstOrNull;
     if (cached != null) {
       await _loadRankItems(cached);
       return;
     }
     if (autoFetch) {
-      await _scanSelectedBoard();
+      await _scanSelectedBoard(forceBoard: board);
     }
   }
 
-  Future<void> _scanSelectedBoard() async {
-    if (_fetchingBoard) return;
-    final board = RankCrawlerMobileService.presetBoards.firstWhere(
-      (b) => b.id == _selectedBoardId,
-      orElse: () => RankCrawlerMobileService.presetBoards.first,
-    );
+  Future<void> _scanSelectedBoard({PresetRankBoard? forceBoard}) async {
+    final board = forceBoard ??
+        RankCrawlerMobileService.presetBoards.firstWhere(
+          (b) => b.id == _selectedBoardId,
+          orElse: () => RankCrawlerMobileService.presetBoards.first,
+        );
+    final reqSeq = ++_boardFetchSeq;
     setState(() {
       _fetchingBoard = true;
       _rankError = '';
     });
     try {
       final listId = await _crawler.fetchAndSaveBoard(board, _db, topN: _rankTopN);
+      if (!mounted || reqSeq != _boardFetchSeq) return;
       await _loadBooks();
+      if (!mounted || reqSeq != _boardFetchSeq) return;
       final matched = _rankLists.where((r) => r.id == listId).firstOrNull;
       if (matched != null) {
         await _loadRankItems(matched);
       }
+      if (!mounted || reqSeq != _boardFetchSeq) return;
       _showSnack('已扫榜：${board.name}（${_rankItems.length} 本）');
     } catch (e) {
-      if (mounted) {
+      if (mounted && reqSeq == _boardFetchSeq) {
         setState(() => _rankError = e.toString().replaceFirst('Exception: ', ''));
       }
     } finally {
-      if (mounted) setState(() => _fetchingBoard = false);
+      if (mounted && reqSeq == _boardFetchSeq) setState(() => _fetchingBoard = false);
     }
   }
 
@@ -242,6 +268,7 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
       await _loadBooks();
       final matched = _rankLists.where((r) => r.id == listId).firstOrNull;
       if (matched != null) {
+        if (mounted) setState(() => _lastSearchListId = matched.id);
         await _loadRankItems(matched);
       }
       _showSnack('搜索完成：$title（${_rankItems.length} 本）');
@@ -370,6 +397,7 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
       subtitle: [if (author.isNotEmpty) author, if (category.isNotEmpty) category].join(' · '),
       maxDialogWidth: 880,
       maxDialogHeight: 780,
+      immersivePhone: true,
       bodyBuilder: (ctx, _) => MobileChapterReaderBody(
         platform: platform,
         bookId: bookId,
@@ -410,9 +438,9 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
   }
 
   Future<void> _importBook() async {
-    final picked = await _storage.pickTextFile();
+    final picked = await _storage.pickTextFile(extensions: const ['txt', 'md', 'epub']);
     if (picked == null || picked.content.trim().isEmpty || !mounted) return;
-    final defaultTitle = picked.name.replaceAll(RegExp(r'\.(txt|md)$', caseSensitive: false), '');
+    final defaultTitle = picked.name.replaceAll(RegExp(r'\.(txt|md|epub)$', caseSensitive: false), '');
     final titleCtrl = TextEditingController(text: defaultTitle);
     final authorCtrl = TextEditingController();
     final preview = picked.content.length > 180 ? '${picked.content.substring(0, 180)}...' : picked.content;
@@ -1082,48 +1110,106 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
           ),
         );
       },
-      footerBuilder: (ctx, isDialog) => Wrap(
-        spacing: 8,
-        runSpacing: 6,
-        alignment: WrapAlignment.end,
-        children: [
-          if (parsed != null)
-            FilledButton(
-              onPressed: () {
-                Navigator.pop(ctx);
-                _showFullReportModal(rec);
-              },
-              child: const Text('展开拆书报告', style: TextStyle(fontSize: 12)),
-            ),
-          if (rec.bookId.isNotEmpty)
-            OutlinedButton.icon(
-              onPressed: () {
-                Navigator.pop(ctx);
-                _openChapterReader(
-                  platform: rec.platform,
-                  bookId: rec.bookId,
-                  title: rec.title,
-                  author: rec.author,
-                  category: rec.category,
-                  bookUrl: bookUrl,
-                );
-              },
-              icon: const Icon(Icons.menu_book_outlined, size: 14),
-              label: const Text('阅读原文/导出', style: TextStyle(fontSize: 12)),
-            ),
-          if (bookUrl.isNotEmpty)
-            OutlinedButton.icon(
-              onPressed: () => _openExternalUrl(bookUrl),
-              icon: const Icon(Icons.open_in_new, size: 14),
-              label: const Text('打开原网页', style: TextStyle(fontSize: 12)),
-            ),
-          if (isDialog)
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('关闭', style: TextStyle(fontSize: 12)),
-            ),
-        ],
-      ),
+      footerBuilder: (ctx, isDialog) {
+        if (isDialog) {
+          return Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.end,
+            children: [
+              if (parsed != null)
+                FilledButton(
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    _showFullReportModal(rec);
+                  },
+                  child: const Text('展开拆书报告', style: TextStyle(fontSize: 12)),
+                ),
+              if (rec.bookId.isNotEmpty)
+                OutlinedButton.icon(
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    _openChapterReader(
+                      platform: rec.platform,
+                      bookId: rec.bookId,
+                      title: rec.title,
+                      author: rec.author,
+                      category: rec.category,
+                      bookUrl: bookUrl,
+                    );
+                  },
+                  icon: const Icon(Icons.menu_book_outlined, size: 14),
+                  label: const Text('试读/导出', style: TextStyle(fontSize: 12)),
+                ),
+              if (bookUrl.isNotEmpty)
+                OutlinedButton.icon(
+                  onPressed: () => _openExternalUrl(bookUrl),
+                  icon: const Icon(Icons.open_in_new_rounded, size: 14),
+                  label: const Text('打开原网页', style: TextStyle(fontSize: 12)),
+                ),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('关闭', style: TextStyle(fontSize: 12)),
+              ),
+            ],
+          );
+        }
+        return Row(
+          children: [
+            if (parsed != null)
+              Expanded(
+                child: FilledButton(
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    _showFullReportModal(rec);
+                  },
+                  style: FilledButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                    minimumSize: Size.zero,
+                  ),
+                  child: const Text('展开拆书报告', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+                ),
+              ),
+            if (parsed != null && rec.bookId.isNotEmpty) const SizedBox(width: 8),
+            if (rec.bookId.isNotEmpty)
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    _openChapterReader(
+                      platform: rec.platform,
+                      bookId: rec.bookId,
+                      title: rec.title,
+                      author: rec.author,
+                      category: rec.category,
+                      bookUrl: bookUrl,
+                    );
+                  },
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                    minimumSize: Size.zero,
+                  ),
+                  icon: const Icon(Icons.menu_book_outlined, size: 15),
+                  label: const Text('试读/导出', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+                ),
+              ),
+            if (bookUrl.isNotEmpty) ...[
+              const SizedBox(width: 8),
+              Tooltip(
+                message: '打开原网页',
+                child: OutlinedButton(
+                  onPressed: () => _openExternalUrl(bookUrl),
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
+                    minimumSize: Size.zero,
+                  ),
+                  child: const Icon(Icons.open_in_new_rounded, size: 16),
+                ),
+              ),
+            ],
+          ],
+        );
+      },
     );
   }
 
@@ -1177,180 +1263,314 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
       maxDialogHeight: 760,
       bodyBuilder: (ctx, _) {
         final ink = AppTheme.inkOf(ctx);
+        final secondary = AppTheme.secondaryInkOf(ctx);
+        final muted = AppTheme.mutedOf(ctx);
         final border = AppTheme.borderOf(ctx);
         final canvas = AppTheme.canvasOf(ctx);
-        final cardBg = AppTheme.cardOf(ctx);
+        final accent = AppTheme.accentOf(ctx);
 
-        Widget sectionCard(String heading, List<Widget> children) => Container(
+        Widget sectionCard(String heading, List<Widget> children) => EditorialCard(
               margin: const EdgeInsets.only(bottom: 10),
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: canvas,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: border),
-              ),
+              padding: const EdgeInsets.all(13),
+              radius: 10,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(heading, style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold, color: ink)),
-                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      Container(
+                        width: 3,
+                        height: 13,
+                        margin: const EdgeInsets.only(right: 7),
+                        decoration: BoxDecoration(color: accent, borderRadius: BorderRadius.circular(2)),
+                      ),
+                      Expanded(
+                        child: Text(heading, style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: ink)),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 9),
                   ...children,
                 ],
               ),
             );
 
-        return SingleChildScrollView(
-          padding: const EdgeInsets.all(14),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (verdict.isNotEmpty)
-                sectionCard('核心商业判断', [
-                  SelectableText(verdict, style: TextStyle(fontSize: 12.5, height: 1.55, color: ink)),
-                ]),
-              if (pkg != null)
-                sectionCard('商业包装与金手指', [
-                  if ((pkg['title_formula'] ?? '').toString().isNotEmpty)
-                    Text('• 书名钩子：${pkg['title_formula']}', style: const TextStyle(fontSize: 12, height: 1.5)),
-                  if ((pkg['logline'] ?? '').toString().isNotEmpty)
-                    Text('• 一句话卖点：${pkg['logline']}', style: const TextStyle(fontSize: 12, height: 1.5)),
-                  if ((pkg['target_audience'] ?? '').toString().isNotEmpty)
-                    Text('• 受众画像：${pkg['target_audience']}', style: const TextStyle(fontSize: 12, height: 1.5)),
-                  if ((pkg['goldfinger_grade'] ?? '').toString().isNotEmpty)
-                    Text('• 金手指评级：${pkg['goldfinger_grade']}', style: const TextStyle(fontSize: 12, height: 1.5)),
-                  if ((pkg['goldfinger_loop'] ?? '').toString().isNotEmpty)
-                    Text('• 变现闭环：${pkg['goldfinger_loop']}', style: const TextStyle(fontSize: 12, height: 1.5)),
-                ]),
-              if (g3 != null)
-                sectionCard('黄金三章手术', [
-                  if ((g3['ch1'] ?? '').toString().isNotEmpty)
-                    Padding(padding: const EdgeInsets.only(bottom: 4), child: Text('第1章：${g3['ch1']}', style: const TextStyle(fontSize: 12, height: 1.5))),
-                  if ((g3['ch2'] ?? '').toString().isNotEmpty)
-                    Padding(padding: const EdgeInsets.only(bottom: 4), child: Text('第2章：${g3['ch2']}', style: const TextStyle(fontSize: 12, height: 1.5))),
-                  if ((g3['ch3'] ?? '').toString().isNotEmpty)
-                    Text('第3章：${g3['ch3']}', style: const TextStyle(fontSize: 12, height: 1.5)),
-                ]),
-              if (pacing != null)
-                sectionCard('爽点节奏与期待感阶梯', [
-                  if ((pacing['climax_cycle'] ?? '').toString().isNotEmpty)
-                    Text('• 爽点周期：${pacing['climax_cycle']}', style: const TextStyle(fontSize: 12, height: 1.5)),
-                  if ((pacing['expectation_ladder'] ?? '').toString().isNotEmpty)
-                    Text('• 期待感阶梯：${pacing['expectation_ladder']}', style: const TextStyle(fontSize: 12, height: 1.5)),
-                  if ((pacing['reaction_chain'] ?? '').toString().isNotEmpty)
-                    Text('• 群像反应链：${pacing['reaction_chain']}', style: const TextStyle(fontSize: 12, height: 1.5)),
-                ]),
-              if (beats.isNotEmpty)
-                sectionCard('逐章节拍 (${beats.length} 节)', [
-                  ...beats.whereType<Map>().take(25).map(
-                        (bt) => Container(
-                          margin: const EdgeInsets.only(bottom: 6),
-                          padding: const EdgeInsets.all(8),
-                          decoration: BoxDecoration(color: cardBg, borderRadius: BorderRadius.circular(7), border: Border.all(color: border)),
-                          child: Text(
-                            '第${bt['chapter_num'] ?? ''}章 [${bt['role'] ?? ''}]\n冲突：${bt['conflict'] ?? ''}\n爽点：${bt['payoff'] ?? ''}  |  钩子：${bt['hook'] ?? ''}',
-                            style: const TextStyle(fontSize: 11.5, height: 1.45),
+        Widget kvRow(String label, String val) => Padding(
+              padding: const EdgeInsets.only(bottom: 7),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(label, style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: accent)),
+                  const SizedBox(height: 2),
+                  Text(val, style: TextStyle(fontSize: 12.5, height: 1.55, color: secondary)),
+                ],
+              ),
+            );
+
+        return Container(
+          color: canvas,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(12, 12, 12, 20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (verdict.isNotEmpty)
+                  sectionCard('核心商业判断', [
+                    SelectableText(verdict, style: TextStyle(fontSize: 13, height: 1.65, color: ink)),
+                  ]),
+                if (pkg != null)
+                  sectionCard('商业包装与金手指', [
+                    if ((pkg['title_formula'] ?? '').toString().isNotEmpty)
+                      kvRow('书名钩子', '${pkg['title_formula']}'),
+                    if ((pkg['logline'] ?? '').toString().isNotEmpty)
+                      kvRow('一句话卖点', '${pkg['logline']}'),
+                    if ((pkg['target_audience'] ?? '').toString().isNotEmpty)
+                      kvRow('受众画像', '${pkg['target_audience']}'),
+                    if ((pkg['goldfinger_grade'] ?? '').toString().isNotEmpty)
+                      kvRow('金手指评级', '${pkg['goldfinger_grade']}'),
+                    if ((pkg['goldfinger_loop'] ?? '').toString().isNotEmpty)
+                      kvRow('变现闭环', '${pkg['goldfinger_loop']}'),
+                  ]),
+                if (g3 != null)
+                  sectionCard('黄金三章手术', [
+                    if ((g3['ch1'] ?? '').toString().isNotEmpty) kvRow('第 1 章', '${g3['ch1']}'),
+                    if ((g3['ch2'] ?? '').toString().isNotEmpty) kvRow('第 2 章', '${g3['ch2']}'),
+                    if ((g3['ch3'] ?? '').toString().isNotEmpty) kvRow('第 3 章', '${g3['ch3']}'),
+                  ]),
+                if (pacing != null)
+                  sectionCard('爽点节奏与期待感阶梯', [
+                    if ((pacing['climax_cycle'] ?? '').toString().isNotEmpty)
+                      kvRow('爽点周期', '${pacing['climax_cycle']}'),
+                    if ((pacing['expectation_ladder'] ?? '').toString().isNotEmpty)
+                      kvRow('期待感阶梯', '${pacing['expectation_ladder']}'),
+                    if ((pacing['reaction_chain'] ?? '').toString().isNotEmpty)
+                      kvRow('群像反应链', '${pacing['reaction_chain']}'),
+                  ]),
+                if (beats.isNotEmpty)
+                  sectionCard('逐章节拍 (${beats.length} 节)', [
+                    ...beats.whereType<Map>().take(25).map(
+                          (bt) => Container(
+                            margin: const EdgeInsets.only(bottom: 7),
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: canvas,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: border, width: 0.7),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Text(
+                                      '第${bt['chapter_num'] ?? ''}章',
+                                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: ink),
+                                    ),
+                                    if ((bt['role'] ?? '').toString().isNotEmpty) ...[
+                                      const SizedBox(width: 6),
+                                      EditorialBadge(label: '${bt['role']}', color: accent),
+                                    ],
+                                  ],
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  '冲突：${bt['conflict'] ?? ''}\n爽点：${bt['payoff'] ?? ''}\n钩子：${bt['hook'] ?? ''}',
+                                  style: TextStyle(fontSize: 12, height: 1.5, color: secondary),
+                                ),
+                              ],
+                            ),
                           ),
+                        ),
+                  ]),
+                if (dnaRules.isNotEmpty)
+                  sectionCard('文风 DNA 硬规', [
+                    for (final r in dnaRules)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 5),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.only(top: 7, right: 7),
+                              child: Container(width: 4, height: 4, decoration: BoxDecoration(color: accent, shape: BoxShape.circle)),
+                            ),
+                            Expanded(child: Text('$r', style: TextStyle(fontSize: 12.5, height: 1.55, color: secondary))),
+                          ],
                         ),
                       ),
-                ]),
-              if (dnaRules.isNotEmpty)
-                sectionCard('文风 DNA 硬规', [
-                  ...dnaRules.map((r) => Text('• $r', style: const TextStyle(fontSize: 12, height: 1.5))),
-                ]),
-              if (formulas.isNotEmpty)
-                sectionCard('可复用仿写公式与避坑', [
-                  ...formulas.map((f) => Text('• $f', style: const TextStyle(fontSize: 12, height: 1.5))),
-                ]),
-              if (feedbackAudit != null &&
-                  ((feedbackAudit['sentiment_summary'] ?? '').toString().trim().isNotEmpty ||
-                      auditHighlights.isNotEmpty ||
-                      auditPoisons.isNotEmpty))
-                sectionCard('读者实测口碑与毒点复盘', [
-                  if ((feedbackAudit['sentiment_summary'] ?? '').toString().trim().isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 6),
-                      child: Text((feedbackAudit['sentiment_summary'] ?? '').toString().trim(), style: const TextStyle(fontSize: 12, height: 1.5)),
-                    ),
-                  if (auditHighlights.isNotEmpty) ...[
-                    const Text('▸ 读者实测高光', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xFF10B981))),
-                    const SizedBox(height: 3),
-                    ...auditHighlights.whereType<Map>().take(6).map(
-                          (hl) => Padding(
-                            padding: const EdgeInsets.only(bottom: 3),
-                            child: Text(
-                              '• ${hl['chapter_num'] != null ? '第${hl['chapter_num']}章 ' : ''}${hl['excerpt_hint'] ?? ''}：${hl['why_it_works'] ?? ''}',
-                              style: const TextStyle(fontSize: 11.5, height: 1.45),
+                  ]),
+                if (formulas.isNotEmpty)
+                  sectionCard('可复用仿写公式与避坑', [
+                    for (final f in formulas)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 5),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.only(top: 7, right: 7),
+                              child: Container(width: 4, height: 4, decoration: BoxDecoration(color: muted, shape: BoxShape.circle)),
+                            ),
+                            Expanded(child: Text('$f', style: TextStyle(fontSize: 12.5, height: 1.55, color: secondary))),
+                          ],
+                        ),
+                      ),
+                  ]),
+                if (feedbackAudit != null &&
+                    ((feedbackAudit['sentiment_summary'] ?? '').toString().trim().isNotEmpty ||
+                        auditHighlights.isNotEmpty ||
+                        auditPoisons.isNotEmpty))
+                  sectionCard('读者实测口碑与毒点复盘', [
+                    if ((feedbackAudit['sentiment_summary'] ?? '').toString().trim().isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Text((feedbackAudit['sentiment_summary'] ?? '').toString().trim(), style: TextStyle(fontSize: 12.5, height: 1.55, color: ink)),
+                      ),
+                    if (auditHighlights.isNotEmpty) ...[
+                      const Text('▸ 读者实测高光', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: AppTheme.emeraldAccent)),
+                      const SizedBox(height: 4),
+                      ...auditHighlights.whereType<Map>().take(6).map(
+                            (hl) => Padding(
+                              padding: const EdgeInsets.only(bottom: 4),
+                              child: Text(
+                                '• ${hl['chapter_num'] != null ? '第${hl['chapter_num']}章 ' : ''}${hl['excerpt_hint'] ?? ''}：${hl['why_it_works'] ?? ''}',
+                                style: TextStyle(fontSize: 12, height: 1.5, color: secondary),
+                              ),
                             ),
                           ),
-                        ),
-                    const SizedBox(height: 6),
-                  ],
-                  if (auditPoisons.isNotEmpty) ...[
-                    const Text('▸ 读者吐槽毒点与避坑', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xFFF43F5E))),
-                    const SizedBox(height: 3),
-                    ...auditPoisons.whereType<Map>().take(6).map(
-                          (pp) => Padding(
-                            padding: const EdgeInsets.only(bottom: 3),
-                            child: Text(
-                              '• ${(pp['location'] ?? '').toString().isNotEmpty ? '[${pp['location']}] ' : ''}${pp['issue'] ?? ''}${(pp['avoidance_rule'] ?? '').toString().isNotEmpty ? ' → 避坑：${pp['avoidance_rule']}' : ''}',
-                              style: const TextStyle(fontSize: 11.5, height: 1.45),
+                      const SizedBox(height: 6),
+                    ],
+                    if (auditPoisons.isNotEmpty) ...[
+                      const Text('▸ 读者吐槽毒点与避坑', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: AppTheme.dangerRose)),
+                      const SizedBox(height: 4),
+                      ...auditPoisons.whereType<Map>().take(6).map(
+                            (pp) => Padding(
+                              padding: const EdgeInsets.only(bottom: 4),
+                              child: Text(
+                                '• ${(pp['location'] ?? '').toString().isNotEmpty ? '[${pp['location']}] ' : ''}${pp['issue'] ?? ''}${(pp['avoidance_rule'] ?? '').toString().isNotEmpty ? ' → 避坑：${pp['avoidance_rule']}' : ''}',
+                                style: TextStyle(fontSize: 12, height: 1.5, color: secondary),
+                              ),
                             ),
                           ),
-                        ),
-                  ],
-                ]),
-            ],
+                    ],
+                  ]),
+              ],
+            ),
           ),
         );
       },
-      footerBuilder: (ctx, isDialog) => Wrap(
-        spacing: 8,
-        runSpacing: 6,
-        alignment: WrapAlignment.end,
-        children: [
-          if (rec.bookId.isNotEmpty)
-            OutlinedButton.icon(
-              onPressed: () {
-                Navigator.pop(ctx);
-                _openChapterReader(
-                  platform: rec.platform,
-                  bookId: rec.bookId,
-                  title: rec.title,
-                  author: rec.author,
-                  category: rec.category,
-                  bookUrl: bookUrl,
-                );
-              },
-              icon: const Icon(Icons.menu_book_outlined, size: 14),
-              label: const Text('阅读原文/导出', style: TextStyle(fontSize: 12)),
-            ),
-          if (rec.id != null)
-            OutlinedButton.icon(
-              onPressed: () {
-                Navigator.pop(ctx);
-                setState(() {
-                  if (!_fusionReportIds.contains(rec.id) && _totalFusionSelected < 5) {
-                    _fusionReportIds.add(rec.id!);
-                  }
-                  _subTab = 1;
-                });
-              },
-              icon: const Icon(Icons.auto_awesome, size: 14),
-              label: const Text('加入融书', style: TextStyle(fontSize: 12)),
-            ),
-          if (bookUrl.isNotEmpty)
-            OutlinedButton.icon(
-              onPressed: () => _openExternalUrl(bookUrl),
-              icon: const Icon(Icons.open_in_new, size: 14),
-              label: const Text('打开原网页', style: TextStyle(fontSize: 12)),
-            ),
-          if (isDialog)
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('关闭', style: TextStyle(fontSize: 12)),
-            ),
-        ],
-      ),
+      footerBuilder: (ctx, isDialog) {
+        if (isDialog) {
+          return Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.end,
+            children: [
+              if (rec.bookId.isNotEmpty)
+                FilledButton.icon(
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    _openChapterReader(
+                      platform: rec.platform,
+                      bookId: rec.bookId,
+                      title: rec.title,
+                      author: rec.author,
+                      category: rec.category,
+                      bookUrl: bookUrl,
+                    );
+                  },
+                  icon: const Icon(Icons.menu_book_outlined, size: 14),
+                  label: const Text('试读/导出', style: TextStyle(fontSize: 12)),
+                ),
+              if (rec.id != null)
+                OutlinedButton.icon(
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    setState(() {
+                      if (!_fusionReportIds.contains(rec.id) && _totalFusionSelected < 5) {
+                        _fusionReportIds.add(rec.id!);
+                      }
+                      _subTab = 1;
+                    });
+                  },
+                  icon: const Icon(Icons.auto_awesome, size: 14),
+                  label: const Text('加入融书', style: TextStyle(fontSize: 12)),
+                ),
+              if (bookUrl.isNotEmpty)
+                OutlinedButton.icon(
+                  onPressed: () => _openExternalUrl(bookUrl),
+                  icon: const Icon(Icons.open_in_new_rounded, size: 14),
+                  label: const Text('打开原网页', style: TextStyle(fontSize: 12)),
+                ),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('关闭', style: TextStyle(fontSize: 12)),
+              ),
+            ],
+          );
+        }
+        return Row(
+          children: [
+            if (rec.bookId.isNotEmpty)
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    _openChapterReader(
+                      platform: rec.platform,
+                      bookId: rec.bookId,
+                      title: rec.title,
+                      author: rec.author,
+                      category: rec.category,
+                      bookUrl: bookUrl,
+                    );
+                  },
+                  style: FilledButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                    minimumSize: Size.zero,
+                  ),
+                  icon: const Icon(Icons.menu_book_outlined, size: 15),
+                  label: const Text('试读/导出', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+                ),
+              ),
+            if (rec.bookId.isNotEmpty && rec.id != null) const SizedBox(width: 8),
+            if (rec.id != null)
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    setState(() {
+                      if (!_fusionReportIds.contains(rec.id) && _totalFusionSelected < 5) {
+                        _fusionReportIds.add(rec.id!);
+                      }
+                      _subTab = 1;
+                    });
+                  },
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                    minimumSize: Size.zero,
+                  ),
+                  icon: const Icon(Icons.auto_awesome, size: 15),
+                  label: const Text('加入融书', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+                ),
+              ),
+            if (bookUrl.isNotEmpty) ...[
+              const SizedBox(width: 8),
+              Tooltip(
+                message: '打开原网页',
+                child: OutlinedButton(
+                  onPressed: () => _openExternalUrl(bookUrl),
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
+                    minimumSize: Size.zero,
+                  ),
+                  child: const Icon(Icons.open_in_new_rounded, size: 16),
+                ),
+              ),
+            ],
+          ],
+        );
+      },
     );
   }
 
@@ -1487,24 +1707,33 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                     ),
                     if (item.statsText.isNotEmpty || liveLatest.isNotEmpty) ...[
                       const SizedBox(height: 14),
-                      Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-                        decoration: BoxDecoration(
-                          color: canvas,
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            if (item.statsText.isNotEmpty)
-                              Text(item.statsText, style: TextStyle(fontSize: 12, color: ink, height: 1.45)),
-                            if (liveLatest.isNotEmpty && !item.statsText.contains(liveLatest)) ...[
-                              if (item.statsText.isNotEmpty) const SizedBox(height: 3),
-                              Text('最新更新：$liveLatest', style: TextStyle(fontSize: 11.5, color: muted)),
-                            ],
-                          ],
-                        ),
+                      Builder(
+                        builder: (_) {
+                          final cleanStats = RankCrawlerMobileService.cleanRankStatsText(
+                            item.statsText,
+                            category: item.category,
+                          );
+                          if (cleanStats.isEmpty && liveLatest.isEmpty) return const SizedBox.shrink();
+                          return Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                            decoration: BoxDecoration(
+                              color: canvas,
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                if (cleanStats.isNotEmpty)
+                                  Text(cleanStats, style: TextStyle(fontSize: 12, color: ink, height: 1.45)),
+                                if (liveLatest.isNotEmpty && !cleanStats.contains(liveLatest)) ...[
+                                  if (cleanStats.isNotEmpty) const SizedBox(height: 3),
+                                  Text('最新更新：$liveLatest', style: TextStyle(fontSize: 11.5, color: muted)),
+                                ],
+                              ],
+                            ),
+                          );
+                        },
                       ),
                     ],
                     Padding(
@@ -1716,206 +1945,6 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
     }
   }
 
-  Future<void> _showFanqieAppBoardsSheet() async {
-    var selGender = '1';
-    var selCat = '0';
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setSheetState) {
-          final ink = AppTheme.inkOf(ctx);
-          final muted = AppTheme.mutedOf(ctx);
-          return SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(
-                    children: [
-                      const Icon(Icons.layers_outlined, size: 18, color: AppTheme.fanqieOrange),
-                      const SizedBox(width: 8),
-                      Expanded(child: Text('番茄APP官方 14 榜（极速 JSON 直连）', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: ink))),
-                      SegmentedButton<String>(
-                        segments: const [
-                          ButtonSegment(value: '1', label: Text('男频', style: TextStyle(fontSize: 11))),
-                          ButtonSegment(value: '0', label: Text('女频', style: TextStyle(fontSize: 11))),
-                        ],
-                        selected: {selGender},
-                        onSelectionChanged: (s) => setSheetState(() => selGender = s.first),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: MobileIntelLogService.fanqieAppCategories.map((c) {
-                        final active = selCat == c['id'];
-                        return Padding(
-                          padding: const EdgeInsets.only(right: 6),
-                          child: ChoiceChip(
-                            label: Text(c['name']!, style: const TextStyle(fontSize: 11.5)),
-                            visualDensity: VisualDensity.compact,
-                            selected: active,
-                            selectedColor: AppTheme.fanqieOrange.withAlpha(36),
-                            onSelected: (_) => setSheetState(() => selCat = c['id']!),
-                          ),
-                        );
-                      }).toList(),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  SizedBox(
-                    height: 320,
-                    child: ListView.separated(
-                      itemCount: MobileIntelLogService.fanqieAppBoards.length,
-                      separatorBuilder: (_, __) => const Divider(height: 1),
-                      itemBuilder: (_, i) {
-                        final b = MobileIntelLogService.fanqieAppBoards[i];
-                        final algo = b['algo_type'].toString();
-                        final bName = b['name'].toString();
-                        final catName = MobileIntelLogService.fanqieAppCategories
-                            .firstWhere((c) => c['id'] == selCat, orElse: () => {'name': '全部'})['name']!;
-                        return ListTile(
-                          dense: true,
-                          title: Text('番茄APP·$bName', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: ink)),
-                          subtitle: Text('${b['desc']} · ${selGender == '1' ? '男频' : '女频'} / $catName', style: TextStyle(fontSize: 11.5, color: muted)),
-                          trailing: const Icon(Icons.chevron_right, size: 18),
-                          onTap: () async {
-                            Navigator.pop(ctx);
-                            final u = MobileIntelLogService.buildFanqieAppRankUrl(
-                              algoType: algo,
-                              categoryId: selCat,
-                              cellGender: selGender,
-                              limit: (b['limit'] as num?)?.toInt() ?? 30,
-                            );
-                            final fullTitle = '番茄APP·${selGender == '1' ? '男频' : '女频'}$bName${catName == '全部' ? '' : '·$catName'}';
-                            setState(() {
-                              _boardPlatformTab = 'fanqie';
-                              _fetchingBoard = true;
-                              _rankError = '';
-                            });
-                            try {
-                              final preset = PresetRankBoard(
-                                id: 'fqapp_${algo}_${selGender}_$selCat',
-                                platform: 'fanqie',
-                                groupKey: 'fq_app',
-                                groupLabel: '番茄APP榜单',
-                                name: fullTitle,
-                                shortName: bName,
-                                path: '/app/$algo',
-                                fullUrl: u,
-                              );
-                              final lid = await _crawler.fetchAndSaveBoard(preset, _db, topN: 30);
-                              await _loadBooks();
-                              final matched = _rankLists.where((r) => r.id == lid).firstOrNull;
-                              if (matched != null) await _loadRankItems(matched);
-                              _showSnack('已加载 $fullTitle（${_rankItems.length} 本）');
-                            } catch (e) {
-                              if (mounted) setState(() => _rankError = e.toString().replaceFirst('Exception: ', ''));
-                            } finally {
-                              if (mounted) setState(() => _fetchingBoard = false);
-                            }
-                          },
-                        );
-                      },
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          );
-        },
-      ),
-    );
-  }
-
-  Future<void> _showDroughtSquareSheet() async {
-    final svc = MobileIntelLogService.instance;
-    var data = await svc.listDroughtTopics(sortBy: 'heat', limit: 60);
-    if (!mounted) return;
-    bool busy = false;
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setSheetState) {
-          final topics = ((data['topics'] as List?) ?? const []).cast<Map<String, dynamic>>();
-          final ink = AppTheme.inkOf(ctx);
-          final muted = AppTheme.mutedOf(ctx);
-          return SafeArea(
-            child: SizedBox(
-              height: MediaQuery.of(ctx).size.height * 0.78,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
-                      children: [
-                        const Icon(Icons.local_fire_department_rounded, size: 18, color: AppTheme.fanqieOrange),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text('番茄书荒广场（已收录 ${data['total'] ?? 0} 条）', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: ink)),
-                        ),
-                        FilledButton.icon(
-                          onPressed: busy
-                              ? null
-                              : () async {
-                                  setSheetState(() => busy = true);
-                                  await svc.fetchAndRecordDroughtSquare();
-                                  data = await svc.listDroughtTopics(sortBy: 'heat', limit: 60);
-                                  setSheetState(() => busy = false);
-                                },
-                          icon: busy
-                              ? const SizedBox(width: 13, height: 13, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
-                              : const Icon(Icons.refresh, size: 15),
-                          label: const Text('立即采集', style: TextStyle(fontSize: 12)),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    Expanded(
-                      child: topics.isEmpty
-                          ? Center(child: Text('点击右上角「立即采集」拉取最新读者求书话题', style: TextStyle(fontSize: 12.5, color: muted)))
-                          : ListView.separated(
-                              itemCount: topics.length,
-                              separatorBuilder: (_, __) => const Divider(height: 1),
-                              itemBuilder: (_, i) {
-                                final t = topics[i];
-                                final desc = (t['description'] ?? '').toString();
-                                return ListTile(
-                                  contentPadding: const EdgeInsets.symmetric(vertical: 4),
-                                  title: Text('${i + 1}. ${t['title'] ?? ''}', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: ink)),
-                                  subtitle: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      if (desc.isNotEmpty)
-                                        Text(desc, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11.5, color: muted)),
-                                      const SizedBox(height: 3),
-                                      Text(
-                                        '拯救 ${t['saved_count_text'] ?? t['saved_count'] ?? 0} · 帖子 ${t['post_count_text'] ?? t['post_count'] ?? 0} · 刷出 ${t['seen_count'] ?? 1} 次',
-                                        style: const TextStyle(fontSize: 11, color: AppTheme.fanqieOrange),
-                                      ),
-                                    ],
-                                  ),
-                                );
-                              },
-                            ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          );
-        },
-      ),
-    );
-  }
-
   Future<void> _showDailyBriefingSheet() async {
     final svc = MobileIntelLogService.instance;
     var brief = await svc.generateDailyBriefing(useLlm: false, forceRefresh: false);
@@ -1959,9 +1988,9 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                     const SizedBox(height: 8),
                     Expanded(
                       child: SingleChildScrollView(
-                        child: SelectableText(
-                          (brief['report_md'] ?? '').toString(),
-                          style: TextStyle(fontSize: 12.5, height: 1.6, color: ink),
+                        child: EditorialMarkdownView(
+                          data: (brief['report_md'] ?? '').toString(),
+                          fontSize: 13,
                         ),
                       ),
                     ),
@@ -2000,6 +2029,15 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
         visualDensity: VisualDensity.compact,
         selected: _subTab == 4,
         onSelected: (_) => setState(() => _subTab = 4),
+      ),
+      ChoiceChip(
+        label: const Text('市场情报', style: TextStyle(fontSize: 12)),
+        visualDensity: VisualDensity.compact,
+        selected: _subTab == 5,
+        onSelected: (_) {
+          setState(() => _subTab = 5);
+          if (_intelOverview == null && !_intelLoading) _loadMarketIntel();
+        },
       ),
       ChoiceChip(
         label: Text('拆书报告 (${_bookReports.length})', style: const TextStyle(fontSize: 12)),
@@ -2066,7 +2104,7 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                       onPressed: _importBook,
                       style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8)),
                       icon: const Icon(Icons.upload_file, size: 16),
-                      label: const Text('导入 TXT/MD', style: TextStyle(fontSize: 12)),
+                      label: const Text('导入 TXT/MD/EPUB', style: TextStyle(fontSize: 12)),
                     ),
                   ],
                 ),
@@ -2086,13 +2124,19 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                   child: EditorialUnderlineTabs<int>(
                     items: [
                       (4, '榜单'),
+                      (5, '情报'),
                       (2, '拆书${_bookReports.isNotEmpty ? '(${_bookReports.length})' : ''}'),
                       (3, '风向'),
                       (1, '融书'),
-                      (0, '参考书库 (${_books.length})'),
+                      (0, '书库(${_books.length})'),
                     ],
                     selected: _subTab,
-                    onChanged: (v) => setState(() => _subTab = v),
+                    onChanged: (v) {
+                      setState(() => _subTab = v);
+                      if (v == 5 && _intelOverview == null && !_intelLoading) {
+                        _loadMarketIntel();
+                      }
+                    },
                   ),
                 ),
                 PopupMenuButton<String>(
@@ -2122,7 +2166,7 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                     PopupMenuDivider(),
                     PopupMenuItem(
                       value: 'import_txt',
-                      child: Row(children: [Icon(Icons.upload_file, size: 17), SizedBox(width: 8), Text('导入 TXT/MD 参考书', style: TextStyle(fontSize: 13))]),
+                      child: Row(children: [Icon(Icons.upload_file, size: 17), SizedBox(width: 8), Text('导入 TXT / MD / EPUB', style: TextStyle(fontSize: 13))]),
                     ),
                     PopupMenuItem(
                       value: 'import_json',
@@ -2136,13 +2180,15 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
         Expanded(
           child: _subTab == 4
               ? _buildRankBoardView()
-              : _subTab == 0
-                  ? _buildRagView()
-                  : _subTab == 2
-                      ? _buildBookReportView()
-                      : _subTab == 3
-                          ? _buildWindReportsView()
-                          : _buildFusionView(),
+              : _subTab == 5
+                  ? _buildMarketIntelView()
+                  : _subTab == 0
+                      ? _buildRagView()
+                      : _subTab == 2
+                          ? _buildBookReportView()
+                          : _subTab == 3
+                              ? _buildWindReportsView()
+                              : _buildFusionView(),
         ),
       ],
     );
@@ -2235,8 +2281,10 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
 
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
-        builder: (pageCtx) => StatefulBuilder(
-          builder: (sCtx, setPage) {
+        builder: (pageCtx) => DisposableScope(
+          disposables: [pageSearchCtrl],
+          child: StatefulBuilder(
+            builder: (sCtx, setPage) {
             final surface = AppTheme.surfaceOf(sCtx);
             final canvas = AppTheme.canvasOf(sCtx);
             final border = AppTheme.borderOf(sCtx);
@@ -2406,19 +2454,20 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
             );
           },
         ),
+        ),
       ),
     );
-    pageSearchCtrl.dispose();
   }
 
   Widget _buildPhoneRagLibrary() {
     final surface = AppTheme.surfaceOf(context);
+    final canvas = AppTheme.canvasOf(context);
     final border = AppTheme.borderOf(context);
     final ink = AppTheme.inkOf(context);
     final muted = AppTheme.mutedOf(context);
 
     return Container(
-      color: surface,
+      color: canvas,
       child: Column(
         children: [
           Container(
@@ -2464,19 +2513,18 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                     child: EditorialEmptyState(
                       icon: Icons.library_books_outlined,
                       title: '本地参考书库为空',
-                      message: '导入 TXT / MD 标杆网文，自动切章入库，支持多维检索与全书拆解。',
+                      message: '导入 TXT / MD / EPUB 标杆网文，自动切章入库，支持多维检索与全书拆解。',
                       action: EditorialPillButton(
-                        label: '导入 TXT / MD',
+                        label: '导入 TXT / MD / EPUB',
                         icon: Icons.upload_file_outlined,
                         primary: true,
                         onTap: _importBook,
                       ),
                     ),
                   )
-                : ListView.separated(
-                    padding: const EdgeInsets.only(bottom: 24),
+                : ListView.builder(
+                    padding: const EdgeInsets.fromLTRB(12, 10, 12, 24),
                     itemCount: _books.length,
-                    separatorBuilder: (_, __) => Divider(height: 0.6, thickness: 0.6, indent: 16, color: border),
                     itemBuilder: (ctx, i) {
                       final b = _books[i];
                       final busy = _analyzingBookId == b.id;
@@ -2484,109 +2532,109 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                       final charLbl = b.totalChars >= 10000
                           ? '${(b.totalChars / 10000).toStringAsFixed(1)}万字'
                           : '${b.totalChars}字';
-                      return InkWell(
+                      return EditorialCard(
+                        margin: const EdgeInsets.only(bottom: 9),
+                        padding: const EdgeInsets.all(12),
+                        radius: 10,
                         onTap: () => _openPhoneRagChunksPage(b),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      '《${b.title}》',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w700, color: ink),
-                                    ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    '《${b.title}》',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w700, color: ink),
                                   ),
-                                  const SizedBox(width: 6),
-                                  Text(charLbl, style: TextStyle(fontSize: 11.5, color: muted)),
-                                  const SizedBox(width: 4),
-                                  PopupMenuButton<String>(
-                                    padding: EdgeInsets.zero,
-                                    onSelected: (v) async {
-                                      if (v == 'analyze15') {
-                                        _deepAnalyzeBook(b, all: false);
-                                      } else if (v == 'analyzeAll') {
-                                        _deepAnalyzeBook(b, all: true);
-                                      } else if (v == 'detail') {
-                                        _showRagBookDetailModal(b);
-                                      } else if (v == 'export' && b.id != null) {
+                                ),
+                                const SizedBox(width: 6),
+                                Text(charLbl, style: TextStyle(fontSize: 11.5, color: muted)),
+                                const SizedBox(width: 4),
+                                PopupMenuButton<String>(
+                                  padding: EdgeInsets.zero,
+                                  onSelected: (v) async {
+                                    if (v == 'analyze15') {
+                                      _deepAnalyzeBook(b, all: false);
+                                    } else if (v == 'analyzeAll') {
+                                      _deepAnalyzeBook(b, all: true);
+                                    } else if (v == 'detail') {
+                                      _showRagBookDetailModal(b);
+                                    } else if (v == 'export' && b.id != null) {
+                                      final s = await _db.getSettings();
+                                      final data = await _db.exportRagBookJson(b.id!);
+                                      final path = await _storage.exportRagBookJsonFile(
+                                        data: data,
+                                        title: b.title,
+                                        customDirPath: s.storageDirPath,
+                                      );
+                                      _showSnack('已导出切片至：\n$path');
+                                    } else if (v == 'upload' && b.id != null) {
+                                      try {
                                         final s = await _db.getSettings();
-                                        final data = await _db.exportRagBookJson(b.id!);
-                                        final path = await _storage.exportRagBookJsonFile(
-                                          data: data,
-                                          title: b.title,
-                                          customDirPath: s.storageDirPath,
-                                        );
-                                        _showSnack('已导出切片至：\n$path');
-                                      } else if (v == 'upload' && b.id != null) {
-                                        try {
-                                          final s = await _db.getSettings();
-                                          final url = await ObjectStorageService.instance.uploadSingleRagBook(s, _db, b.id!);
-                                          _showSnack('已上传《${b.title}》切片到对象存储：$url');
-                                        } catch (e) {
-                                          _showSnack('上传失败: $e');
-                                        }
-                                      } else if (v == 'delete' && b.id != null) {
-                                        await _db.deleteRagBook(b.id!);
-                                        if (_selectedBook?.id == b.id) _selectedBook = null;
-                                        await _loadBooks();
+                                        final url = await ObjectStorageService.instance.uploadSingleRagBook(s, _db, b.id!);
+                                        _showSnack('已上传《${b.title}》切片到对象存储：$url');
+                                      } catch (e) {
+                                        _showSnack('上传失败: $e');
                                       }
-                                    },
-                                    itemBuilder: (_) => const [
-                                      PopupMenuItem(value: 'analyze15', child: Text('AI 拆解 15 切片', style: TextStyle(fontSize: 13))),
-                                      PopupMenuItem(value: 'analyzeAll', child: Text('AI 全部拆解', style: TextStyle(fontSize: 13))),
-                                      PopupMenuItem(value: 'detail', child: Text('查看书籍概览', style: TextStyle(fontSize: 13))),
-                                      PopupMenuDivider(),
-                                      PopupMenuItem(value: 'export', child: Text('导出切片 JSON', style: TextStyle(fontSize: 13))),
-                                      PopupMenuItem(value: 'upload', child: Text('上传切片到云端', style: TextStyle(fontSize: 13))),
-                                      PopupMenuDivider(),
-                                      PopupMenuItem(value: 'delete', child: Text('删除参考书', style: TextStyle(fontSize: 13, color: AppTheme.dangerRose))),
+                                    } else if (v == 'delete' && b.id != null) {
+                                      await _db.deleteRagBook(b.id!);
+                                      if (_selectedBook?.id == b.id) _selectedBook = null;
+                                      await _loadBooks();
+                                    }
+                                  },
+                                  itemBuilder: (_) => const [
+                                    PopupMenuItem(value: 'analyze15', child: Text('AI 拆解 15 切片', style: TextStyle(fontSize: 13))),
+                                    PopupMenuItem(value: 'analyzeAll', child: Text('AI 全部拆解', style: TextStyle(fontSize: 13))),
+                                    PopupMenuItem(value: 'detail', child: Text('查看书籍概览', style: TextStyle(fontSize: 13))),
+                                    PopupMenuDivider(),
+                                    PopupMenuItem(value: 'export', child: Text('导出切片 JSON', style: TextStyle(fontSize: 13))),
+                                    PopupMenuItem(value: 'upload', child: Text('上传切片到云端', style: TextStyle(fontSize: 13))),
+                                    PopupMenuDivider(),
+                                    PopupMenuItem(value: 'delete', child: Text('删除参考书', style: TextStyle(fontSize: 13, color: AppTheme.dangerRose))),
+                                  ],
+                                  child: SizedBox(
+                                    width: 28,
+                                    height: 28,
+                                    child: Icon(Icons.more_horiz, size: 18, color: muted),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        '${b.totalChunks} 切片 · 已深拆 ${b.deepAnalyzedChunks} (${(ratio * 100).round()}%)',
+                                        style: TextStyle(fontSize: 11.5, color: muted),
+                                      ),
+                                      const SizedBox(height: 5),
+                                      ClipRRect(
+                                        borderRadius: BorderRadius.circular(2),
+                                        child: LinearProgressIndicator(
+                                          value: ratio,
+                                          minHeight: 2.5,
+                                          backgroundColor: border,
+                                        ),
+                                      ),
                                     ],
-                                    child: SizedBox(
-                                      width: 28,
-                                      height: 28,
-                                      child: Icon(Icons.more_horiz, size: 18, color: muted),
-                                    ),
                                   ),
-                                ],
-                              ),
-                              const SizedBox(height: 6),
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment: CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          '${b.totalChunks} 切片 · 已深拆 ${b.deepAnalyzedChunks} (${(ratio * 100).round()}%)',
-                                          style: TextStyle(fontSize: 11.5, color: muted),
-                                        ),
-                                        const SizedBox(height: 5),
-                                        ClipRRect(
-                                          borderRadius: BorderRadius.circular(2),
-                                          child: LinearProgressIndicator(
-                                            value: ratio,
-                                            minHeight: 2.5,
-                                            backgroundColor: border,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                  const SizedBox(width: 12),
-                                  EditorialPillButton(
-                                    label: busy ? '拆解中' : '浏览切片',
-                                    loading: busy,
-                                    onTap: () => _openPhoneRagChunksPage(b),
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
+                                ),
+                                const SizedBox(width: 12),
+                                EditorialPillButton(
+                                  label: busy ? '拆解中' : '浏览切片',
+                                  loading: busy,
+                                  onTap: () => _openPhoneRagChunksPage(b),
+                                ),
+                              ],
+                            ),
+                          ],
                         ),
                       );
                     },
@@ -2674,7 +2722,7 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                         ),
                         Text(
                           '${b.totalChunks} 切片 · 已拆 ${b.deepAnalyzedChunks} · ${b.totalChars} 字',
-                          style: const TextStyle(fontSize: 11, color: Colors.grey),
+                          style: TextStyle(fontSize: 11, color: AppTheme.mutedOf(context)),
                         ),
                         const SizedBox(height: 6),
                         Wrap(
@@ -2782,7 +2830,7 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
           const SizedBox(height: 8),
           Expanded(
             child: _chunks.isEmpty
-                ? const Center(child: Text('暂无切片数据', style: TextStyle(color: Colors.grey)))
+                ? Center(child: Text('暂无切片数据', style: TextStyle(color: AppTheme.mutedOf(context))))
                 : ListView.separated(
                     itemCount: _chunks.length,
                     separatorBuilder: (_, __) => const SizedBox(height: 8),
@@ -2950,6 +2998,8 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                                       onSelected: (_) {
                                         setState(() {
                                           _boardPlatformTab = sheetPlatform;
+                                          _phoneRankChannel = sheetPlatform;
+                                          _showKeywordBoardBar = false;
                                           _expandedBoardGroupKey = b.groupKey;
                                           _selectedBoardId = b.id;
                                         });
@@ -3030,6 +3080,10 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                                 radius: 11,
                                 onTap: () {
                                   Navigator.pop(sCtx);
+                                  setState(() {
+                                    _phoneRankChannel = rl.platform == 'qidian' ? 'qidian' : 'fanqie';
+                                    _showKeywordBoardBar = false;
+                                  });
                                   _loadRankItems(rl);
                                 },
                                 child: Row(
@@ -3315,10 +3369,10 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                       style: TextStyle(fontSize: 12, height: 1.45, color: ink.withAlpha(220)),
                     ),
                   ],
-                  if (it.statsText.isNotEmpty) ...[
+                  if (RankCrawlerMobileService.cleanRankStatsText(it.statsText, category: it.category).isNotEmpty) ...[
                     const SizedBox(height: 4),
                     Text(
-                      it.statsText,
+                      RankCrawlerMobileService.cleanRankStatsText(it.statsText, category: it.category),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: 11, color: muted),
@@ -3424,7 +3478,12 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
             ? AppTheme.fanqieOrange
             : ink;
 
-    return InkWell(
+    return EditorialCard(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.all(10),
+      radius: 10,
+      backgroundColor: checked ? platColor.withAlpha(18) : surface,
+      borderColor: checked ? platColor.withAlpha(120) : border,
       onTap: () {
         if (_phoneBatchMode) {
           setState(() {
@@ -3438,164 +3497,166 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
         }
         _showRankItemDetailModal(it);
       },
-      child: Container(
-        color: checked ? platColor.withAlpha(14) : surface,
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            if (_phoneBatchMode)
-              Padding(
-                padding: const EdgeInsets.only(right: 6, top: 24),
-                child: SizedBox(
-                  width: 22,
-                  height: 22,
-                  child: Checkbox(
-                    value: checked,
-                    visualDensity: VisualDensity.compact,
-                    onChanged: (v) {
-                      setState(() {
-                        if (v == true) {
-                          _selectedRankItemKeys.add(itemKey);
-                        } else {
-                          _selectedRankItemKeys.remove(itemKey);
-                        }
-                      });
-                    },
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (_phoneBatchMode)
+            Padding(
+              padding: const EdgeInsets.only(right: 6, top: 20),
+              child: SizedBox(
+                width: 22,
+                height: 22,
+                child: Checkbox(
+                  value: checked,
+                  visualDensity: VisualDensity.compact,
+                  onChanged: (v) {
+                    setState(() {
+                      if (v == true) {
+                        _selectedRankItemKeys.add(itemKey);
+                      } else {
+                        _selectedRankItemKeys.remove(itemKey);
+                      }
+                    });
+                  },
+                ),
+              ),
+            ),
+          // 48x66 clean cover with crisp micro rank tag
+          Stack(
+            children: [
+              Container(
+                width: 48,
+                height: 66,
+                decoration: BoxDecoration(
+                  color: canvas,
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: border, width: 0.7),
+                ),
+                clipBehavior: Clip.antiAlias,
+                alignment: Alignment.center,
+                child: it.coverUrl.isNotEmpty
+                    ? Image.network(
+                        it.coverUrl,
+                        fit: BoxFit.cover,
+                        width: 48,
+                        height: 66,
+                        errorBuilder: (_, __, ___) => Text(
+                          it.rankNum.toString().padLeft(2, '0'),
+                          style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: platColor),
+                        ),
+                      )
+                    : Text(
+                        it.rankNum.toString().padLeft(2, '0'),
+                        style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: platColor),
+                      ),
+              ),
+              Positioned(
+                top: 0,
+                left: 0,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 4.5, vertical: 1),
+                  decoration: BoxDecoration(
+                    color: it.rankNum <= 3 ? platColor : const Color(0xCC141413),
+                    borderRadius: const BorderRadius.only(
+                      topLeft: Radius.circular(6),
+                      bottomRight: Radius.circular(6),
+                    ),
+                  ),
+                  child: Text(
+                    '${it.rankNum}',
+                    style: const TextStyle(fontSize: 9.5, fontWeight: FontWeight.w700, color: Colors.white),
                   ),
                 ),
               ),
-            // 56x76 clean cover with crisp micro rank tag
-            Stack(
+            ],
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Container(
-                  width: 56,
-                  height: 76,
-                  decoration: BoxDecoration(
-                    color: canvas,
-                    borderRadius: BorderRadius.circular(6),
-                    border: Border.all(color: border, width: 0.7),
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  alignment: Alignment.center,
-                  child: it.coverUrl.isNotEmpty
-                      ? Image.network(
-                          it.coverUrl,
-                          fit: BoxFit.cover,
-                          width: 56,
-                          height: 76,
-                          errorBuilder: (_, __, ___) => Text(
-                            it.rankNum.toString().padLeft(2, '0'),
-                            style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: platColor),
-                          ),
-                        )
-                      : Text(
-                          it.rankNum.toString().padLeft(2, '0'),
-                          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: platColor),
-                        ),
-                ),
-                Positioned(
-                  top: 0,
-                  left: 0,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-                    decoration: BoxDecoration(
-                      color: it.rankNum <= 3 ? platColor : const Color(0xCC141413),
-                      borderRadius: const BorderRadius.only(
-                        topLeft: Radius.circular(6),
-                        bottomRight: Radius.circular(6),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '《${it.title}》',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: ink, letterSpacing: -0.1),
                       ),
                     ),
-                    child: Text(
-                      '${it.rankNum}',
-                      style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: Colors.white),
-                    ),
+                    if (matchedRep != null) ...[
+                      const SizedBox(width: 4),
+                      const EditorialBadge(label: '已拆', color: AppTheme.emeraldAccent),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 2.5),
+                Builder(
+                  builder: (_) {
+                    final cleanStats = RankCrawlerMobileService.cleanRankStatsText(
+                      it.statsText,
+                      category: it.category,
+                    );
+                    return Text(
+                      [
+                        if (it.author.isNotEmpty) it.author,
+                        if (it.category.isNotEmpty) it.category,
+                        if (cleanStats.isNotEmpty) cleanStats,
+                      ].join(' · '),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11, color: muted),
+                    );
+                  },
+                ),
+                if (it.synopsis.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    it.synopsis.replaceAll('\n', ' '),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11.5, height: 1.4, color: AppTheme.secondaryInkOf(context)),
                   ),
+                ],
+                const SizedBox(height: 7),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: [
+                    EditorialPillButton(
+                      label: busy ? '拆书中…' : (matchedRep != null ? '续拆' : '拆书'),
+                      icon: Icons.auto_awesome,
+                      primary: true,
+                      accentColor: platColor,
+                      loading: busy,
+                      onTap: (_deconstructingItemKey != null || _batchDeconstructing)
+                          ? null
+                          : () => _deconstructMobileRankItem(it),
+                    ),
+                    if (it.bookId.isNotEmpty)
+                      EditorialPillButton(
+                        label: '试读',
+                        onTap: () => _openChapterReader(
+                          platform: it.platform,
+                          bookId: it.bookId,
+                          title: it.title,
+                          author: it.author,
+                          category: it.category,
+                          bookUrl: itUrl,
+                        ),
+                      ),
+                    if (matchedRep != null)
+                      EditorialPillButton(
+                        label: '报告',
+                        onTap: () => _showFullReportModal(matchedRep),
+                      ),
+                  ],
                 ),
               ],
             ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          '《${it.title}》',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w700, color: ink, letterSpacing: -0.1),
-                        ),
-                      ),
-                      if (matchedRep != null) ...[
-                        const SizedBox(width: 5),
-                        const EditorialBadge(label: '已拆', color: AppTheme.emeraldAccent),
-                      ],
-                    ],
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    [
-                      if (it.author.isNotEmpty) it.author,
-                      if (it.category.isNotEmpty) it.category,
-                      if (it.statsText.isNotEmpty) it.statsText,
-                    ].join(' · '),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 11.5, color: muted),
-                  ),
-                  if (it.synopsis.isNotEmpty) ...[
-                    const SizedBox(height: 5),
-                    Text(
-                      it.synopsis.replaceAll('\n', ' '),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 12, height: 1.45, color: AppTheme.secondaryInkOf(context)),
-                    ),
-                  ],
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      EditorialPillButton(
-                        label: busy ? '拆书中…' : (matchedRep != null ? '续拆' : 'AI 拆书'),
-                        icon: Icons.auto_awesome,
-                        primary: true,
-                        accentColor: platColor,
-                        loading: busy,
-                        onTap: (_deconstructingItemKey != null || _batchDeconstructing)
-                            ? null
-                            : () => _deconstructMobileRankItem(it),
-                      ),
-                      if (it.bookId.isNotEmpty) ...[
-                        const SizedBox(width: 6),
-                        EditorialPillButton(
-                          label: '阅读',
-                          onTap: () => _openChapterReader(
-                            platform: it.platform,
-                            bookId: it.bookId,
-                            title: it.title,
-                            author: it.author,
-                            category: it.category,
-                            bookUrl: itUrl,
-                          ),
-                        ),
-                      ],
-                      if (matchedRep != null) ...[
-                        const SizedBox(width: 6),
-                        EditorialPillButton(
-                          label: '报告',
-                          onTap: () => _showFullReportModal(matchedRep),
-                        ),
-                      ],
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -3626,10 +3687,15 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
     }
 
     final query = _rankSearchCtrl.text.trim().toLowerCase();
-    final filteredItems = _rankItems.where((it) {
-      if (query.isEmpty) return true;
-      return '${it.title} ${it.author} ${it.category} ${it.synopsis}'.toLowerCase().contains(query);
-    }).take(_rankTopN).toList();
+    final isPhoneUnsearched = !isWide &&
+        _phoneRankChannel == 'search' &&
+        !(_selectedRankList != null && _selectedRankList!.id == _lastSearchListId);
+    final filteredItems = isPhoneUnsearched
+        ? <MobileRankItem>[]
+        : _rankItems.where((it) {
+            if (query.isEmpty) return true;
+            return '${it.title} ${it.author} ${it.category} ${it.synopsis}'.toLowerCase().contains(query);
+          }).take(_rankTopN).toList();
 
     final allSelected = filteredItems.isNotEmpty &&
         filteredItems.every((it) => _selectedRankItemKeys.contains(_rankItemKey(it)));
@@ -3661,7 +3727,14 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         ChoiceChip(
-                          label: const Text('番茄小说网', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                          label: Text(
+                            '番茄小说网',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: _boardPlatformTab == 'fanqie' ? AppTheme.fanqieOrange : ink,
+                            ),
+                          ),
                           visualDensity: VisualDensity.compact,
                           selected: _boardPlatformTab == 'fanqie',
                           selectedColor: const Color(0xFFFA6725).withAlpha(36),
@@ -3671,7 +3744,14 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                           },
                         ),
                         ChoiceChip(
-                          label: const Text('起点中文网', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                          label: Text(
+                            '起点中文网',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: _boardPlatformTab == 'qidian' ? AppTheme.qidianCrimson : ink,
+                            ),
+                          ),
                           visualDensity: VisualDensity.compact,
                           selected: _boardPlatformTab == 'qidian',
                           selectedColor: const Color(0xFFBF2C24).withAlpha(36),
@@ -3778,7 +3858,14 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                   Row(
                     children: [
                       ChoiceChip(
-                        label: const Text('番茄', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600)),
+                        label: Text(
+                          '番茄',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: _keywordSearchPlatform == 'fanqie' ? AppTheme.fanqieOrange : ink,
+                          ),
+                        ),
                         visualDensity: VisualDensity.compact,
                         selected: _keywordSearchPlatform == 'fanqie',
                         selectedColor: const Color(0xFFFA6725).withAlpha(36),
@@ -3786,7 +3873,14 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                       ),
                       const SizedBox(width: 6),
                       ChoiceChip(
-                        label: const Text('起点', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600)),
+                        label: Text(
+                          '起点',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: _keywordSearchPlatform == 'qidian' ? AppTheme.qidianCrimson : ink,
+                          ),
+                        ),
                         visualDensity: VisualDensity.compact,
                         selected: _keywordSearchPlatform == 'qidian',
                         selectedColor: const Color(0xFFBF2C24).withAlpha(36),
@@ -4012,14 +4106,63 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
       );
     }
 
-    // Small screen (< 840dp): Ultra-clean Qidian/Fanqie style 1-row board bar + flat hairline list
+    // Small screen (< 840dp): 5 dedicated inline channels (番茄 / 起点 / APP14 / 书荒 / 搜榜).
+    // Left vertical board sidebar ONLY appears on 番茄 / 起点 / APP14; 书荒 and 搜榜 render full-width inline.
+    final canvas = AppTheme.canvasOf(context);
+    final card = AppTheme.cardOf(context);
+    final accent = AppTheme.accentOf(context);
+    final isApp14 = _phoneRankChannel == 'fanqie_app';
+    final isDrought = _phoneRankChannel == 'drought';
+    final isSearch = _phoneRankChannel == 'search';
+    final showSidebar = !isDrought && !isSearch;
+    final activeChannelColor = _phoneRankChannel == 'qidian'
+        ? AppTheme.qidianCrimson
+        : (isSearch && _keywordSearchPlatform == 'qidian')
+            ? AppTheme.qidianCrimson
+            : AppTheme.fanqieOrange;
+
+    Widget channelPill({
+      required String id,
+      required String label,
+      required Color color,
+      required VoidCallback onTap,
+    }) {
+      final active = _phoneRankChannel == id;
+      return Padding(
+        padding: const EdgeInsets.only(right: 6),
+        child: GestureDetector(
+          onTap: onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 140),
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4.5),
+            decoration: BoxDecoration(
+              color: active ? color.withAlpha(24) : card,
+              borderRadius: BorderRadius.circular(7),
+              border: Border.all(
+                color: active ? color : border,
+                width: active ? 1.0 : 0.7,
+              ),
+            ),
+            child: Text(
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                color: active ? color : ink,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
     return Container(
-      color: surface,
+      color: canvas,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Container(
-            padding: const EdgeInsets.fromLTRB(14, 7, 10, 7),
+            padding: const EdgeInsets.fromLTRB(10, 6, 8, 6),
             decoration: BoxDecoration(
               color: surface,
               border: Border(bottom: BorderSide(color: border, width: 0.7)),
@@ -4029,95 +4172,137 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
               children: [
                 Row(
                   children: [
-                    // Minimal platform inline switcher (番茄 / 起点)
-                    for (final p in const [('fanqie', '番茄', AppTheme.fanqieOrange), ('qidian', '起点', AppTheme.qidianCrimson)])
-                      GestureDetector(
-                        onTap: () {
-                          if (_boardPlatformTab == p.$1) return;
-                          final first = RankCrawlerMobileService.presetBoards.firstWhere((b) => b.platform == p.$1);
-                          _selectPresetBoard(first, autoFetch: true);
-                        },
-                        child: Padding(
-                          padding: const EdgeInsets.only(right: 10, top: 3, bottom: 3),
-                          child: Text(
-                            p.$2,
-                            style: TextStyle(
-                              fontSize: 13.5,
-                              fontWeight: _boardPlatformTab == p.$1 ? FontWeight.w700 : FontWeight.w500,
-                              color: _boardPlatformTab == p.$1 ? p.$3 : muted,
-                            ),
-                          ),
-                        ),
-                      ),
-                    Container(width: 0.8, height: 13, color: border),
-                    const SizedBox(width: 10),
                     Expanded(
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(6),
-                        onTap: _showPhoneBoardPickerSheet,
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          children: [
+                            channelPill(
+                              id: 'fanqie',
+                              label: '番茄',
+                              color: AppTheme.fanqieOrange,
+                              onTap: () {
+                                setState(() {
+                                  _phoneRankChannel = 'fanqie';
+                                  _showKeywordBoardBar = false;
+                                });
+                                if (_boardPlatformTab != 'fanqie') {
+                                  final first = RankCrawlerMobileService.presetBoards
+                                      .firstWhere((b) => b.platform == 'fanqie');
+                                  _selectPresetBoard(first, autoFetch: true);
+                                }
+                              },
+                            ),
+                            channelPill(
+                              id: 'qidian',
+                              label: '起点',
+                              color: AppTheme.qidianCrimson,
+                              onTap: () {
+                                setState(() {
+                                  _phoneRankChannel = 'qidian';
+                                  _showKeywordBoardBar = false;
+                                });
+                                if (_boardPlatformTab != 'qidian') {
+                                  final first = RankCrawlerMobileService.presetBoards
+                                      .firstWhere((b) => b.platform == 'qidian');
+                                  _selectPresetBoard(first, autoFetch: true);
+                                }
+                              },
+                            ),
+                            channelPill(
+                              id: 'fanqie_app',
+                              label: 'APP14',
+                              color: AppTheme.fanqieOrange,
+                              onTap: () {
+                                final switching = _phoneRankChannel != 'fanqie_app';
+                                setState(() {
+                                  _phoneRankChannel = 'fanqie_app';
+                                  _showKeywordBoardBar = false;
+                                });
+                                if (switching) {
+                                  _fetchFanqieAppBoardInline();
+                                }
+                              },
+                            ),
+                            channelPill(
+                              id: 'drought',
+                              label: '书荒',
+                              color: accent,
+                              onTap: () {
+                                setState(() {
+                                  _phoneRankChannel = 'drought';
+                                  _showKeywordBoardBar = false;
+                                  _phoneRankSearchOpen = false;
+                                });
+                                _loadDroughtInline(fetchFresh: false);
+                              },
+                            ),
+                            channelPill(
+                              id: 'search',
+                              label: '搜榜',
+                              color: accent,
+                              onTap: () {
+                                setState(() {
+                                  _phoneRankChannel = 'search';
+                                  _showKeywordBoardBar = true;
+                                  _phoneRankSearchOpen = false;
+                                  _keywordSearchPlatform = _boardPlatformTab == 'qidian' ? 'qidian' : 'fanqie';
+                                });
+                              },
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    if (!isDrought && !isSearch)
+                      InkWell(
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: () => setState(() {
+                          _phoneRankSearchOpen = !_phoneRankSearchOpen;
+                          if (!_phoneRankSearchOpen && _rankSearchCtrl.text.isNotEmpty) {
+                            _rankSearchCtrl.clear();
+                          }
+                        }),
                         child: Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 4),
-                          child: Row(
-                            children: [
-                              Flexible(
-                                child: Text(
-                                  _selectedRankList?.sourceName.isNotEmpty == true ? _selectedRankList!.sourceName : activePreset.shortName,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: ink),
-                                ),
-                              ),
-                              const SizedBox(width: 2),
-                              Icon(Icons.keyboard_arrow_down_rounded, size: 16, color: muted),
-                            ],
+                          padding: const EdgeInsets.all(5),
+                          child: Icon(
+                            _phoneRankSearchOpen ? Icons.search_off_rounded : Icons.search_rounded,
+                            size: 17.5,
+                            color: _phoneRankSearchOpen ? activeChannelColor : muted,
                           ),
                         ),
                       ),
-                    ),
                     InkWell(
                       borderRadius: BorderRadius.circular(8),
-                      onTap: () => setState(() {
-                        _phoneRankSearchOpen = !_phoneRankSearchOpen;
-                        if (!_phoneRankSearchOpen && _rankSearchCtrl.text.isNotEmpty) {
-                          _rankSearchCtrl.clear();
-                        }
-                      }),
+                      onTap: (_fetchingBoard || _droughtLoading)
+                          ? null
+                          : () {
+                              if (isDrought) {
+                                _loadDroughtInline(fetchFresh: true);
+                              } else if (isApp14) {
+                                _fetchFanqieAppBoardInline();
+                              } else if (isSearch) {
+                                _searchKeywordBoard();
+                              } else {
+                                _scanSelectedBoard();
+                              }
+                            },
                       child: Padding(
-                        padding: const EdgeInsets.all(6),
-                        child: Icon(
-                          _phoneRankSearchOpen ? Icons.search_off_rounded : Icons.search_rounded,
-                          size: 18,
-                          color: _phoneRankSearchOpen ? accentColor : muted,
-                        ),
-                      ),
-                    ),
-                    InkWell(
-                      borderRadius: BorderRadius.circular(8),
-                      onTap: _fetchingBoard ? null : _scanSelectedBoard,
-                      child: Padding(
-                        padding: const EdgeInsets.all(6),
-                        child: _fetchingBoard
+                        padding: const EdgeInsets.all(5),
+                        child: (_fetchingBoard || _droughtLoading)
                             ? SizedBox(
-                                width: 15,
-                                height: 15,
-                                child: CircularProgressIndicator(strokeWidth: 2, color: accentColor),
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(strokeWidth: 2, color: activeChannelColor),
                               )
-                            : Icon(Icons.refresh_rounded, size: 18, color: accentColor),
+                            : Icon(Icons.refresh_rounded, size: 17.5, color: activeChannelColor),
                       ),
                     ),
                     PopupMenuButton<String>(
                       padding: EdgeInsets.zero,
                       onSelected: (v) {
-                        if (v == 'search_board') {
-                          setState(() {
-                            _showKeywordBoardBar = !_showKeywordBoardBar;
-                            if (_showKeywordBoardBar) {
-                              _keywordSearchPlatform = _boardPlatformTab == 'qidian' ? 'qidian' : 'fanqie';
-                            }
-                          });
-                        }
-                        if (v == 'fanqie_app') _showFanqieAppBoardsSheet();
-                        if (v == 'drought_square') _showDroughtSquareSheet();
+                        if (v == 'board_picker') _showPhoneBoardPickerSheet();
                         if (v == 'daily_briefing') _showDailyBriefingSheet();
                         if (v == 'history') _showPhoneHistorySheet();
                         if (v == 'wind') _generateMobileWindReport();
@@ -4132,23 +4317,8 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                         }
                       },
                       itemBuilder: (_) => [
-                        PopupMenuItem(
-                          value: 'fanqie_app',
-                          child: const Text('番茄APP 14 榜（极速直连）', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-                        ),
-                        PopupMenuItem(
-                          value: 'drought_square',
-                          child: const Text('番茄书荒广场（读者求书风向）', style: TextStyle(fontSize: 13)),
-                        ),
-                        PopupMenuItem(
-                          value: 'daily_briefing',
-                          child: const Text('今日主编晨报 / 蓝海速览', style: TextStyle(fontSize: 13)),
-                        ),
-                        const PopupMenuDivider(),
-                        PopupMenuItem(
-                          value: 'search_board',
-                          child: Text(_showKeywordBoardBar ? '收起关键词搜榜' : '搜索题材榜单（起点/番茄）', style: const TextStyle(fontSize: 13)),
-                        ),
+                        const PopupMenuItem(value: 'board_picker', child: Text('按分组选官方榜…', style: TextStyle(fontSize: 13))),
+                        const PopupMenuItem(value: 'daily_briefing', child: Text('今日主编晨报 / 蓝海速览', style: TextStyle(fontSize: 13))),
                         PopupMenuItem(value: 'history', child: Text('历史榜单（${_rankLists.length} 份）', style: const TextStyle(fontSize: 13))),
                         PopupMenuItem(
                           value: 'batch',
@@ -4166,14 +4336,97 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                         PopupMenuItem(value: 'ch20', child: Text('拆书范围：前 20 章${_deconstructChapters == 20 ? ' ✓' : ''}', style: const TextStyle(fontSize: 13))),
                       ],
                       child: SizedBox(
-                        width: 28,
-                        height: 28,
+                        width: 26,
+                        height: 26,
                         child: Icon(Icons.tune_rounded, size: 17, color: muted),
                       ),
                     ),
                   ],
                 ),
-                if (_showKeywordBoardBar) ...[
+                // Inline APP14 filter strip (Gender + Category — no BottomSheet)
+                if (isApp14) ...[
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(2),
+                        decoration: BoxDecoration(
+                          color: canvas,
+                          borderRadius: BorderRadius.circular(7),
+                          border: Border.all(color: border, width: 0.7),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            for (final g in const [('1', '男频'), ('0', '女频')])
+                              GestureDetector(
+                                onTap: () {
+                                  if (_fqAppGender == g.$1) return;
+                                  _fetchFanqieAppBoardInline(gender: g.$1);
+                                },
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+                                  decoration: BoxDecoration(
+                                    color: _fqAppGender == g.$1 ? ink : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(5),
+                                  ),
+                                  child: Text(
+                                    g.$2,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: _fqAppGender == g.$1 ? FontWeight.w700 : FontWeight.w500,
+                                      color: _fqAppGender == g.$1 ? AppTheme.onAccentOf(context) : muted,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: MobileIntelLogService.fanqieAppCategories.map((c) {
+                              final active = _fqAppCat == c['id'];
+                              return Padding(
+                                padding: const EdgeInsets.only(right: 5),
+                                child: GestureDetector(
+                                  onTap: () {
+                                    if (active) return;
+                                    _fetchFanqieAppBoardInline(catId: c['id']!);
+                                  },
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 4),
+                                    decoration: BoxDecoration(
+                                      color: active ? AppTheme.fanqieOrange.withAlpha(24) : canvas,
+                                      borderRadius: BorderRadius.circular(7),
+                                      border: Border.all(
+                                        color: active ? AppTheme.fanqieOrange : border,
+                                        width: active ? 1.0 : 0.7,
+                                      ),
+                                    ),
+                                    child: Text(
+                                      c['name']!,
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                                        color: active ? AppTheme.fanqieOrange : ink,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              );
+                            }).toList(),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+                // Inline Keyword Search Bar (only in 搜榜 channel, high contrast, zero sidebar)
+                if (isSearch) ...[
                   const SizedBox(height: 6),
                   Row(
                     children: [
@@ -4183,63 +4436,75 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                       ])
                         Padding(
                           padding: const EdgeInsets.only(right: 6),
-                          child: ChoiceChip(
-                            label: Text(p.$2, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600)),
-                            visualDensity: VisualDensity.compact,
-                            selected: _keywordSearchPlatform == p.$1,
-                            selectedColor: p.$3.withAlpha(36),
-                            onSelected: (_) => setState(() => _keywordSearchPlatform = p.$1),
+                          child: GestureDetector(
+                            onTap: () => setState(() => _keywordSearchPlatform = p.$1),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6.5),
+                              decoration: BoxDecoration(
+                                color: _keywordSearchPlatform == p.$1 ? p.$3.withAlpha(24) : canvas,
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(
+                                  color: _keywordSearchPlatform == p.$1 ? p.$3 : border,
+                                  width: _keywordSearchPlatform == p.$1 ? 1.1 : 0.7,
+                                ),
+                              ),
+                              child: Text(
+                                p.$2,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: _keywordSearchPlatform == p.$1 ? FontWeight.w700 : FontWeight.w500,
+                                  color: _keywordSearchPlatform == p.$1 ? p.$3 : ink,
+                                ),
+                              ),
+                            ),
                           ),
                         ),
                       Expanded(
                         child: Container(
                           height: 34,
                           decoration: BoxDecoration(
-                            color: AppTheme.cardOf(context),
-                            borderRadius: BorderRadius.circular(999),
+                            color: canvas,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: border, width: 0.7),
                           ),
                           child: TextField(
                             controller: _keywordBoardCtrl,
                             onSubmitted: (_) => _searchKeywordBoard(),
                             style: TextStyle(fontSize: 12.5, color: ink),
                             decoration: InputDecoration(
-                              hintText: '搜题材关键词…',
+                              hintText: '输入书名、题材或脑洞关键词…',
                               hintStyle: TextStyle(fontSize: 12, color: muted),
                               border: InputBorder.none,
                               enabledBorder: InputBorder.none,
                               focusedBorder: InputBorder.none,
                               filled: false,
-                              contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                              contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
                             ),
                           ),
                         ),
                       ),
                       const SizedBox(width: 6),
-                      InkWell(
-                        borderRadius: BorderRadius.circular(999),
+                      EditorialPillButton(
+                        label: '搜榜',
+                        primary: true,
+                        accentColor: _keywordSearchPlatform == 'qidian'
+                            ? AppTheme.qidianCrimson
+                            : AppTheme.fanqieOrange,
+                        loading: _fetchingBoard,
                         onTap: _fetchingBoard ? null : () => _searchKeywordBoard(),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                          decoration: BoxDecoration(
-                            color: _keywordSearchPlatform == 'qidian'
-                                ? AppTheme.qidianCrimson
-                                : AppTheme.fanqieOrange,
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                          child: const Text('搜榜', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Colors.white)),
-                        ),
                       ),
                     ],
                   ),
                 ],
-                if (_phoneRankSearchOpen) ...[
+                if (_phoneRankSearchOpen && !isDrought && !isSearch) ...[
                   const SizedBox(height: 6),
                   Container(
                     height: 34,
                     margin: const EdgeInsets.only(right: 4),
                     decoration: BoxDecoration(
-                      color: AppTheme.cardOf(context),
-                      borderRadius: BorderRadius.circular(999),
+                      color: canvas,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: border, width: 0.7),
                     ),
                     child: TextField(
                       controller: _rankSearchCtrl,
@@ -4247,7 +4512,7 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                       onChanged: (_) => setState(() {}),
                       style: TextStyle(fontSize: 12.5, color: ink),
                       decoration: InputDecoration(
-                        hintText: '搜索当前榜书名或作者…',
+                        hintText: '筛当前榜书名或作者…',
                         hintStyle: TextStyle(fontSize: 12, color: muted),
                         prefixIcon: Icon(Icons.search, size: 15, color: muted),
                         suffixIcon: query.isNotEmpty
@@ -4279,30 +4544,217 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
               child: Text(_rankError, style: const TextStyle(fontSize: 12, color: AppTheme.dangerRose, height: 1.4)),
             ),
           Expanded(
-            child: filteredItems.isEmpty
-                ? Center(
-                    child: EditorialEmptyState(
-                      icon: Icons.radar_rounded,
-                      title: _fetchingBoard ? '正在高速扫榜…' : '暂无榜单数据',
-                      message: _fetchingBoard
-                          ? '正在抓取《${activePreset.name}》，请稍候…'
-                          : '点击上方榜单名切换分类，或点右上角刷新开始扫榜。',
-                      action: _fetchingBoard
-                          ? null
-                          : EditorialPillButton(
-                              label: '立即扫榜',
-                              icon: Icons.refresh_rounded,
-                              primary: true,
-                              accentColor: accentColor,
-                              onTap: _scanSelectedBoard,
+            child: isDrought
+                ? _buildPhoneInlineDroughtView()
+                : Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      // Collapsible left vertical rank sidebar (ONLY for 番茄 / 起点 / APP14)
+                      if (showSidebar && !_phoneRankSidebarCollapsed) ...[
+                        Container(
+                          width: 74,
+                          color: surface,
+                          child: Column(
+                            children: [
+                              Expanded(
+                                child: isApp14
+                                    ? ListView.builder(
+                                        padding: const EdgeInsets.symmetric(vertical: 4),
+                                        itemCount: MobileIntelLogService.fanqieAppBoards.length,
+                                        itemBuilder: (_, idx) {
+                                          final b = MobileIntelLogService.fanqieAppBoards[idx];
+                                          final algo = b['algo_type'].toString();
+                                          final bName = b['name'].toString();
+                                          final active = _fqAppAlgo == algo;
+                                          return InkWell(
+                                            onTap: () => _fetchFanqieAppBoardInline(algoType: algo),
+                                            child: Container(
+                                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+                                              decoration: BoxDecoration(
+                                                color: active ? canvas : surface,
+                                                border: Border(
+                                                  left: BorderSide(
+                                                    color: active ? AppTheme.fanqieOrange : Colors.transparent,
+                                                    width: 2.5,
+                                                  ),
+                                                ),
+                                              ),
+                                              child: Text(
+                                                bName,
+                                                maxLines: 2,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  fontSize: 11.5,
+                                                  height: 1.25,
+                                                  fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                                                  color: active ? AppTheme.fanqieOrange : muted,
+                                                ),
+                                              ),
+                                            ),
+                                          );
+                                        },
+                                      )
+                                    : ListView.builder(
+                                        padding: const EdgeInsets.fromLTRB(0, 4, 0, 28),
+                                        itemCount: platformBoards.length,
+                                        itemBuilder: (_, idx) {
+                                          final b = platformBoards[idx];
+                                          final active = b.id == _selectedBoardId;
+                                          final showGroupHeader = idx == 0 || platformBoards[idx - 1].groupKey != b.groupKey;
+                                          return Column(
+                                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                                            children: [
+                                              if (showGroupHeader)
+                                                Container(
+                                                  margin: EdgeInsets.only(top: idx == 0 ? 2 : 8, bottom: 2),
+                                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3.5),
+                                                  decoration: BoxDecoration(
+                                                    color: canvas,
+                                                    border: Border(
+                                                      top: idx == 0 ? BorderSide.none : BorderSide(color: border, width: 0.5),
+                                                      bottom: BorderSide(color: border, width: 0.5),
+                                                    ),
+                                                  ),
+                                                  child: Text(
+                                                    b.groupLabel,
+                                                    maxLines: 1,
+                                                    overflow: TextOverflow.ellipsis,
+                                                    style: TextStyle(
+                                                      fontSize: 9.5,
+                                                      fontWeight: FontWeight.w700,
+                                                      color: accentColor,
+                                                    ),
+                                                  ),
+                                                ),
+                                              InkWell(
+                                                onTap: () => _selectPresetBoard(b, autoFetch: true),
+                                                child: Container(
+                                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 9),
+                                                  decoration: BoxDecoration(
+                                                    color: active ? canvas : surface,
+                                                    border: Border(
+                                                      left: BorderSide(
+                                                        color: active ? accentColor : Colors.transparent,
+                                                        width: 2.5,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  child: Text(
+                                                    b.shortName,
+                                                    maxLines: 2,
+                                                    overflow: TextOverflow.ellipsis,
+                                                    style: TextStyle(
+                                                      fontSize: 11.5,
+                                                      height: 1.25,
+                                                      fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                                                      color: active ? accentColor : muted,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          );
+                                        },
+                                      ),
+                              ),
+                              Divider(height: 0.7, color: border),
+                              InkWell(
+                                onTap: () => setState(() => _phoneRankSidebarCollapsed = true),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(vertical: 8),
+                                  child: Row(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    children: [
+                                      Icon(Icons.keyboard_double_arrow_left_rounded, size: 14, color: muted),
+                                      const SizedBox(width: 2),
+                                      Text('收起', style: TextStyle(fontSize: 11, color: muted)),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        VerticalDivider(width: 0.7, thickness: 0.7, color: border),
+                      ],
+                      // Right (or full-width on 搜榜) book list pane
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            if (showSidebar && _phoneRankSidebarCollapsed)
+                              Container(
+                                color: surface,
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                child: Row(
+                                  children: [
+                                    InkWell(
+                                      borderRadius: BorderRadius.circular(6),
+                                      onTap: () => setState(() => _phoneRankSidebarCollapsed = false),
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                                        decoration: BoxDecoration(
+                                          color: card,
+                                          borderRadius: BorderRadius.circular(6),
+                                          border: Border.all(color: border, width: 0.7),
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Text('展开榜单', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: ink)),
+                                            Icon(Icons.chevron_right_rounded, size: 14, color: muted),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        _selectedRankList?.sourceName.isNotEmpty == true
+                                            ? _selectedRankList!.sourceName
+                                            : activePreset.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: ink),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            Expanded(
+                              child: filteredItems.isEmpty
+                                  ? Center(
+                                      child: EditorialEmptyState(
+                                        icon: isSearch ? Icons.search_rounded : Icons.radar_rounded,
+                                        title: _fetchingBoard
+                                            ? '正在高速拉取…'
+                                            : (isSearch ? '输入关键词开始搜榜' : '暂无榜单数据'),
+                                        message: _fetchingBoard
+                                            ? '正在抓取最新书单，请稍候…'
+                                            : (isSearch
+                                                ? '在上方输入书名、题材或脑洞关键词，即可实时搜索番茄/起点全站书单。'
+                                                : '点左侧任意榜单自动拉取，或点右上角刷新开始扫榜。'),
+                                        action: _fetchingBoard || isSearch
+                                            ? null
+                                            : EditorialPillButton(
+                                                label: '立即扫榜',
+                                                icon: Icons.refresh_rounded,
+                                                primary: true,
+                                                accentColor: activeChannelColor,
+                                                onTap: isApp14 ? () => _fetchFanqieAppBoardInline() : _scanSelectedBoard,
+                                              ),
+                                      ),
+                                    )
+                                  : ListView.builder(
+                                      padding: EdgeInsets.fromLTRB(showSidebar ? 9 : 12, 8, showSidebar ? 9 : 12, 20),
+                                      itemCount: filteredItems.length,
+                                      itemBuilder: (_, i) => _buildRankBookCard(filteredItems[i], reportByTitle),
+                                    ),
                             ),
-                    ),
-                  )
-                : ListView.separated(
-                    padding: const EdgeInsets.only(bottom: 24),
-                    itemCount: filteredItems.length,
-                    separatorBuilder: (_, __) => Divider(height: 0.6, thickness: 0.6, indent: 82, color: border),
-                    itemBuilder: (_, i) => _buildRankBookCard(filteredItems[i], reportByTitle),
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
           ),
           if (_phoneBatchMode && filteredItems.isNotEmpty)
@@ -4349,6 +4801,1129 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
     );
   }
 
+  Future<void> _fetchFanqieAppBoardInline({String? algoType, String? gender, String? catId}) async {
+    final nextAlgo = algoType ?? _fqAppAlgo;
+    final nextGender = gender ?? _fqAppGender;
+    final nextCat = catId ?? _fqAppCat;
+    final b = MobileIntelLogService.fanqieAppBoards.firstWhere(
+      (e) => e['algo_type'].toString() == nextAlgo,
+      orElse: () => MobileIntelLogService.fanqieAppBoards.first,
+    );
+    final bName = b['name'].toString();
+    final catName = MobileIntelLogService.fanqieAppCategories
+        .firstWhere((c) => c['id'] == nextCat, orElse: () => {'name': '全部'})['name']!;
+    final u = MobileIntelLogService.buildFanqieAppRankUrl(
+      algoType: nextAlgo,
+      categoryId: nextCat,
+      cellGender: nextGender,
+      limit: (b['limit'] as num?)?.toInt() ?? 30,
+    );
+    final fullTitle = '番茄APP·${nextGender == '1' ? '男频' : '女频'}$bName${catName == '全部' ? '' : '·$catName'}';
+    setState(() {
+      _fqAppAlgo = nextAlgo;
+      _fqAppGender = nextGender;
+      _fqAppCat = nextCat;
+      _boardPlatformTab = 'fanqie';
+      _fetchingBoard = true;
+      _rankError = '';
+    });
+    try {
+      final preset = PresetRankBoard(
+        id: 'fqapp_${nextAlgo}_${nextGender}_$nextCat',
+        platform: 'fanqie',
+        groupKey: 'fq_app',
+        groupLabel: '番茄APP榜单',
+        name: fullTitle,
+        shortName: bName,
+        path: '/app/$nextAlgo',
+        fullUrl: u,
+      );
+      final lid = await _crawler.fetchAndSaveBoard(preset, _db, topN: 30);
+      await _loadBooks();
+      final matched = _rankLists.where((r) => r.id == lid).firstOrNull;
+      if (matched != null) await _loadRankItems(matched);
+      if (mounted) _showSnack('已加载 $fullTitle（${_rankItems.length} 本）');
+    } catch (e) {
+      if (mounted) setState(() => _rankError = e.toString().replaceFirst('Exception: ', ''));
+    } finally {
+      if (mounted) setState(() => _fetchingBoard = false);
+    }
+  }
+
+  Future<void> _loadDroughtInline({bool fetchFresh = false}) async {
+    if (_droughtLoading) return;
+    setState(() => _droughtLoading = true);
+    try {
+      final svc = MobileIntelLogService.instance;
+      Map<String, dynamic>? fetchRes;
+      if (fetchFresh) {
+        fetchRes = await svc.fetchAndRecordDroughtSquare();
+      }
+      final res = await svc.listDroughtTopics(sortBy: _droughtSortBy, limit: 100);
+      if (!mounted) return;
+      final list = ((res['topics'] as List?) ?? const []).cast<Map<String, dynamic>>();
+      final totalCnt = (res['total'] as num?)?.toInt() ?? list.length;
+      setState(() {
+        _intelDroughtTopics = list;
+        _droughtTotalCount = totalCnt;
+      });
+      if (fetchFresh) {
+        final fCnt = (fetchRes?['fetched_count'] as num?)?.toInt() ?? 0;
+        final newCnt = (fetchRes?['new_count'] as num?)?.toInt() ?? 0;
+        _showSnack('书荒已采集 $fCnt 条（新增 $newCnt 条 · 累计收录 $totalCnt 条）');
+      }
+    } catch (e) {
+      if (mounted) _showSnack('加载书荒广场失败: $e');
+    } finally {
+      if (mounted) setState(() => _droughtLoading = false);
+    }
+  }
+
+  Future<void> _showDroughtTopicDetailPage(Map<String, dynamic> topic) async {
+    final tid = (topic['topic_id'] ?? '').toString().trim();
+    final title = (topic['title'] ?? '').toString().trim();
+    final desc = (topic['description'] ?? '').toString().trim();
+    final topicUrl = (topic['topic_url'] ?? '').toString().trim();
+    final extra = topic['extra_metrics'] is Map
+        ? Map<String, dynamic>.from(topic['extra_metrics'] as Map)
+        : <String, dynamic>{};
+
+    // Load full history points from SQLite for trend chart
+    List<Map<String, dynamic>> historyPoints = ((topic['recent_history'] as List?) ?? const [])
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
+    if (tid.isNotEmpty) {
+      try {
+        final db = await MobileIntelLogService.instance.readyDb();
+        final hRows = await db.query(
+          'fanqie_drought_topic_history',
+          where: 'topic_id = ?',
+          whereArgs: [tid],
+          orderBy: 'id DESC',
+          limit: 30,
+        );
+        if (hRows.isNotEmpty) {
+          historyPoints = hRows.reversed.map((e) => Map<String, dynamic>.from(e)).toList();
+        }
+      } catch (_) {}
+    }
+    if (!mounted) return;
+
+    String pitchMd = '';
+    bool pitching = false;
+    String pitchError = '';
+
+    String fmtCompact(int n) {
+      if (n >= 10000) return '${(n / 10000).toStringAsFixed(1)}万';
+      return '$n';
+    }
+
+    final savedText = (topic['saved_count_text'] ?? '').toString().isNotEmpty
+        ? topic['saved_count_text'].toString()
+        : fmtCompact((topic['saved_count'] as num?)?.toInt() ?? 0);
+    final postText = (topic['post_count_text'] ?? '').toString().isNotEmpty
+        ? topic['post_count_text'].toString()
+        : fmtCompact((topic['post_count'] as num?)?.toInt() ?? 0);
+    final savePerPost = (topic['save_per_post'] as num?)?.toDouble() ?? 0.0;
+    final salvation7d = (topic['salvation_count_7d'] as num?)?.toInt() ?? (extra['salvation_count_7d'] as num?)?.toInt() ?? 0;
+    final pv1d = (topic['show_pv_1d'] as num?)?.toInt() ?? (extra['show_pv_1d'] as num?)?.toInt() ?? 0;
+    final pv7d = (topic['show_pv_7d'] as num?)?.toInt() ?? (extra['show_pv_7d'] as num?)?.toInt() ?? 0;
+    final pvWow = (topic['pv_week_wow_ratio'] as num?)?.toDouble() ?? (extra['pv_week_wow_ratio'] as num?)?.toDouble() ?? 0.0;
+    final pvAccel = (topic['pv_daily_accel'] as num?)?.toDouble() ?? (extra['pv_daily_accel'] as num?)?.toDouble() ?? 0.0;
+    final retain1d = (topic['retain_1day_pct'] as num?)?.toDouble() ?? (extra['retain_1day_pct'] as num?)?.toDouble() ?? 0.0;
+    final withBookRatio = (topic['with_book_ratio_pct'] as num?)?.toDouble() ?? (extra['with_book_ratio_pct'] as num?)?.toDouble() ?? 0.0;
+    final trendLabel = (topic['trend_label'] ?? '稳定长青').toString();
+    final trendStage = (topic['trend_stage'] ?? 'steady').toString();
+    final gender = (topic['topic_gender'] ?? extra['topic_gender'] ?? '').toString().trim();
+    final tags = ((topic['server_topic_tags'] ?? extra['server_topic_tags']) as List? ?? const [])
+        .map((e) => e.toString().trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+    final sampleBooks = ((extra['sample_books']) as List? ?? const [])
+        .map((e) => e.toString().trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+    final savedDelta = (topic['saved_delta'] as num?)?.toInt() ?? 0;
+    final postDelta = (topic['post_delta'] as num?)?.toInt() ?? 0;
+    final seenCnt = (topic['seen_count'] as num?)?.toInt() ?? 1;
+    final firstSeen = (topic['first_seen_at'] ?? '').toString();
+    final lastSeen = (topic['last_seen_at'] ?? '').toString();
+
+    final trendColor = switch (trendStage) {
+      'exploding' => AppTheme.dangerRose,
+      'rising' => AppTheme.fanqieOrange,
+      'cooling' => AppTheme.mutedOf(context),
+      _ => AppTheme.emeraldAccent,
+    };
+
+    void searchKeyword(BuildContext closeCtx, String kw) {
+      Navigator.pop(closeCtx);
+      final cleanKw = kw.replaceAll(RegExp(r'[！!？?，,。.：:【】\[\]()（）《》]'), ' ').trim();
+      _keywordBoardCtrl.text = cleanKw.length > 12 ? cleanKw.substring(0, 12) : cleanKw;
+      setState(() {
+        _subTab = 4;
+        _phoneRankChannel = 'search';
+        _showKeywordBoardBar = true;
+        _keywordSearchPlatform = 'fanqie';
+      });
+      _searchKeywordBoard();
+    }
+
+    await presentAdaptiveDetail(
+      context: context,
+      title: '书荒话题深度洞察',
+      subtitle: '$trendLabel${gender.isNotEmpty ? ' · $gender' : ''} · 刷出 $seenCnt 次',
+      maxDialogWidth: 720,
+      maxDialogHeight: 760,
+      bodyBuilder: (ctx, _) => StatefulBuilder(
+        builder: (sCtx, setBody) {
+          final ink = AppTheme.inkOf(sCtx);
+          final secondary = AppTheme.secondaryInkOf(sCtx);
+          final muted = AppTheme.mutedOf(sCtx);
+          final border = AppTheme.borderOf(sCtx);
+          final canvas = AppTheme.canvasOf(sCtx);
+          final accent = AppTheme.accentOf(sCtx);
+
+          Future<void> runPitch() async {
+            if (pitching) return;
+            setBody(() {
+              pitching = true;
+              pitchError = '';
+            });
+            try {
+              final settings = await _db.getSettings();
+              final res = await LlmClientService.instance.chatCompletion(
+                settings,
+                [
+                  {'role': 'system', 'content': '你是番茄与起点资深签约主编，擅长将读者书荒需求直接转化为可落地的高留存网文立项方案。'},
+                  {
+                    'role': 'user',
+                    'content':
+                        '请围绕以下读者书荒诉求输出完整的开书立项包（3个备选爆款书名 + 核心卖点与金手指 + 黄金三章剧情钩子 + 毒点避坑清单）：\n标题：$title\n详情：$desc\n热度：拯救 $savedText · 帖子 $postText · 饥渴比 ${savePerPost.toStringAsFixed(1)} · 趋势 $trendLabel${tags.isNotEmpty ? '\n标签：${tags.join('、')}' : ''}${sampleBooks.isNotEmpty ? '\n读者提及样书：${sampleBooks.join('、')}' : ''}',
+                  },
+                ],
+                tier: 'architect',
+                temperature: 0.65,
+              );
+              if (sCtx.mounted) {
+                setBody(() {
+                  pitchMd = res;
+                  pitching = false;
+                });
+              }
+            } catch (e) {
+              if (sCtx.mounted) {
+                setBody(() {
+                  pitchError = e.toString().replaceFirst('Exception: ', '');
+                  pitching = false;
+                });
+              }
+            }
+          }
+
+          final metrics = <(String, String, String?)>[
+            ('拯救人数', savedText, savedDelta > 0 ? '+${fmtCompact(savedDelta)}' : null),
+            ('求书帖子', postText, postDelta > 0 ? '+$postDelta' : null),
+            ('饥渴比', savePerPost > 0 ? '${savePerPost.toStringAsFixed(1)} 人/帖' : '-', '越高越缺粮'),
+            ('7日拯救', salvation7d > 0 ? fmtCompact(salvation7d) : '-', null),
+            ('1日曝光PV', pv1d > 0 ? fmtCompact(pv1d) : '-', pvAccel > 0 ? '日速 ${pvAccel}x' : null),
+            ('7日曝光PV', pv7d > 0 ? fmtCompact(pv7d) : '-', pvWow > 0 ? '周环比 ${pvWow}x' : null),
+            ('次日留存', retain1d > 0 ? '${retain1d.toStringAsFixed(1)}%' : '-', null),
+            ('带书帖占比', withBookRatio > 0 ? '${withBookRatio.toStringAsFixed(1)}%' : '-', null),
+          ];
+
+          final maxHeat = historyPoints.fold<double>(
+            1.0,
+            (prev, e) {
+              final v = (e['heat_score'] as num?)?.toDouble() ?? 0.0;
+              return v > prev ? v : prev;
+            },
+          );
+
+          return Container(
+            color: canvas,
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(12, 12, 12, 24),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  // 1. Topic Header & Tags
+                  EditorialCard(
+                    margin: const EdgeInsets.only(bottom: 10),
+                    padding: const EdgeInsets.all(13),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            EditorialBadge(label: trendLabel, color: trendColor, filled: trendStage == 'exploding'),
+                            if (gender.isNotEmpty) EditorialBadge(label: gender, color: accent),
+                            for (final tg in tags.take(6)) EditorialBadge(label: '#$tg'),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        SelectableText(
+                          title,
+                          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: ink, height: 1.35),
+                        ),
+                        if (desc.isNotEmpty) ...[
+                          const SizedBox(height: 6),
+                          SelectableText(
+                            desc,
+                            style: TextStyle(fontSize: 13, color: secondary, height: 1.6),
+                          ),
+                        ],
+                        const SizedBox(height: 8),
+                        Text(
+                          '首次捕捉 ${firstSeen.length >= 16 ? firstSeen.substring(0, 16) : firstSeen} · 最近刷出 ${lastSeen.length >= 16 ? lastSeen.substring(0, 16) : lastSeen}',
+                          style: TextStyle(fontSize: 11, color: muted),
+                        ),
+                      ],
+                    ),
+                  ),
+
+                  // 2. 8-Metric Intelligence Grid
+                  EditorialCard(
+                    margin: const EdgeInsets.only(bottom: 10),
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Container(width: 3, height: 13, margin: const EdgeInsets.only(right: 7), decoration: BoxDecoration(color: AppTheme.fanqieOrange, borderRadius: BorderRadius.circular(2))),
+                            Text('核心需求与流量指标', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: ink)),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        GridView.builder(
+                          shrinkWrap: true,
+                          physics: const NeverScrollableScrollPhysics(),
+                          itemCount: metrics.length,
+                          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: 2,
+                            mainAxisSpacing: 8,
+                            crossAxisSpacing: 8,
+                            childAspectRatio: 2.35,
+                          ),
+                          itemBuilder: (_, idx) {
+                            final m = metrics[idx];
+                            return Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                              decoration: BoxDecoration(
+                                color: canvas,
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: border, width: 0.7),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Text(m.$1, style: TextStyle(fontSize: 10.5, color: muted)),
+                                      if (m.$3 != null) ...[
+                                        const Spacer(),
+                                        Text(m.$3!, style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: AppTheme.fanqieOrange)),
+                                      ],
+                                    ],
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    m.$2,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: ink),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+
+                  // 3. Historical Snapshot Trend Bars
+                  if (historyPoints.isNotEmpty)
+                    EditorialCard(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.all(12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Container(width: 3, height: 13, margin: const EdgeInsets.only(right: 7), decoration: BoxDecoration(color: accent, borderRadius: BorderRadius.circular(2))),
+                              Text('历史热度快照 (${historyPoints.length} 期)', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: ink)),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          SizedBox(
+                            height: 68,
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.end,
+                              children: historyPoints.map((pt) {
+                                final h = (pt['heat_score'] as num?)?.toDouble() ?? 0.0;
+                                final frac = (h / maxHeat).clamp(0.14, 1.0);
+                                return Expanded(
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 2),
+                                    child: Container(
+                                      height: 64 * frac,
+                                      decoration: BoxDecoration(
+                                        color: AppTheme.fanqieOrange.withAlpha(185),
+                                        borderRadius: const BorderRadius.vertical(top: Radius.circular(3)),
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              }).toList(),
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text(
+                                ((historyPoints.first['recorded_at'] ?? '').toString().length >= 16)
+                                    ? (historyPoints.first['recorded_at'] as String).substring(5, 16)
+                                    : (historyPoints.first['recorded_at'] ?? '').toString(),
+                                style: TextStyle(fontSize: 10.5, color: muted),
+                              ),
+                              Text(
+                                ((historyPoints.last['recorded_at'] ?? '').toString().length >= 16)
+                                    ? (historyPoints.last['recorded_at'] as String).substring(5, 16)
+                                    : (historyPoints.last['recorded_at'] ?? '').toString(),
+                                style: TextStyle(fontSize: 10.5, color: muted),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+
+                  // 4. Sample / Cited Books mentioned by readers
+                  if (sampleBooks.isNotEmpty)
+                    EditorialCard(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.all(12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('读者提及对标样书（点书名直搜）', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: ink)),
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: sampleBooks.map((bn) {
+                              return EditorialPillButton(
+                                label: '《$bn》',
+                                icon: Icons.search_rounded,
+                                onTap: () => searchKeyword(sCtx, bn),
+                              );
+                            }).toList(),
+                          ),
+                        ],
+                      ),
+                    ),
+
+                  // 5. AI Book Pitch Generator Card
+                  EditorialCard(
+                    padding: const EdgeInsets.all(13),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(Icons.auto_awesome, size: 16, color: accent),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text('AI 开书立项包（针对此书荒需求）', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: ink)),
+                            ),
+                            if (pitchMd.isNotEmpty)
+                              TextButton.icon(
+                                onPressed: () {
+                                  Clipboard.setData(ClipboardData(text: pitchMd));
+                                  _showSnack('已复制立项方案');
+                                },
+                                icon: Icon(Icons.copy, size: 14, color: muted),
+                                label: Text('复制', style: TextStyle(fontSize: 11.5, color: muted)),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        if (pitchError.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: Text(pitchError, style: const TextStyle(fontSize: 12, color: AppTheme.dangerRose)),
+                          ),
+                        if (pitchMd.isEmpty)
+                          FilledButton.icon(
+                            onPressed: pitching ? null : runPitch,
+                            icon: pitching
+                                ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                                : Icon(Icons.auto_awesome, size: 15, color: AppTheme.isDarkContext(sCtx) ? AppTheme.warmAmber : accent),
+                            label: Text(pitching ? '正在生成爆款立项包…' : '一键生成 3 书名 + 金手指 + 黄金三章'),
+                          )
+                        else ...[
+                          EditorialMarkdownView(data: pitchMd, fontSize: 12.5, lineHeight: 1.65),
+                          const SizedBox(height: 10),
+                          OutlinedButton.icon(
+                            onPressed: pitching ? null : runPitch,
+                            icon: const Icon(Icons.refresh_rounded, size: 15),
+                            label: Text(pitching ? '重新推演中…' : '重新生成立项包', style: const TextStyle(fontSize: 12)),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+      footerBuilder: (ctx, isDialog) => Row(
+        children: [
+          Expanded(
+            child: FilledButton.icon(
+              onPressed: () => searchKeyword(ctx, title),
+              style: FilledButton.styleFrom(
+                backgroundColor: AppTheme.fanqieOrange,
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(vertical: 10),
+              ),
+              icon: const Icon(Icons.search_rounded, size: 15),
+              label: const Text('按此需求搜同类书', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+            ),
+          ),
+          if (topicUrl.isNotEmpty) ...[
+            const SizedBox(width: 8),
+            Tooltip(
+              message: '打开原书荒话题页',
+              child: OutlinedButton(
+                onPressed: () => _openExternalUrl(topicUrl),
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  minimumSize: Size.zero,
+                ),
+                child: const Icon(Icons.open_in_new_rounded, size: 16),
+              ),
+            ),
+          ],
+          if (isDialog) ...[
+            const SizedBox(width: 8),
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('关闭', style: TextStyle(fontSize: 12))),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPhoneInlineDroughtView() {
+    final surface = AppTheme.surfaceOf(context);
+    final canvas = AppTheme.canvasOf(context);
+    final border = AppTheme.borderOf(context);
+    final ink = AppTheme.inkOf(context);
+    final muted = AppTheme.mutedOf(context);
+    final displayCount = _droughtTotalCount > 0 ? _droughtTotalCount : _intelDroughtTopics.length;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          padding: const EdgeInsets.fromLTRB(12, 7, 10, 7),
+          decoration: BoxDecoration(
+            color: surface,
+            border: Border(bottom: BorderSide(color: border, width: 0.7)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.local_fire_department_rounded, size: 15, color: AppTheme.fanqieOrange),
+                  const SizedBox(width: 5),
+                  Text(
+                    '番茄书荒广场 ($displayCount)',
+                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: ink),
+                  ),
+                  const Spacer(),
+                  EditorialPillButton(
+                    label: _droughtLoading ? '采集中…' : '立即采集',
+                    icon: Icons.refresh_rounded,
+                    primary: true,
+                    accentColor: AppTheme.fanqieOrange,
+                    loading: _droughtLoading,
+                    onTap: _droughtLoading ? null : () => _loadDroughtInline(fetchFresh: true),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    for (final s in const [
+                      ('heat', '最热'),
+                      ('recent', '最新'),
+                      ('hunger', '高饥渴'),
+                      ('salvation_7d', '7日飙升'),
+                    ])
+                      Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: GestureDetector(
+                          onTap: () {
+                            if (_droughtSortBy == s.$1) return;
+                            setState(() => _droughtSortBy = s.$1);
+                            _loadDroughtInline(fetchFresh: false);
+                          },
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: _droughtSortBy == s.$1 ? AppTheme.fanqieOrange.withAlpha(22) : canvas,
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(
+                                color: _droughtSortBy == s.$1 ? AppTheme.fanqieOrange : border,
+                                width: 0.7,
+                              ),
+                            ),
+                            child: Text(
+                              s.$2,
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: _droughtSortBy == s.$1 ? FontWeight.w700 : FontWeight.w500,
+                                color: _droughtSortBy == s.$1 ? AppTheme.fanqieOrange : muted,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: _droughtLoading && _intelDroughtTopics.isEmpty
+              ? const Center(child: CircularProgressIndicator(strokeWidth: 2.2))
+              : _intelDroughtTopics.isEmpty
+                  ? Center(
+                      child: EditorialEmptyState(
+                        icon: Icons.local_fire_department_outlined,
+                        title: '暂无书荒求书数据',
+                        message: '点击右上角「立即采集」抓取番茄书荒广场最新高饥渴读者求书贴。',
+                        action: EditorialPillButton(
+                          label: '立即采集书荒',
+                          icon: Icons.refresh_rounded,
+                          primary: true,
+                          accentColor: AppTheme.fanqieOrange,
+                          onTap: () => _loadDroughtInline(fetchFresh: true),
+                        ),
+                      ),
+                    )
+                  : ListView.builder(
+                      padding: const EdgeInsets.fromLTRB(12, 10, 12, 24),
+                      itemCount: _intelDroughtTopics.length,
+                      itemBuilder: (_, i) {
+                        final t = _intelDroughtTopics[i];
+                        final title = (t['title'] ?? '').toString().trim();
+                        final desc = (t['description'] ?? '').toString().trim();
+                        final trendLbl = (t['trend_label'] ?? '').toString().trim();
+                        final trendStage = (t['trend_stage'] ?? 'steady').toString();
+                        final gender = (t['topic_gender'] ?? '').toString().trim();
+                        final savePerPost = (t['save_per_post'] as num?)?.toDouble() ?? 0.0;
+                        final isTop3 = i < 3;
+                        return EditorialCard(
+                          margin: const EdgeInsets.only(bottom: 9),
+                          padding: const EdgeInsets.all(12),
+                          radius: 10,
+                          onTap: () => _showDroughtTopicDetailPage(t),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Container(
+                                    width: 20,
+                                    height: 20,
+                                    margin: const EdgeInsets.only(top: 1, right: 7),
+                                    decoration: BoxDecoration(
+                                      color: isTop3 ? AppTheme.fanqieOrange : canvas,
+                                      borderRadius: BorderRadius.circular(5),
+                                      border: isTop3 ? null : Border.all(color: border, width: 0.7),
+                                    ),
+                                    alignment: Alignment.center,
+                                    child: Text(
+                                      '${i + 1}',
+                                      style: TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: isTop3 ? Colors.white : muted,
+                                      ),
+                                    ),
+                                  ),
+                                  Expanded(
+                                    child: Text(
+                                      title,
+                                      style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: ink, height: 1.35),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Icon(Icons.chevron_right_rounded, size: 17, color: muted),
+                                ],
+                              ),
+                              if (desc.isNotEmpty) ...[
+                                const SizedBox(height: 5),
+                                Text(
+                                  desc,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 12, color: AppTheme.secondaryInkOf(context), height: 1.45),
+                                ),
+                              ],
+                              const SizedBox(height: 7),
+                              Wrap(
+                                spacing: 5,
+                                runSpacing: 4,
+                                children: [
+                                  if (trendLbl.isNotEmpty)
+                                    EditorialBadge(
+                                      label: trendLbl,
+                                      color: trendStage == 'exploding'
+                                          ? AppTheme.dangerRose
+                                          : trendStage == 'rising'
+                                              ? AppTheme.fanqieOrange
+                                              : AppTheme.emeraldAccent,
+                                    ),
+                                  if (gender.isNotEmpty) EditorialBadge(label: gender),
+                                  if (savePerPost >= 50)
+                                    EditorialBadge(label: '饥渴 ${savePerPost.toStringAsFixed(0)}人/帖', color: AppTheme.fanqieOrange),
+                                ],
+                              ),
+                              const SizedBox(height: 7),
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      '拯救 ${t['saved_count_text'] ?? t['saved_count'] ?? 0} · 帖子 ${t['post_count_text'] ?? t['post_count'] ?? 0} · 刷出 ${t['seen_count'] ?? 1} 次',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppTheme.fanqieOrange),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  EditorialPillButton(
+                                    label: '搜同类',
+                                    icon: Icons.search_rounded,
+                                    onTap: () {
+                                      final cleanKw = title
+                                          .replaceAll(RegExp(r'[！!？?，,。.：:【】\[\]()（）]'), ' ')
+                                          .trim();
+                                      _keywordBoardCtrl.text = cleanKw.length > 10 ? cleanKw.substring(0, 10) : cleanKw;
+                                      setState(() {
+                                        _phoneRankChannel = 'search';
+                                        _showKeywordBoardBar = true;
+                                        _keywordSearchPlatform = 'fanqie';
+                                      });
+                                      _searchKeywordBoard();
+                                    },
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _loadMarketIntel({bool forceRefresh = false}) async {
+    if (_intelLoading) return;
+    setState(() => _intelLoading = true);
+    try {
+      final svc = MobileIntelLogService.instance;
+      if (forceRefresh) {
+        await svc.runCoreRankAutoScan();
+      }
+      final results = await Future.wait([
+        svc.computeMarketIntelligence(platform: 'all', limit: 20),
+        svc.generateDailyBriefing(useLlm: false, forceRefresh: forceRefresh),
+        svc.listDroughtTopics(sortBy: 'heat', limit: 40),
+        svc.extractPoisonRules(),
+      ]);
+      if (!mounted) return;
+      final droughtMap = results[2] as Map<String, dynamic>;
+      setState(() {
+        _intelOverview = results[0] as Map<String, dynamic>;
+        _intelBriefing = results[1] as Map<String, dynamic>;
+        _intelDroughtTopics = ((droughtMap['topics'] as List?) ?? const []).cast<Map<String, dynamic>>();
+        _intelPoisonRules = (results[3] as List).cast<Map<String, dynamic>>();
+      });
+    } catch (e) {
+      _showSnack('加载市场情报失败: $e');
+    } finally {
+      if (mounted) setState(() => _intelLoading = false);
+    }
+  }
+
+  Widget _buildMarketIntelView() {
+    final surface = AppTheme.surfaceOf(context);
+    final canvas = AppTheme.canvasOf(context);
+    final border = AppTheme.borderOf(context);
+    final ink = AppTheme.inkOf(context);
+    final muted = AppTheme.mutedOf(context);
+    final accent = AppTheme.accentOf(context);
+
+    final summary = (_intelOverview?['summary'] as Map?) ?? const {};
+    final blueOceans = ((_intelOverview?['blue_ocean_opportunities'] as List?) ?? const []).cast<Map<String, dynamic>>();
+    final hotTropes = ((_intelOverview?['hot_tropes'] as List?) ?? const []).cast<Map<String, dynamic>>();
+
+    return Container(
+      color: canvas,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            padding: const EdgeInsets.fromLTRB(10, 7, 8, 7),
+            decoration: BoxDecoration(
+              color: surface,
+              border: Border(bottom: BorderSide(color: border, width: 0.7)),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        for (final item in const [
+                          ('briefing', '主编晨报'),
+                          ('blue_ocean', '蓝海机会'),
+                          ('poison', '毒点红线'),
+                          ('drought', '书荒广场'),
+                        ])
+                          Padding(
+                            padding: const EdgeInsets.only(right: 6),
+                            child: GestureDetector(
+                              onTap: () => setState(() => _intelSubTab = item.$1),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                                decoration: BoxDecoration(
+                                  color: _intelSubTab == item.$1 ? AppTheme.accentSoftOf(context) : canvas,
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(
+                                    color: _intelSubTab == item.$1 ? accent : border,
+                                    width: _intelSubTab == item.$1 ? 1.0 : 0.7,
+                                  ),
+                                ),
+                                child: Text(
+                                  item.$2,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: _intelSubTab == item.$1 ? FontWeight.w700 : FontWeight.w500,
+                                    color: _intelSubTab == item.$1 ? accent : ink,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                Tooltip(
+                  message: '巡检刷新全部情报',
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(8),
+                    onTap: _intelLoading ? null : () => _loadMarketIntel(forceRefresh: true),
+                    child: Container(
+                      height: 30,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      decoration: BoxDecoration(
+                        color: canvas,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: border, width: 0.7),
+                      ),
+                      alignment: Alignment.center,
+                      child: _intelLoading
+                          ? SizedBox(
+                              width: 13,
+                              height: 13,
+                              child: CircularProgressIndicator(strokeWidth: 2, color: accent),
+                            )
+                          : Icon(Icons.refresh_rounded, size: 16, color: accent),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: _intelLoading && _intelOverview == null
+                ? const Center(child: CircularProgressIndicator(strokeWidth: 2.2))
+                : ListView(
+                    padding: const EdgeInsets.fromLTRB(12, 10, 12, 24),
+                    children: [
+                      if (_intelSubTab == 'briefing') ...[
+                        Row(
+                          children: [
+                            for (final stat in [
+                              ('追踪榜', '${summary['tracked_boards'] ?? 0}'),
+                              ('样本书', '${summary['unique_books'] ?? 0}'),
+                              ('蓝海点', '${summary['blue_ocean_count'] ?? 0}'),
+                              ('书荒贴', '${summary['drought_topics_count'] ?? 0}'),
+                            ])
+                              Expanded(
+                                child: EditorialCard(
+                                  margin: const EdgeInsets.symmetric(horizontal: 3),
+                                  padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 6),
+                                  radius: 9,
+                                  child: Column(
+                                    children: [
+                                      Text(stat.$2, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: accent)),
+                                      const SizedBox(height: 2),
+                                      Text(stat.$1, style: TextStyle(fontSize: 10.5, color: muted)),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        EditorialCard(
+                          padding: const EdgeInsets.all(13),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Row(
+                                children: [
+                                  Icon(Icons.newspaper_rounded, size: 16, color: accent),
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Text(
+                                      (_intelBriefing?['title'] ?? '今日主编晨报').toString(),
+                                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: ink),
+                                    ),
+                                  ),
+                                  TextButton.icon(
+                                    onPressed: () {
+                                      final md = (_intelBriefing?['report_md'] ?? '').toString();
+                                      if (md.isEmpty) return;
+                                      Clipboard.setData(ClipboardData(text: md));
+                                      _showSnack('已复制主编晨报');
+                                    },
+                                    icon: Icon(Icons.copy, size: 14, color: muted),
+                                    label: Text('复制', style: TextStyle(fontSize: 11.5, color: muted)),
+                                  ),
+                                ],
+                              ),
+                              Divider(height: 12, color: border),
+                              EditorialMarkdownView(
+                                data: (_intelBriefing?['report_md'] ?? '暂无晨报数据，点击右上角刷新按钮一键抓取核心榜单并生成今日晨报。').toString(),
+                                fontSize: 13,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ] else if (_intelSubTab == 'blue_ocean') ...[
+                        if (hotTropes.isNotEmpty) ...[
+                          EditorialCard(
+                            margin: const EdgeInsets.only(bottom: 10),
+                            padding: const EdgeInsets.all(12),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text('高频热梗分布', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: ink)),
+                                const SizedBox(height: 8),
+                                Wrap(
+                                  spacing: 6,
+                                  runSpacing: 6,
+                                  children: hotTropes.take(12).map((t) {
+                                    return EditorialBadge(
+                                      label: '${t['trope'] ?? ''} (${t['count'] ?? 0})',
+                                      color: accent,
+                                    );
+                                  }).toList(),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                        if (blueOceans.isEmpty)
+                          EditorialEmptyState(
+                            icon: Icons.explore_outlined,
+                            title: '暂无蓝海机会信号',
+                            message: '请先在「榜单」或点击「巡检刷新」采集多份榜单及书荒广场数据。',
+                          )
+                        else
+                          for (final op in blueOceans.take(15))
+                            EditorialCard(
+                              margin: const EdgeInsets.only(bottom: 8),
+                              padding: const EdgeInsets.all(12),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          (op['topic_title'] ?? op['title'] ?? op['keyword'] ?? '蓝海赛道').toString(),
+                                          style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: ink),
+                                        ),
+                                      ),
+                                      EditorialBadge(
+                                        label: op['signal'] == 'blue_ocean' ? '高饥渴蓝海' : '热点赛道',
+                                        color: AppTheme.emeraldAccent,
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 5),
+                                  Text(
+                                    '需求热度 ${op['demand_score'] ?? op['heat_score'] ?? '-'} · 竞品供给 ${op['supply_count'] ?? 0} 本',
+                                    style: TextStyle(fontSize: 11.5, color: muted),
+                                  ),
+                                ],
+                              ),
+                            ),
+                      ] else if (_intelSubTab == 'poison') ...[
+                        if (_intelPoisonRules.isEmpty)
+                          const EditorialEmptyState(
+                            icon: Icons.shield_outlined,
+                            title: '暂无提炼毒点规则',
+                            message: '采集书荒广场数据后将自动汇总高频读者避坑红线。',
+                          )
+                        else
+                          for (final r in _intelPoisonRules)
+                            EditorialCard(
+                              margin: const EdgeInsets.only(bottom: 8),
+                              padding: const EdgeInsets.all(12),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          (r['label'] ?? '').toString(),
+                                          style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: ink),
+                                        ),
+                                      ),
+                                      EditorialBadge(
+                                        label: '命中 ${r['matched_count'] ?? 0} 帖',
+                                        color: AppTheme.dangerRose,
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 5),
+                                  Text(
+                                    (r['rule'] ?? '').toString(),
+                                    style: TextStyle(fontSize: 12, height: 1.5, color: AppTheme.secondaryInkOf(context)),
+                                  ),
+                                ],
+                              ),
+                            ),
+                      ] else ...[
+                        Row(
+                          children: [
+                            Text('书荒求书热度榜 (${_intelDroughtTopics.length})', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: ink)),
+                            const Spacer(),
+                            EditorialPillButton(
+                              label: '立即采集书荒',
+                              icon: Icons.local_fire_department_rounded,
+                              primary: true,
+                              accentColor: AppTheme.fanqieOrange,
+                              onTap: _intelLoading
+                                  ? null
+                                  : () async {
+                                      setState(() => _intelLoading = true);
+                                      try {
+                                        await MobileIntelLogService.instance.fetchAndRecordDroughtSquare();
+                                        final res = await MobileIntelLogService.instance.listDroughtTopics(sortBy: 'heat', limit: 40);
+                                        if (mounted) {
+                                          setState(() {
+                                            _intelDroughtTopics = ((res['topics'] as List?) ?? const []).cast<Map<String, dynamic>>();
+                                          });
+                                        }
+                                        _showSnack('书荒广场数据已刷新');
+                                      } catch (e) {
+                                        _showSnack('采集失败: $e');
+                                      } finally {
+                                        if (mounted) setState(() => _intelLoading = false);
+                                      }
+                                    },
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        if (_intelDroughtTopics.isEmpty)
+                          const EditorialEmptyState(
+                            icon: Icons.local_fire_department_outlined,
+                            title: '暂无书荒广场记录',
+                            message: '点击右上角「立即采集书荒」获取最新读者求书风向。',
+                          )
+                        else
+                          for (int i = 0; i < _intelDroughtTopics.length; i++)
+                            Builder(
+                              builder: (_) {
+                                final t = _intelDroughtTopics[i];
+                                final desc = (t['description'] ?? '').toString().trim();
+                                return EditorialCard(
+                                  margin: const EdgeInsets.only(bottom: 8),
+                                  padding: const EdgeInsets.all(11),
+                                  onTap: () => _showDroughtTopicDetailPage(t),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Row(
+                                        children: [
+                                          Expanded(
+                                            child: Text(
+                                              '${i + 1}. ${t['title'] ?? ''}',
+                                              style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: ink),
+                                            ),
+                                          ),
+                                          Icon(Icons.chevron_right_rounded, size: 17, color: muted),
+                                        ],
+                                      ),
+                                      if (desc.isNotEmpty) ...[
+                                        const SizedBox(height: 4),
+                                        Text(
+                                          desc,
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(fontSize: 11.5, color: muted, height: 1.45),
+                                        ),
+                                      ],
+                                      const SizedBox(height: 6),
+                                      Text(
+                                        '拯救 ${t['saved_count_text'] ?? t['saved_count'] ?? 0} · 帖子 ${t['post_count_text'] ?? t['post_count'] ?? 0} · 刷出 ${t['seen_count'] ?? 1} 次',
+                                        style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppTheme.fanqieOrange),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                              },
+                            ),
+                      ],
+                    ],
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildFusionView() {
     final chipBorder = AppTheme.borderOf(context);
     final chipInk = AppTheme.inkOf(context);
@@ -4357,31 +5932,39 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
     final muted = AppTheme.mutedOf(context);
     final hasAnySources = _bookReports.isNotEmpty || _books.isNotEmpty;
 
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(16),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 960),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const Text('多本融合选题工坊（七分八股三分创新）', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-              const SizedBox(height: 4),
-              Text(
-                '勾选 2–5 本已拆书报告或本地参考书，调用 T1 架构模型生成 3 套差异化新书方案。',
-                style: TextStyle(fontSize: 12, color: muted),
-              ),
-              const SizedBox(height: 12),
-              if (!hasAnySources)
-                Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(20),
-                    child: Text(
-                      '暂无可融合作品。请点击上方「拉取云端拆书」同步拆书报告，或在「榜单扫榜」拆书 / 「参考书库」导入本地小说。',
-                      style: TextStyle(color: muted, fontSize: 12.5, height: 1.5),
-                    ),
+    return Container(
+      color: chipCanvas,
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(12, 12, 12, 24),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 960),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                EditorialCard(
+                  margin: const EdgeInsets.only(bottom: 10),
+                  padding: const EdgeInsets.all(13),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('多本融合选题工坊（七分八股三分创新）', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: chipInk)),
+                      const SizedBox(height: 4),
+                      Text(
+                        '勾选 2–5 本已拆书报告或本地参考书，调用 T1 架构模型生成 3 套差异化新书方案。',
+                        style: TextStyle(fontSize: 12, color: muted, height: 1.45),
+                      ),
+                    ],
                   ),
-                )
+                ),
+                if (!hasAnySources)
+                  EditorialCard(
+                    padding: const EdgeInsets.all(18),
+                    child: Text(
+                      '暂无可融合作品。请点击右上角菜单「拉取云端拆书」同步拆书报告，或在「榜单」拆书 / 「书库」导入本地小说。',
+                      style: TextStyle(color: muted, fontSize: 12.5, height: 1.55),
+                    ),
+                  )
               else ...[
                 if (_bookReports.isNotEmpty) ...[
                   Text('拆书报告库 (${_bookReports.length}) — 直接勾选即可融书', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: chipInk)),
@@ -4560,54 +6143,56 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                 ),
               const SizedBox(height: 14),
               ..._proposals.map(
-                (p) => Card(
+                (p) => EditorialCard(
                   margin: const EdgeInsets.only(bottom: 10),
-                  child: Padding(
-                    padding: const EdgeInsets.all(14),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                '《${p.title}》 · ${p.genre}',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AppTheme.inkOf(context)),
-                              ),
+                  padding: const EdgeInsets.all(13),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '《${p.title}》 · ${p.genre}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w700, color: AppTheme.inkOf(context)),
                             ),
-                            FilledButton(
-                              onPressed: () async {
-                                final now = DateTime.now().toIso8601String().substring(0, 19);
-                                final created = await _db.createProject(
-                                  NovelProject(
-                                    title: p.title,
-                                    genre: p.genre,
-                                    logline: '${p.logline}\n\n【金手指】${p.goldfinger}\n【核心冲突】${p.conflict}\n【融合拆解】${p.fusionNotes}',
-                                    createdAt: now,
-                                    updatedAt: now,
-                                  ),
-                                );
-                                if (created.id != null) widget.onProjectCreated(created.id!);
-                              },
-                              child: const Text('一键立项', style: TextStyle(fontSize: 12)),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 6),
-                        Text(p.logline, style: const TextStyle(fontSize: 13)),
-                        const SizedBox(height: 6),
-                        Text('金手指：${p.goldfinger}', style: const TextStyle(fontSize: 12, color: Colors.grey)),
-                        Text('融合拆解：${p.fusionNotes}', style: const TextStyle(fontSize: 12, color: Colors.grey)),
-                      ],
-                    ),
+                          ),
+                          const SizedBox(width: 8),
+                          EditorialPillButton(
+                            label: '一键立项',
+                            primary: true,
+                            onTap: () async {
+                              final now = DateTime.now().toIso8601String().substring(0, 19);
+                              final created = await _db.createProject(
+                                NovelProject(
+                                  title: p.title,
+                                  genre: p.genre,
+                                  logline: '${p.logline}\n\n【金手指】${p.goldfinger}\n【核心冲突】${p.conflict}\n【融合拆解】${p.fusionNotes}',
+                                  createdAt: now,
+                                  updatedAt: now,
+                                ),
+                              );
+                              if (created.id != null) widget.onProjectCreated(created.id!);
+                            },
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Text(p.logline, style: TextStyle(fontSize: 12.5, height: 1.55, color: AppTheme.inkOf(context))),
+                      const SizedBox(height: 7),
+                      Text('金手指：${p.goldfinger}', style: TextStyle(fontSize: 12, height: 1.45, color: AppTheme.secondaryInkOf(context))),
+                      const SizedBox(height: 3),
+                      Text('融合拆解：${p.fusionNotes}', style: TextStyle(fontSize: 12, height: 1.45, color: muted)),
+                    ],
                   ),
                 ),
               ),
             ],
           ),
         ),
+      ),
       ),
     );
   }
@@ -4653,12 +6238,12 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
     if (!isWide) {
       final surface = AppTheme.surfaceOf(context);
       return Container(
-        color: surface,
+        color: canvas,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Container(
-              padding: const EdgeInsets.fromLTRB(14, 8, 14, 8),
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
               decoration: BoxDecoration(
                 color: surface,
                 border: Border(bottom: BorderSide(color: border, width: 0.7)),
@@ -4669,11 +6254,11 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                     GestureDetector(
                       onTap: () => setState(() => _reportPlatformFilter = entry.$1),
                       child: Padding(
-                        padding: const EdgeInsets.only(right: 12, top: 4, bottom: 4),
+                        padding: const EdgeInsets.only(right: 11, top: 4, bottom: 4),
                         child: Text(
                           entry.$2,
                           style: TextStyle(
-                            fontSize: 13,
+                            fontSize: 12.5,
                             fontWeight: _reportPlatformFilter == entry.$1 ? FontWeight.w700 : FontWeight.w500,
                             color: _reportPlatformFilter == entry.$1 ? ink : muted,
                           ),
@@ -4684,8 +6269,9 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                     child: Container(
                       height: 32,
                       decoration: BoxDecoration(
-                        color: cardBg,
-                        borderRadius: BorderRadius.circular(999),
+                        color: canvas,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: border, width: 0.7),
                       ),
                       child: TextField(
                         controller: _reportSearchCtrl,
@@ -4726,10 +6312,9 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                         message: '可在「榜单」点击任意书籍直接 AI 拆书，或在右上角菜单拉取云端拆书。',
                       ),
                     )
-                  : ListView.separated(
-                      padding: const EdgeInsets.only(bottom: 24),
+                  : ListView.builder(
+                      padding: const EdgeInsets.fromLTRB(12, 10, 12, 24),
                       itemCount: filteredReports.length,
-                      separatorBuilder: (_, __) => Divider(height: 0.6, thickness: 0.6, indent: 76, color: border),
                       itemBuilder: (ctx, i) {
                         final rec = filteredReports[i];
                         Map<String, dynamic>? parsed;
@@ -4752,119 +6337,119 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                         final verdict = (parsed?['summary_verdict'] ?? '').toString().trim();
                         final inFusion = rec.id != null && _fusionReportIds.contains(rec.id);
 
-                        return InkWell(
+                        return EditorialCard(
+                          margin: const EdgeInsets.only(bottom: 9),
+                          padding: const EdgeInsets.all(11),
+                          radius: 10,
                           onTap: () => parsed != null ? _showFullReportModal(rec) : _showReportDetailModal(rec),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-                            child: Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Container(
-                                  width: 48,
-                                  height: 66,
-                                  decoration: BoxDecoration(
-                                    color: canvas,
-                                    borderRadius: BorderRadius.circular(6),
-                                    border: Border.all(color: border, width: 0.7),
-                                  ),
-                                  clipBehavior: Clip.antiAlias,
-                                  alignment: Alignment.center,
-                                  child: rec.coverUrl.isNotEmpty
-                                      ? Image.network(
-                                          rec.coverUrl,
-                                          fit: BoxFit.cover,
-                                          width: 48,
-                                          height: 66,
-                                          errorBuilder: (_, __, ___) => Text(platLabel, style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: platColor)),
-                                        )
-                                      : Text(platLabel, style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: platColor)),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Container(
+                                width: 48,
+                                height: 66,
+                                decoration: BoxDecoration(
+                                  color: canvas,
+                                  borderRadius: BorderRadius.circular(6),
+                                  border: Border.all(color: border, width: 0.7),
                                 ),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Row(
-                                        children: [
-                                          Expanded(
-                                            child: Text(
-                                              '《${rec.title}》',
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w700, color: ink),
-                                            ),
+                                clipBehavior: Clip.antiAlias,
+                                alignment: Alignment.center,
+                                child: rec.coverUrl.isNotEmpty
+                                    ? Image.network(
+                                        rec.coverUrl,
+                                        fit: BoxFit.cover,
+                                        width: 48,
+                                        height: 66,
+                                        errorBuilder: (_, __, ___) => Text(platLabel, style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: platColor)),
+                                      )
+                                    : Text(platLabel, style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: platColor)),
+                              ),
+                              const SizedBox(width: 11),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: Text(
+                                            '《${rec.title}》',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: ink),
                                           ),
-                                          PopupMenuButton<String>(
-                                            padding: EdgeInsets.zero,
-                                            onSelected: (v) async {
-                                              if (v == 'detail') {
-                                                _showReportDetailModal(rec);
-                                              } else if (v == 'delete' && rec.id != null) {
-                                                await _db.deleteBookReport(rec.id!);
-                                                await _loadBooks();
-                                              }
-                                            },
-                                            itemBuilder: (_) => const [
-                                              PopupMenuItem(value: 'detail', child: Text('书籍详情与书评', style: TextStyle(fontSize: 13))),
-                                              PopupMenuDivider(),
-                                              PopupMenuItem(value: 'delete', child: Text('删除报告', style: TextStyle(fontSize: 13, color: AppTheme.dangerRose))),
-                                            ],
-                                            child: SizedBox(
-                                              width: 26,
-                                              height: 26,
-                                              child: Icon(Icons.more_horiz, size: 17, color: muted),
-                                            ),
+                                        ),
+                                        PopupMenuButton<String>(
+                                          padding: EdgeInsets.zero,
+                                          onSelected: (v) async {
+                                            if (v == 'detail') {
+                                              _showReportDetailModal(rec);
+                                            } else if (v == 'delete' && rec.id != null) {
+                                              await _db.deleteBookReport(rec.id!);
+                                              await _loadBooks();
+                                            }
+                                          },
+                                          itemBuilder: (_) => const [
+                                            PopupMenuItem(value: 'detail', child: Text('书籍详情与书评', style: TextStyle(fontSize: 13))),
+                                            PopupMenuDivider(),
+                                            PopupMenuItem(value: 'delete', child: Text('删除报告', style: TextStyle(fontSize: 13, color: AppTheme.dangerRose))),
+                                          ],
+                                          child: SizedBox(
+                                            width: 26,
+                                            height: 26,
+                                            child: Icon(Icons.more_horiz, size: 17, color: muted),
                                           ),
-                                        ],
-                                      ),
-                                      const SizedBox(height: 2),
-                                      Text(
-                                        [
-                                          '$platLabel·前${rec.chaptersAnalyzed}章',
-                                          if (rec.author.isNotEmpty) rec.author,
-                                          if (rec.category.isNotEmpty) rec.category,
-                                        ].join(' · '),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(fontSize: 11.5, color: muted),
-                                      ),
-                                      if (verdict.isNotEmpty) ...[
-                                        const SizedBox(height: 5),
-                                        Text(
-                                          verdict,
-                                          maxLines: 2,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(fontSize: 12, height: 1.45, color: AppTheme.secondaryInkOf(ctx)),
                                         ),
                                       ],
-                                      const SizedBox(height: 7),
-                                      Row(
-                                        children: [
-                                          EditorialPillButton(
-                                            label: '完整报告',
-                                            primary: true,
-                                            onTap: parsed == null ? null : () => _showFullReportModal(rec),
-                                          ),
-                                          const SizedBox(width: 6),
-                                          if (rec.id != null)
-                                            EditorialPillButton(
-                                              label: inFusion ? '已在融书' : '加入融书',
-                                              onTap: () {
-                                                setState(() {
-                                                  if (!inFusion && _totalFusionSelected < 5) {
-                                                    _fusionReportIds.add(rec.id!);
-                                                  }
-                                                  _subTab = 1;
-                                                });
-                                              },
-                                            ),
-                                        ],
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      [
+                                        '$platLabel·前${rec.chaptersAnalyzed}章',
+                                        if (rec.author.isNotEmpty) rec.author,
+                                        if (rec.category.isNotEmpty) rec.category,
+                                      ].join(' · '),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(fontSize: 11, color: muted),
+                                    ),
+                                    if (verdict.isNotEmpty) ...[
+                                      const SizedBox(height: 5),
+                                      Text(
+                                        verdict,
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(fontSize: 12, height: 1.45, color: AppTheme.secondaryInkOf(ctx)),
                                       ),
                                     ],
-                                  ),
+                                    const SizedBox(height: 7),
+                                    Row(
+                                      children: [
+                                        EditorialPillButton(
+                                          label: '完整报告',
+                                          primary: true,
+                                          onTap: parsed == null ? null : () => _showFullReportModal(rec),
+                                        ),
+                                        const SizedBox(width: 6),
+                                        if (rec.id != null)
+                                          EditorialPillButton(
+                                            label: inFusion ? '已在融书' : '加入融书',
+                                            onTap: () {
+                                              setState(() {
+                                                if (!inFusion && _totalFusionSelected < 5) {
+                                                  _fusionReportIds.add(rec.id!);
+                                                }
+                                                _subTab = 1;
+                                              });
+                                            },
+                                          ),
+                                      ],
+                                    ),
+                                  ],
                                 ),
-                              ],
-                            ),
+                              ),
+                            ],
                           ),
                         );
                       },
@@ -5313,11 +6898,10 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
     }
     if (!isWide) {
       return Container(
-        color: AppTheme.surfaceOf(context),
-        child: ListView.separated(
-          padding: const EdgeInsets.only(bottom: 24),
+        color: AppTheme.canvasOf(context),
+        child: ListView.builder(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 24),
           itemCount: _windReports.length,
-          separatorBuilder: (_, __) => Divider(height: 0.6, thickness: 0.6, indent: 16, color: border),
           itemBuilder: (ctx, i) {
             final w = _windReports[i];
             final platColor = w.platform == 'qidian'
@@ -5326,71 +6910,75 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                     ? AppTheme.fanqieOrange
                     : muted;
             final excerpt = w.reportMd.replaceAll(RegExp(r'[#*`>\-]+'), ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
-            return InkWell(
+            return EditorialCard(
+              margin: const EdgeInsets.only(bottom: 9),
+              padding: const EdgeInsets.all(12),
+              radius: 10,
               onTap: () => presentAdaptiveDetail(
                 context: context,
                 title: w.title,
                 subtitle: '样本 ${w.bookCount} 本（已深拆 ${w.deconstructedCount} 本） · ${w.createdAt}',
                 bodyBuilder: (pCtx, _) => Container(
-                  color: AppTheme.surfaceOf(pCtx),
+                  color: AppTheme.canvasOf(pCtx),
                   child: SingleChildScrollView(
-                    padding: const EdgeInsets.fromLTRB(18, 16, 18, 32),
-                    child: SelectableText(
-                      w.reportMd,
-                      style: TextStyle(fontSize: 14, height: 1.82, color: AppTheme.inkOf(pCtx)),
+                    padding: const EdgeInsets.fromLTRB(14, 12, 14, 28),
+                    child: EditorialCard(
+                      padding: const EdgeInsets.all(14),
+                      child: EditorialMarkdownView(
+                        data: w.reportMd,
+                        fontSize: 13.5,
+                        lineHeight: 1.72,
+                      ),
                     ),
                   ),
                 ),
               ),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        EditorialBadge(
-                          label: w.platform == 'qidian' ? '起点' : (w.platform == 'fanqie' ? '番茄' : '风向'),
-                          color: platColor,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      EditorialBadge(
+                        label: w.platform == 'qidian' ? '起点' : (w.platform == 'fanqie' ? '番茄' : '风向'),
+                        color: platColor,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          w.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: ink),
                         ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            w.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w700, color: ink),
-                          ),
-                        ),
-                        IconButton(
-                          icon: Icon(Icons.delete_outline, size: 17, color: muted),
-                          padding: EdgeInsets.zero,
-                          constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-                          onPressed: w.id == null
-                              ? null
-                              : () async {
-                                  await _db.deleteWindReport(w.id!);
-                                  await _loadBooks();
-                                },
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      '样本 ${w.bookCount} 本 · 深拆 ${w.deconstructedCount} 本 · ${w.createdAt.length >= 16 ? w.createdAt.substring(0, 16) : w.createdAt}',
-                      style: TextStyle(fontSize: 11.5, color: muted),
-                    ),
-                    if (excerpt.isNotEmpty) ...[
-                      const SizedBox(height: 6),
-                      Text(
-                        excerpt,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 12.5, height: 1.5, color: AppTheme.secondaryInkOf(context)),
+                      ),
+                      IconButton(
+                        icon: Icon(Icons.delete_outline, size: 17, color: muted),
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                        onPressed: w.id == null
+                            ? null
+                            : () async {
+                                await _db.deleteWindReport(w.id!);
+                                await _loadBooks();
+                              },
                       ),
                     ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '样本 ${w.bookCount} 本 · 深拆 ${w.deconstructedCount} 本 · ${w.createdAt.length >= 16 ? w.createdAt.substring(0, 16) : w.createdAt}',
+                    style: TextStyle(fontSize: 11, color: muted),
+                  ),
+                  if (excerpt.isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      excerpt,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12, height: 1.48, color: AppTheme.secondaryInkOf(context)),
+                    ),
                   ],
-                ),
+                ],
               ),
             );
           },
@@ -5471,9 +7059,10 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                           const SizedBox(height: 8),
                           Divider(height: 1, color: border),
                           const SizedBox(height: 8),
-                          SelectableText(
-                            w.reportMd,
-                            style: const TextStyle(fontSize: 12, height: 1.6),
+                          EditorialMarkdownView(
+                            data: w.reportMd,
+                            fontSize: 12.5,
+                            lineHeight: 1.65,
                           ),
                         ],
                       ],

@@ -8,6 +8,7 @@ import 'llm_client_service.dart';
 import 'local_db_service.dart';
 import 'mobile_intel_log_service.dart';
 import 'rank_crawler_mobile_service.dart';
+import 'storage_export_service.dart';
 
 /// Handles all `/api/trends/*` requests locally on Android using SQLite +
 /// [RankCrawlerMobileService] + Android native WebView WAF bypass.
@@ -533,6 +534,106 @@ class BridgeTrendsHandler {
       return true;
     }
 
+    // POST /api/trends/ingest-raw
+    if (path == '/api/trends/ingest-raw' && m == 'POST') {
+      final body = await BridgeHttp.readJsonBody(req);
+      final url = (body['url'] ?? '').toString().trim();
+      final sourceName = ((body['source_name'] ?? '').toString().trim().isNotEmpty)
+          ? body['source_name'].toString().trim()
+          : (url.isNotEmpty ? url : '浏览器采集榜单');
+      final rawContent = (body['raw_content'] ?? '').toString().trim();
+      final topN = ((body['top_n'] as num?)?.toInt() ?? 20).clamp(1, 100);
+      var platform = (body['platform'] ?? 'auto').toString().trim().toLowerCase();
+      if (platform.isEmpty || platform == 'auto') {
+        if (url.contains('qidian.com')) {
+          platform = 'qidian';
+        } else if (url.contains('fanqienovel.com') || MobileIntelLogService.isFanqieAppRankUrl(url)) {
+          platform = 'fanqie';
+        } else {
+          platform = 'custom';
+        }
+      }
+      List<Map<String, dynamic>> itemsData = [];
+      if (rawContent.isNotEmpty) {
+        if (platform == 'fanqie') {
+          itemsData = RankCrawlerMobileService.parseFanqieRankHtml(rawContent, topN: topN);
+        } else if (platform == 'qidian') {
+          itemsData = RankCrawlerMobileService.parseQidianRankHtml(rawContent, topN: topN);
+        } else {
+          itemsData = RankCrawlerMobileService.parseFanqieRankHtml(rawContent, topN: topN);
+          if (itemsData.isEmpty) {
+            itemsData = RankCrawlerMobileService.parseQidianRankHtml(rawContent, topN: topN);
+          }
+        }
+      }
+      final rawLinks = body['captured_links'];
+      if (itemsData.isEmpty && rawLinks is List && rawLinks.isNotEmpty) {
+        final seen = <String>{};
+        for (final entry in rawLinks) {
+          if (entry is! Map) continue;
+          final linkTitle = (entry['title'] ?? '').toString().trim();
+          final linkUrl = (entry['url'] ?? '').toString().trim();
+          if (linkTitle.length < 2 || !seen.add(linkTitle)) continue;
+          final bidM = RegExp(r'/(?:page|book)/(\d+)').firstMatch(linkUrl);
+          itemsData.add({
+            'rank_num': itemsData.length + 1,
+            'title': linkTitle,
+            'author': '',
+            'category': '',
+            'synopsis': '',
+            'book_id': bidM?.group(1) ?? '',
+            'book_url': linkUrl,
+            'cover_url': '',
+            'stats_text': '',
+          });
+          if (itemsData.length >= topN) break;
+        }
+      }
+      if (itemsData.isEmpty && rawContent.isNotEmpty) {
+        final lines = rawContent
+            .replaceAll(RegExp(r'<[^>]+>'), '\n')
+            .split('\n')
+            .map((l) => l.trim())
+            .where((l) => l.length >= 2 && l.length <= 45)
+            .toList();
+        for (final line in lines.take(topN)) {
+          final cleanTitle = line.replaceFirst(RegExp(r'^\d+[\.、\s]+'), '').replaceAll(RegExp(r'[《》]'), '').trim();
+          if (cleanTitle.length < 2) continue;
+          itemsData.add({
+            'rank_num': itemsData.length + 1,
+            'title': cleanTitle,
+            'author': '',
+            'category': '',
+            'synopsis': '',
+            'book_id': '',
+            'book_url': url,
+            'cover_url': '',
+            'stats_text': '',
+          });
+        }
+      }
+      final listId = await _db.saveRankListWithItems(
+        sourceName: sourceName,
+        sourceUrl: url,
+        platform: platform,
+        items: itemsData,
+      );
+      final savedItems = await _db.listRankItems(listId, fallbackPlatform: platform);
+      await BridgeHttp.sendJson(res, {
+        'id': listId,
+        'source_name': sourceName,
+        'url': url,
+        'platform': platform,
+        'top_n': topN,
+        'status_code': 200,
+        'notice': '已从采集文本解析 Top ${savedItems.length} 书籍',
+        'trend_report': '',
+        'items': savedItems.map(_serializeRankItem).toList(),
+        'created_at': _store.nowIso(),
+      });
+      return true;
+    }
+
     // DELETE /api/trends/lists/:id
     if (segs.length == 4 && segs[2] == 'lists' && m == 'DELETE') {
       final lid = int.tryParse(segs[3]) ?? 0;
@@ -910,13 +1011,14 @@ class BridgeTrendsHandler {
           (fetched['tags'] as List?)?.map((e) => e.toString()).toList() ?? <String>[],
         );
         final wordCount = (fetched['word_count'] ?? '').toString().trim();
-        final readCount = (fetched['read_count'] ?? '').toString().trim();
+        final rawRead = (fetched['read_count'] ?? '').toString().replaceAll(RegExp(r'^[|\s]+|[|\s]+$'), '').trim();
+        final readCount = RegExp(r'^(在读|人在读)?[：:]?$').hasMatch(rawRead) ? '' : rawRead;
         final statusStr = (fetched['status'] ?? '').toString().trim();
         final latestChapter = (fetched['latest_chapter'] ?? '').toString().trim();
         final fetchedAuthor = (fetched['author'] ?? '').toString().trim();
         final fetchedCover = (fetched['cover_url'] ?? '').toString().trim();
 
-        var mergedStats = cleanedStats;
+        var mergedStats = RankCrawlerMobileService.cleanRankStatsText(cleanedStats);
         if ((mergedStats.isEmpty || mergedStats == '连载中' || mergedStats == '已完结') &&
             (readCount.isNotEmpty || latestChapter.isNotEmpty)) {
           final parts = <String>[
@@ -924,7 +1026,7 @@ class BridgeTrendsHandler {
             if (readCount.isNotEmpty) (readCount.contains('在读') ? readCount : '在读：$readCount'),
             if (latestChapter.isNotEmpty) latestChapter,
           ];
-          if (parts.isNotEmpty) mergedStats = parts.join(' | ');
+          if (parts.isNotEmpty) mergedStats = RankCrawlerMobileService.cleanRankStatsText(parts.join(' · '));
         }
 
         final enriched = (fetchedSyn.isNotEmpty && fullSynopsis != synopsis) ||
@@ -1892,6 +1994,86 @@ class BridgeTrendsHandler {
           'ok': true,
           'item_id': targetId,
           'rag_book_id': (body['rag_book_id'] as num?)?.toInt() ?? 0,
+        });
+        return true;
+      }
+
+      // POST /api/trends/items/:id/upload-text
+      if (!isReport && sub == 'upload-text' && m == 'POST') {
+        final mp = await BridgeHttp.readMultipart(req);
+        final bytes = mp.fileBytes ?? <int>[];
+        if (bytes.isEmpty) {
+          await BridgeHttp.sendError(res, 400, '上传文件为空');
+          return true;
+        }
+        final fileName = (mp.fileName ?? '$title.txt').trim();
+        final rawText = StorageExportService.instance.extractTextFromFileBytes(fileName, bytes);
+        if (rawText.trim().isEmpty) {
+          await BridgeHttp.sendError(res, 400, '未能从上传文件中提取出可读正文');
+          return true;
+        }
+        final existingBooks = await _db.listRagBooks();
+        for (final eb in existingBooks) {
+          if (eb.title == title && eb.id != null) {
+            await _db.deleteRagBook(eb.id!);
+          }
+        }
+        final book = await _db.importRagBook(
+          title: title.isNotEmpty ? title : fileName.replaceAll(RegExp(r'\.(txt|md|epub)$', caseSensitive: false), ''),
+          author: author,
+          fileName: fileName,
+          rawText: rawText,
+        );
+        await BridgeHttp.sendJson(res, {
+          'ok': true,
+          'item_id': targetId,
+          'rag_book_id': book.id ?? 0,
+          'book': book.toDbMap(),
+        });
+        return true;
+      }
+
+      // POST /api/trends/reports/:id/sync-to-rag
+      if (isReport && sub == 'sync-to-rag' && m == 'POST' && reportRec != null) {
+        final cached = await _store.loadCachedChapters(bk);
+        if (cached.isEmpty) {
+          await BridgeHttp.sendError(res, 400, '该拆书报告暂无已缓存的正文章节，请先抓取/拆解真实章节后再同步入库');
+          return true;
+        }
+        final blocks = <String>[];
+        for (final ch in cached) {
+          var ct = (ch['title'] ?? '').toString().trim();
+          final cn = (ch['chapter_num'] as num?)?.toInt() ?? 0;
+          if (!RegExp(r'^第[零一二三四五六七八九十百千万0-9]+[章节回集幕]').hasMatch(ct)) {
+            ct = '第$cn章 $ct'.trim();
+          }
+          final body = (ch['content'] ?? '').toString().trim();
+          if (body.isNotEmpty) {
+            blocks.add('$ct\n\n$body');
+          }
+        }
+        if (blocks.isEmpty) {
+          await BridgeHttp.sendError(res, 400, '已缓存章节正文为空');
+          return true;
+        }
+        final existingBooks = await _db.listRagBooks();
+        for (final eb in existingBooks) {
+          if (eb.title == title && eb.id != null) {
+            await _db.deleteRagBook(eb.id!);
+          }
+        }
+        final book = await _db.importRagBook(
+          title: title,
+          author: author,
+          fileName: '${title}_deconstruct.txt',
+          rawText: blocks.join('\n\n'),
+        );
+        await BridgeHttp.sendJson(res, {
+          'ok': true,
+          'report_id': targetId,
+          'rag_book_id': book.id ?? 0,
+          'chapters_synced': blocks.length,
+          'book': book.toDbMap(),
         });
         return true;
       }

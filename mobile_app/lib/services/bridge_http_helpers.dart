@@ -104,4 +104,14 @@ class BridgeHttp {
     } catch (_) {}
     return <String, dynamic>{};
   }
+
+  static List<dynamic> extractJsonArray(String raw) {
+    final m = RegExp(r'\[[\s\S]*\]').firstMatch(raw);
+    if (m == null) return <dynamic>[];
+    try {
+      final dec = jsonDecode(m.group(0)!);
+      if (dec is List) return dec;
+    } catch (_) {}
+    return <dynamic>[];
+  }
 }

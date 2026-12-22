@@ -16,6 +16,7 @@ class AdaptiveShell extends StatelessWidget {
   final List<NavItem> items;
   final Widget body;
   final bool hideChrome;
+  final bool hideBottomBar;
 
   const AdaptiveShell({
     super.key,
@@ -24,15 +25,19 @@ class AdaptiveShell extends StatelessWidget {
     required this.items,
     required this.body,
     this.hideChrome = false,
+    this.hideBottomBar = false,
   });
 
   Future<void> _toggleTheme() async {
-    final next = AppTheme.isDark ? ThemeMode.light : ThemeMode.dark;
-    AppTheme.themeModeNotifier.value = next;
+    AppTheme.toggleDarkMode();
     try {
       await LocalDbService.instance.setSettingValue(
+        'ui_theme_preset',
+        AppTheme.themePresetNotifier.value,
+      );
+      await LocalDbService.instance.setSettingValue(
         'ui_theme_mode',
-        next == ThemeMode.dark ? 'dark' : 'light',
+        AppTheme.isDark ? 'dark' : 'light',
       );
     } catch (_) {}
   }
@@ -41,11 +46,12 @@ class AdaptiveShell extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
-    final surface = theme.colorScheme.surface;
-    final onSurface = theme.colorScheme.onSurface;
-    final muted = isDark ? AppTheme.darkInkSecondary : AppTheme.inkMuted;
-    final border = isDark ? AppTheme.darkBorderSubtle : AppTheme.borderSubtle;
-    final indicator = isDark ? AppTheme.darkBgCard : AppTheme.bgCard;
+    final surface = AppTheme.surfaceOf(context);
+    final onSurface = AppTheme.inkOf(context);
+    final muted = AppTheme.mutedOf(context);
+    final border = AppTheme.borderOf(context);
+    final indicator = AppTheme.cardOf(context);
+    final accent = AppTheme.accentOf(context);
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -64,11 +70,11 @@ class AdaptiveShell extends StatelessWidget {
                     selectedIndex: currentIndex,
                     onDestinationSelected: onIndexChanged,
                     labelType: NavigationRailLabelType.all,
-                    indicatorColor: indicator,
-                    selectedIconTheme: IconThemeData(color: onSurface),
+                    indicatorColor: isDark ? accent.withAlpha(26) : indicator,
+                    selectedIconTheme: IconThemeData(color: isDark ? accent : onSurface),
                     unselectedIconTheme: IconThemeData(color: muted),
                     selectedLabelTextStyle: TextStyle(
-                      color: onSurface,
+                      color: isDark ? accent : onSurface,
                       fontSize: 11,
                       fontWeight: FontWeight.w600,
                     ),
@@ -89,7 +95,7 @@ class AdaptiveShell extends StatelessWidget {
                         child: Text(
                           '墨',
                           style: TextStyle(
-                            color: surface,
+                            color: AppTheme.onAccentOf(context),
                             fontWeight: FontWeight.w700,
                             fontSize: 15,
                           ),
@@ -130,38 +136,50 @@ class AdaptiveShell extends StatelessWidget {
           );
         }
 
-        // Phone (< 840dp): Zero redundant global top chrome — each tab owns its own crisp 48px header,
-        // paired with an ultra-clean hairline Qidian/iOS-style bottom NavigationBar (no bulky pill blob).
+        // Phone (< 840dp): Compact hairline bottom NavigationBar with Scheme-B soft tonal highlight.
+        // Secondary detail views pass hideBottomBar=true to reclaim 100% vertical viewport space.
         return Scaffold(
-          backgroundColor: theme.scaffoldBackgroundColor,
+          backgroundColor: AppTheme.canvasOf(context),
           body: SafeArea(
-            bottom: false,
+            bottom: hideBottomBar,
             child: body,
           ),
-          bottomNavigationBar: Container(
-            decoration: BoxDecoration(
-              color: surface,
-              border: Border(top: BorderSide(color: border, width: 0.7)),
-            ),
-            child: NavigationBar(
-              backgroundColor: surface,
-              surfaceTintColor: Colors.transparent,
-              elevation: 0,
-              indicatorColor: Colors.transparent,
-              selectedIndex: currentIndex,
-              onDestinationSelected: onIndexChanged,
-              height: 56,
-              destinations: items
-                  .map(
-                    (item) => NavigationDestination(
-                      icon: Icon(item.icon, size: 22, color: muted.withAlpha(185)),
-                      selectedIcon: Icon(item.icon, size: 22, color: onSurface),
-                      label: item.label,
-                    ),
-                  )
-                  .toList(),
-            ),
-          ),
+          bottomNavigationBar: hideBottomBar
+              ? null
+              : Container(
+                  decoration: BoxDecoration(
+                    color: surface,
+                    border: Border(top: BorderSide(color: border, width: 0.7)),
+                  ),
+                  child: NavigationBar(
+                    backgroundColor: surface,
+                    surfaceTintColor: Colors.transparent,
+                    elevation: 0,
+                    indicatorColor: Colors.transparent,
+                    selectedIndex: currentIndex,
+                    onDestinationSelected: onIndexChanged,
+                    height: 52,
+                    destinations: items
+                        .map(
+                          (item) => NavigationDestination(
+                            icon: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                              child: Icon(item.icon, size: 19.5, color: muted.withAlpha(190)),
+                            ),
+                            selectedIcon: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
+                              decoration: BoxDecoration(
+                                color: isDark ? accent.withAlpha(26) : indicator,
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Icon(item.icon, size: 19.5, color: isDark ? accent : onSurface),
+                            ),
+                            label: item.label,
+                          ),
+                        )
+                        .toList(),
+                  ),
+                ),
         );
       },
     );

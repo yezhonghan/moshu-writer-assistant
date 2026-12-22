@@ -85,29 +85,73 @@ class AppSettings {
       };
 
   factory AppSettings.fromMap(Map<String, String> m) => AppSettings(
-        llmBaseUrl: m['llm_base_url'] ?? 'https://api.deepseek.com/v1',
-        llmApiKey: m['llm_api_key'] ?? '',
-        llmModel: m['llm_model'] ?? 'deepseek-chat',
-        architectBaseUrl: m['architect_llm_base_url'] ?? '',
-        architectApiKey: m['architect_llm_api_key'] ?? '',
-        architectModel: m['architect_llm_model'] ?? 'deepseek-reasoner',
-        fastBaseUrl: m['fast_llm_base_url'] ?? '',
-        fastApiKey: m['fast_llm_api_key'] ?? '',
-        fastModel: m['fast_llm_model'] ?? '',
-        storageDirPath: m['storage_dir_path'] ?? '',
+        llmBaseUrl: (m['llm_base_url'] ?? 'https://api.deepseek.com/v1').trim(),
+        llmApiKey: (m['llm_api_key'] ?? '').trim(),
+        llmModel: (m['llm_model'] ?? 'deepseek-chat').trim(),
+        architectBaseUrl: (m['architect_llm_base_url'] ?? '').trim(),
+        architectApiKey: (m['architect_llm_api_key'] ?? '').trim(),
+        architectModel: (m['architect_llm_model'] ?? 'deepseek-reasoner').trim(),
+        fastBaseUrl: (m['fast_llm_base_url'] ?? '').trim(),
+        fastApiKey: (m['fast_llm_api_key'] ?? '').trim(),
+        fastModel: (m['fast_llm_model'] ?? '').trim(),
+        storageDirPath: (m['storage_dir_path'] ?? '').trim(),
         autoSyncMarkdown: _parseBoolSetting(m['auto_sync_markdown'], defaultValue: true),
         complianceEnabled: _parseBoolSetting(m['compliance_enabled'], defaultValue: true),
         reviewsInAiEnabled: _parseBoolSetting(m['reviews_in_ai_enabled'], defaultValue: true),
-        storageMode: m['storage_mode'] ?? 'local',
-        remoteDbUrl: m['remote_db_url'] ?? '',
-        remoteDbKey: m['remote_db_key'] ?? '',
-        objProvider: m['obj_provider'] ?? 's3',
-        objEndpoint: m['obj_endpoint'] ?? '',
-        objBucket: m['obj_bucket'] ?? '',
-        objRegion: m['obj_region'] ?? 'auto',
-        objAccessKey: m['obj_access_key'] ?? '',
-        objSecretKey: m['obj_secret_key'] ?? '',
+        storageMode: normalizeStorageMode(m['storage_mode'] ?? 'local'),
+        remoteDbUrl: (m['remote_db_url'] ?? m['pg_dsn'] ?? '').trim(),
+        remoteDbKey: (m['remote_db_key'] ?? '').trim(),
+        objProvider: (m['obj_provider'] ?? 's3').trim(),
+        objEndpoint: (m['obj_endpoint'] ?? '').trim(),
+        objBucket: (m['obj_bucket'] ?? '').trim(),
+        objRegion: ((m['obj_region'] ?? '').trim().isEmpty ? 'auto' : m['obj_region']!).trim(),
+        objAccessKey: (m['obj_access_key'] ?? '').trim(),
+        objSecretKey: (m['obj_secret_key'] ?? '').trim(),
       );
+
+  static String normalizeStorageMode(String raw) {
+    final s = raw.trim().toLowerCase();
+    if (s == 's3' || s == 'cos' || s == 'r2' || s == 'oss' || s == 'object_storage') {
+      return 'object_storage';
+    }
+    if (s == 'pg' || s == 'postgres' || s == 'postgresql' || s == 'remote_pg') {
+      return 'remote_pg';
+    }
+    if (s == 'supabase' || s == 'remote_backend' || s == 'remote') {
+      return s == 'supabase' ? 'supabase' : 'remote_backend';
+    }
+    return s.isEmpty ? 'local' : s;
+  }
+
+  /// Normalizes imported desktop/mobile settings JSON (`lkong_writer_config.json` / `moshu_writer_config.json`).
+  static Map<String, String> normalizeImportedMap(Map<String, dynamic> raw) {
+    final norm = <String, String>{};
+    raw.forEach((k, v) {
+      if (v == null) return;
+      norm[k.toString().trim()] = v.toString().trim();
+    });
+    if ((norm['remote_db_url'] ?? '').isEmpty && (norm['pg_dsn'] ?? '').isNotEmpty) {
+      norm['remote_db_url'] = norm['pg_dsn']!;
+    }
+    final rawMode = (norm['storage_mode'] ?? '').trim();
+    final hasObj = (norm['obj_endpoint'] ?? '').isNotEmpty && (norm['obj_bucket'] ?? '').isNotEmpty;
+    final hasPg = (norm['remote_db_url'] ?? '').isNotEmpty;
+    if (rawMode.isEmpty) {
+      if (hasObj) {
+        norm['storage_mode'] = 'object_storage';
+      } else if (hasPg) {
+        norm['storage_mode'] = 'remote_pg';
+      } else {
+        norm['storage_mode'] = 'local';
+      }
+    } else {
+      norm['storage_mode'] = normalizeStorageMode(rawMode);
+    }
+    return norm;
+  }
+
+  factory AppSettings.fromImportedMap(Map<String, dynamic> raw) =>
+      AppSettings.fromMap(normalizeImportedMap(raw));
 }
 
 class NovelProject {
@@ -503,7 +547,15 @@ class DeAiHit {
   final int line;
   final String match;
   final String tip;
-  DeAiHit({required this.line, required this.match, required this.tip});
+  final String category;
+  final String snippet;
+  DeAiHit({
+    required this.line,
+    required this.match,
+    required this.tip,
+    this.category = '',
+    this.snippet = '',
+  });
 }
 
 class DeAiReport {
@@ -530,7 +582,12 @@ class DeAiReport {
 class ComplianceReport {
   final bool passed;
   final List<DeAiHit> hits;
-  ComplianceReport({required this.passed, required this.hits});
+  final List<String> activePoisonRules;
+  ComplianceReport({
+    required this.passed,
+    required this.hits,
+    this.activePoisonRules = const [],
+  });
 }
 
 class SyncedBookReport {

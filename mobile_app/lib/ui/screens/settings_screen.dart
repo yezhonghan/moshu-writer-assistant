@@ -233,7 +233,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         backupData: data,
         customDirPath: _storageDirPath,
       );
-      _showSnack('Schema v3 全量压缩备份已导出至：\n$path');
+      _showSnack('Schema v4 全量压缩备份已导出至：\n$path');
     } catch (e) {
       _showSnack('导出全量备份失败: $e');
     } finally {
@@ -314,10 +314,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _ => '纯本地离线',
       };
 
+  Widget _buildSecretRevealButton(String keyName, {VoidCallback? onLocalChange}) {
+    final revealed = _revealedKeys[keyName] ?? false;
+    return IconButton(
+      tooltip: revealed ? '隐藏密钥' : '显示密钥',
+      icon: Icon(
+        revealed ? Icons.visibility_off_outlined : Icons.visibility_outlined,
+        size: 18,
+      ),
+      onPressed: () {
+        setState(() {
+          _revealedKeys[keyName] = !revealed;
+        });
+        onLocalChange?.call();
+      },
+    );
+  }
+
   Future<void> _pushPhoneSettingsSubPage({
     required String title,
     required String subtitle,
     required Widget Function(BuildContext ctx, StateSetter setPageState) contentBuilder,
+    bool showSaveAction = true,
   }) async {
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
@@ -328,13 +346,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
             final ink = AppTheme.inkOf(sCtx);
             final muted = AppTheme.mutedOf(sCtx);
             return Scaffold(
+              backgroundColor: AppTheme.canvasOf(sCtx),
               appBar: AppBar(
                 titleSpacing: 0,
                 backgroundColor: surface,
                 foregroundColor: ink,
                 bottom: PreferredSize(
-                  preferredSize: const Size.fromHeight(1),
-                  child: Divider(height: 1, color: border),
+                  preferredSize: const Size.fromHeight(0.8),
+                  child: Divider(height: 0.8, color: border),
                 ),
                 title: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -343,26 +362,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     Text(subtitle, style: TextStyle(fontSize: 11, color: muted)),
                   ],
                 ),
-                actions: [
-                  Padding(
-                    padding: const EdgeInsets.only(right: 10),
-                    child: FilledButton(
-                      onPressed: () async {
-                        await _save();
-                        if (mounted) setState(() {});
-                      },
-                      style: FilledButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                        minimumSize: Size.zero,
-                      ),
-                      child: const Text('保存', style: TextStyle(fontSize: 12)),
-                    ),
-                  ),
-                ],
+                actions: showSaveAction
+                    ? [
+                        Padding(
+                          padding: const EdgeInsets.only(right: 10),
+                          child: FilledButton(
+                            onPressed: () async {
+                              await _save();
+                              if (mounted) setState(() {});
+                            },
+                            style: FilledButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                              minimumSize: Size.zero,
+                            ),
+                            child: const Text('保存', style: TextStyle(fontSize: 12)),
+                          ),
+                        ),
+                      ]
+                    : null,
               ),
-              body: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(14, 14, 14, 32),
-                child: contentBuilder(sCtx, setPageState),
+              body: SafeArea(
+                top: false,
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(14, 14, 14, 32),
+                  child: contentBuilder(sCtx, setPageState),
+                ),
               ),
             );
           },
@@ -373,7 +397,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Widget _buildPhoneSettingsHub() {
-    final surface = AppTheme.surfaceOf(context);
     final canvas = AppTheme.canvasOf(context);
     final border = AppTheme.borderOf(context);
     final ink = AppTheme.inkOf(context);
@@ -383,11 +406,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final writerModelName = _t2Model.text.trim().isNotEmpty ? _t2Model.text.trim() : '未设置模型';
     final objConfigured = _objEndpointCtrl.text.trim().isNotEmpty && _objBucketCtrl.text.trim().isNotEmpty;
 
-    Widget groupedBand(List<Widget> children) => Container(
-          decoration: BoxDecoration(
-            color: surface,
-            border: Border.symmetric(horizontal: BorderSide(color: border, width: 0.7)),
-          ),
+    Widget groupedBand(List<Widget> children) => EditorialCard(
+          margin: const EdgeInsets.symmetric(horizontal: 12),
+          padding: EdgeInsets.zero,
+          radius: 10,
           child: Column(children: children),
         );
 
@@ -397,7 +419,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           PhoneTopBar(
-            leading: Text('设置', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700, color: ink, letterSpacing: -0.2)),
+            leading: Text('设置', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: ink, letterSpacing: -0.2)),
           ),
           Expanded(
             child: ListView(
@@ -405,39 +427,43 @@ class _SettingsScreenState extends State<SettingsScreen> {
               children: [
                 const EditorialSectionHeader(title: '外观与创作偏好'),
                 groupedBand([
-                  ValueListenableBuilder<ThemeMode>(
-                    valueListenable: AppTheme.themeModeNotifier,
-                    builder: (context, mode, _) {
-                      final isDark = mode == ThemeMode.dark;
+                  ValueListenableBuilder<String>(
+                    valueListenable: AppTheme.themePresetNotifier,
+                    builder: (context, presetId, _) {
+                      final activePreset = AppTheme.presetById(presetId);
                       return Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
-                        child: Row(
+                        padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Icon(isDark ? Icons.dark_mode_outlined : Icons.light_mode_outlined, size: 19, color: ink),
-                            const SizedBox(width: 13),
-                            Expanded(
-                              child: Text('界面主题', style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w500, color: ink)),
+                            Row(
+                              children: [
+                                Icon(
+                                  activePreset.isDark ? Icons.dark_mode_outlined : Icons.palette_outlined,
+                                  size: 18,
+                                  color: AppTheme.accentOf(context),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text('高定配色主题', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: ink)),
+                                ),
+                                Text(
+                                  activePreset.name,
+                                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppTheme.accentOf(context)),
+                                ),
+                              ],
                             ),
-                            SizedBox(
-                              width: 108,
-                              child: EditorialSegmentedControl<ThemeMode>(
-                                items: const [(ThemeMode.light, '素纸'), (ThemeMode.dark, '墨夜')],
-                                selected: mode,
-                                onChanged: (next) async {
-                                  AppTheme.themeModeNotifier.value = next;
-                                  await _db.setSettingValue('ui_theme_mode', next == ThemeMode.dark ? 'dark' : 'light');
-                                },
-                              ),
-                            ),
+                            const SizedBox(height: 10),
+                            const MoshuThemePickerList(compact: true),
                           ],
                         ),
                       );
                     },
                   ),
-                  Divider(height: 0.7, thickness: 0.7, indent: 48, color: border),
+                  Divider(height: 0.7, thickness: 0.7, indent: 14, endIndent: 14, color: border),
                   SwitchListTile(
                     dense: true,
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
                     title: Text('平台违禁词本地风控', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: ink)),
                     subtitle: Text('码字体检时自动扫描平台合规红线', style: TextStyle(fontSize: 11.5, color: muted)),
                     value: _complianceEnabled,
@@ -446,10 +472,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       await _db.saveSettings(_collectSettings());
                     },
                   ),
-                  Divider(height: 0.7, thickness: 0.7, indent: 16, color: border),
+                  Divider(height: 0.7, thickness: 0.7, indent: 14, endIndent: 14, color: border),
                   SwitchListTile(
                     dense: true,
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
                     title: Text('读者评论参与拆书与生成', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: ink)),
                     subtitle: Text('关闭后仍可正常浏览与导出 TXT+书评', style: TextStyle(fontSize: 11.5, color: muted)),
                     value: _reviewsInAiEnabled,
@@ -583,6 +609,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     icon: Icons.inventory_2_outlined,
                     title: '本地备份与跨端迁移',
                     subtitle: _storageDirPath.isEmpty ? '默认文档目录 · Schema v4 全量备份' : _storageDirPath,
+                    showDivider: true,
                     onTap: () => _pushPhoneSettingsSubPage(
                       title: '本地备份与跨端迁移',
                       subtitle: '导出目录 · 全量压缩备份 · 配置 JSON 迁移',
@@ -611,6 +638,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       _pushPhoneSettingsSubPage(
                         title: '系统诊断日志',
                         subtitle: '自动脱敏密钥 · 支持导出 .md / .json / .log 排查问题',
+                        showSaveAction: false,
                         contentBuilder: (ctx, setPageState) => _buildSystemLogsCard(
                           onStateUpdated: () => setPageState(() {}),
                         ),
@@ -643,7 +671,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           children: [
             const Text('配置文件导入 / 导出（跨端迁移）', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold)),
             const SizedBox(height: 6),
-            const Text('可将模型路由、远程库与对象存储配置导出为 JSON，或在 Web/手机/平板间一键导入。', style: TextStyle(fontSize: 11.5, color: Colors.grey)),
+            Text('可将模型路由、远程库与对象存储配置导出为 JSON，或在 Web/手机/平板间一键导入。', style: TextStyle(fontSize: 11.5, color: AppTheme.mutedOf(context))),
             const SizedBox(height: 10),
             Wrap(
               spacing: 8,
@@ -653,8 +681,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   onPressed: () async {
                     final s = _collectSettings();
                     await _db.saveSettings(s);
+                    final expMap = s.toSettingsMap()
+                      ..['pg_dsn'] = s.remoteDbUrl
+                      ..['embedding_mode'] = (await _db.getSettingValue('embedding_mode')) ?? 'local_hybrid'
+                      ..['embedding_base_url'] = (await _db.getSettingValue('embedding_base_url')) ?? ''
+                      ..['embedding_api_key'] = (await _db.getSettingValue('embedding_api_key')) ?? ''
+                      ..['embedding_model'] = (await _db.getSettingValue('embedding_model')) ?? '';
                     final path = await _storage.exportConfigJson(
-                      settingsMap: s.toSettingsMap(),
+                      settingsMap: expMap,
                       customDirPath: _storageDirPath,
                     );
                     _showSnack('配置已导出至：\n$path');
@@ -671,8 +705,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       final rawMap = parsed['settings'] is Map
                           ? Map<String, dynamic>.from(parsed['settings'] as Map)
                           : parsed;
-                      final strMap = rawMap.map((k, v) => MapEntry(k.toString(), v.toString()));
-                      await _db.saveSettings(AppSettings.fromMap(strMap));
+                      final normMap = AppSettings.normalizeImportedMap(rawMap);
+                      await _db.saveSettings(AppSettings.fromMap(normMap));
+                      for (final ek in const ['embedding_mode', 'embedding_base_url', 'embedding_api_key', 'embedding_model']) {
+                        if (normMap.containsKey(ek)) {
+                          await _db.setSettingValue(ek, normMap[ek]!);
+                        }
+                      }
                       await _load();
                       onStateUpdated?.call();
                       _showSnack('配置导入成功，已立即生效！');
@@ -700,16 +739,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
           children: [
             const Text('对象存储 (S3 / 阿里云OSS / R2 / MinIO / Supabase)', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold)),
             const SizedBox(height: 10),
-            DropdownButtonFormField<String>(
-              initialValue: _objProvider,
-              isExpanded: true,
-              decoration: const InputDecoration(labelText: '对象存储类型'),
+            EditorialSegmentedControl<String>(
               items: const [
-                DropdownMenuItem(value: 's3', child: Text('S3 兼容（阿里云OSS / 腾讯云COS / R2 / MinIO）')),
-                DropdownMenuItem(value: 'supabase_storage', child: Text('Supabase Storage')),
+                ('s3', 'S3 兼容（OSS/R2/COS）'),
+                ('supabase_storage', 'Supabase Storage'),
               ],
+              selected: _objProvider == 'supabase_storage' ? 'supabase_storage' : 's3',
               onChanged: (v) {
-                setState(() => _objProvider = v ?? 's3');
+                setState(() => _objProvider = v);
                 onStateUpdated?.call();
               },
             ),
@@ -724,9 +761,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ],
             ),
             const SizedBox(height: 8),
-            TextField(controller: _objKeyCtrl, obscureText: true, decoration: const InputDecoration(labelText: 'Access Key / Supabase Key')),
+            TextField(
+              controller: _objKeyCtrl,
+              obscureText: !(_revealedKeys['obj_key'] ?? false),
+              decoration: InputDecoration(
+                labelText: 'Access Key / Supabase Key',
+                suffixIcon: _buildSecretRevealButton('obj_key', onLocalChange: onStateUpdated),
+              ),
+            ),
             const SizedBox(height: 8),
-            TextField(controller: _objSecretCtrl, obscureText: true, decoration: const InputDecoration(labelText: 'Secret Key（Supabase 可留空）')),
+            TextField(
+              controller: _objSecretCtrl,
+              obscureText: !(_revealedKeys['obj_secret'] ?? false),
+              decoration: InputDecoration(
+                labelText: 'Secret Key（Supabase 可留空）',
+                suffixIcon: _buildSecretRevealButton('obj_secret', onLocalChange: onStateUpdated),
+              ),
+            ),
             const SizedBox(height: 10),
             Wrap(
               spacing: 8,
@@ -743,6 +794,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           onStateUpdated?.call();
                           try {
                             final s = _collectSettings();
+                            if (s.storageMode != 'object_storage') {
+                              s.storageMode = 'object_storage';
+                              _storageMode = 'object_storage';
+                            }
                             await _db.saveSettings(s);
                             final url = await _obj.uploadBytes(
                               settings: s,
@@ -772,6 +827,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           onStateUpdated?.call();
                           try {
                             final s = _collectSettings();
+                            if (s.storageMode != 'object_storage') {
+                              s.storageMode = 'object_storage';
+                              _storageMode = 'object_storage';
+                            }
                             await _db.saveSettings(s);
                             final cnt = await _obj.pushWorkspaceToCloud(s, _db);
                             if (mounted) setState(() => _objStatus = '已上传 $cnt 部作品到对象存储（sync/moshu_cloud_sync.json）');
@@ -794,7 +853,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             builder: (ctx) => AlertDialog(
                               title: const Text('确认从云端拉取合并', style: TextStyle(fontSize: 16)),
                               content: const Text(
-                                '即将从对象存储拉取 sync/moshu_cloud_sync.json 并合并到本地，同名作品与章节将以云端版本为准更新。',
+                                '即将从对象存储拉取 sync/moshu_cloud_sync.json、参考书库与拆书榜单并合并到本地，同名作品与章节将以云端版本为准更新。',
                                 style: TextStyle(fontSize: 13, height: 1.5),
                               ),
                               actions: [
@@ -811,9 +870,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           onStateUpdated?.call();
                           try {
                             final s = _collectSettings();
+                            if (s.storageMode != 'object_storage') {
+                              s.storageMode = 'object_storage';
+                              _storageMode = 'object_storage';
+                            }
                             await _db.saveSettings(s);
                             final cnt = await _obj.pullWorkspaceFromCloud(s, _db);
-                            if (mounted) setState(() => _objStatus = '已从对象存储拉取并合并 $cnt 部作品到本地');
+                            var disc = const <String, int>{};
+                            try {
+                              disc = await _obj.pullAllDiscoveryFromCloud(s, _db);
+                            } catch (_) {}
+                            final ragCnt = disc['rag_books'] ?? 0;
+                            final repCnt = disc['book_reports'] ?? 0;
+                            final rankCnt = disc['rank_lists'] ?? 0;
+                            if (mounted) {
+                              setState(() => _objStatus =
+                                  '已从对象存储拉取并合并 $cnt 部作品、$ragCnt 本参考书、$repCnt 份拆书、$rankCnt 个榜单到本地');
+                            }
                           } catch (e) {
                             if (mounted) setState(() => _objStatus = '云同步拉取失败: $e');
                           } finally {
@@ -856,11 +929,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
             const SizedBox(height: 8),
             TextField(
               controller: _remoteKeyCtrl,
-              obscureText: true,
+              obscureText: !(_revealedKeys['remote_key'] ?? false),
               decoration: InputDecoration(
                 labelText: _storageMode == 'supabase'
                     ? 'Supabase API Key / Bearer Token'
                     : '认证 Token（可选）',
+                suffixIcon: _buildSecretRevealButton('remote_key', onLocalChange: onStateUpdated),
               ),
             ),
             const SizedBox(height: 10),
@@ -961,9 +1035,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
           children: [
             const Text('存储文件夹与全量数据备份 / 恢复（Schema v4 · 跨端互通）', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold)),
             const SizedBox(height: 4),
-            const Text(
+            Text(
               '支持直接导入桌面/Web 端导出的 .json.gz 或 .json 全量业务备份，恢复作品、章节、卷记忆与参考书库（不动本机 API 配置）。',
-              style: TextStyle(fontSize: 11.5, color: Colors.grey),
+              style: TextStyle(fontSize: 11.5, color: AppTheme.mutedOf(context)),
             ),
             const SizedBox(height: 10),
             Row(
@@ -1076,9 +1150,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ],
                 ),
                 const SizedBox(height: 4),
-                const Text(
+                Text(
                   'App 100% 本地运行（内置 SQLite），外接任意 OpenAI 兼容接口即可使用 AI 能力。',
-                  style: TextStyle(fontSize: 11.5, color: Colors.grey),
+                  style: TextStyle(fontSize: 11.5, color: AppTheme.mutedOf(context)),
                 ),
                 const SizedBox(height: 12),
               ],
@@ -1172,7 +1246,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   const Text('界面外观主题', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
                                   Text(
                                     isDark ? '当前：墨夜深色（Graphite Dark）' : '当前：素纸浅色（Editorial Light）',
-                                    style: const TextStyle(fontSize: 11, color: Colors.grey),
+                                    style: TextStyle(fontSize: 11, color: AppTheme.mutedOf(context)),
                                   ),
                                 ],
                               ),
@@ -1185,7 +1259,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               selected: {mode},
                               onSelectionChanged: (sel) async {
                                 final next = sel.first;
-                                AppTheme.themeModeNotifier.value = next;
+                                final presetId = next == ThemeMode.dark ? 'obsidian' : 'editorial';
+                                AppTheme.setPreset(presetId);
+                                await _db.setSettingValue('ui_theme_preset', presetId);
                                 await _db.setSettingValue('ui_theme_mode', next == ThemeMode.dark ? 'dark' : 'light');
                               },
                             ),
@@ -1204,7 +1280,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       children: [
                         const Text('配置文件导入 / 导出（跨端迁移）', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold)),
                         const SizedBox(height: 6),
-                        const Text('可将模型路由、远程库与对象存储配置导出为 JSON，或在 Web/手机/平板间一键导入。', style: TextStyle(fontSize: 11, color: Colors.grey)),
+                        Text('可将模型路由、远程库与对象存储配置导出为 JSON，或在 Web/手机/平板间一键导入。', style: TextStyle(fontSize: 11, color: AppTheme.mutedOf(context))),
                         const SizedBox(height: 8),
                         Wrap(
                           spacing: 8,
@@ -1520,9 +1596,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       children: [
                         const Text('存储文件夹与全量数据备份 / 恢复（Schema v4 · 跨端互通）', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold)),
                         const SizedBox(height: 4),
-                        const Text(
+                        Text(
                           '支持直接导入桌面/Web 端导出的 .json.gz 或 .json 全量业务备份，恢复作品、章节、卷记忆与参考书库（不动本机 API 配置）。',
-                          style: TextStyle(fontSize: 11, color: Colors.grey),
+                          style: TextStyle(fontSize: 11, color: AppTheme.mutedOf(context)),
                         ),
                         const SizedBox(height: 8),
                         Row(
@@ -1679,6 +1755,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final lvCounts = (_logsData?['level_counts'] as Map?) ?? const {};
     final total = (_logsData?['all_total'] as num?)?.toInt() ?? 0;
     final errCnt = ((lvCounts['ERROR'] as num?)?.toInt() ?? 0) + ((lvCounts['CRITICAL'] as num?)?.toInt() ?? 0);
+    final warnCnt = (lvCounts['WARNING'] as num?)?.toInt() ?? 0;
     final parseCnt = (lvCounts['PARSE'] as num?)?.toInt() ?? 0;
     final slowCnt = (lvCounts['SLOW'] as num?)?.toInt() ?? 0;
     final ink = AppTheme.inkOf(context);
@@ -1713,7 +1790,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ],
             ),
             Text(
-              '错误 $errCnt · 解析异常 $parseCnt · 慢请求(>1s) $slowCnt（已自动脱敏密钥与 Cookie）',
+              '错误 $errCnt · 警告 $warnCnt · 解析 $parseCnt · 慢请求(>1s) $slowCnt（已自动脱敏密钥与 Cookie）',
               style: TextStyle(fontSize: 11.5, color: muted),
             ),
             const SizedBox(height: 10),
@@ -1721,7 +1798,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               spacing: 6,
               runSpacing: 6,
               children: [
-                for (final lv in const [('all', '全部'), ('ERROR', '错误'), ('PARSE', '解析'), ('SLOW', '慢请求')])
+                for (final lv in const [('all', '全部'), ('ERROR', '错误'), ('WARNING', '警告'), ('PARSE', '解析'), ('SLOW', '慢请求')])
                   ChoiceChip(
                     label: Text(lv.$2, style: const TextStyle(fontSize: 11)),
                     visualDensity: VisualDensity.compact,
@@ -1921,29 +1998,32 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
             ],
             const SizedBox(height: 10),
-            TextField(controller: urlCtrl, decoration: const InputDecoration(labelText: 'Base URL (如 https://api.deepseek.com/v1)')),
+            TextField(
+              controller: urlCtrl,
+              decoration: InputDecoration(
+                labelText: tierKey == 'writer'
+                    ? 'Base URL (如 https://api.deepseek.com/v1)'
+                    : 'Base URL（留空复用 T2 主力模型）',
+              ),
+            ),
             const SizedBox(height: 8),
-            TextField(controller: modelCtrl, decoration: const InputDecoration(labelText: 'Model (如 deepseek-chat)')),
+            TextField(
+              controller: modelCtrl,
+              decoration: InputDecoration(
+                labelText: switch (tierKey) {
+                  'architect' => 'Model（如 deepseek-reasoner，留空复用 T2）',
+                  'fast' => 'Model（如 qwen-flash，留空复用 T2）',
+                  _ => 'Model (如 deepseek-chat)',
+                },
+              ),
+            ),
             const SizedBox(height: 8),
             TextField(
               controller: keyCtrl,
               obscureText: !(_revealedKeys[tierKey] ?? false),
               decoration: InputDecoration(
-                labelText: 'API Key',
-                suffixIcon: IconButton(
-                  icon: Icon(
-                    (_revealedKeys[tierKey] ?? false)
-                        ? Icons.visibility_off_outlined
-                        : Icons.visibility_outlined,
-                    size: 18,
-                  ),
-                  onPressed: () {
-                    setState(() {
-                      _revealedKeys[tierKey] = !(_revealedKeys[tierKey] ?? false);
-                    });
-                    onLocalChange?.call();
-                  },
-                ),
+                labelText: tierKey == 'writer' ? 'API Key' : 'API Key（留空复用 T2）',
+                suffixIcon: _buildSecretRevealButton(tierKey, onLocalChange: onLocalChange),
               ),
             ),
           ],

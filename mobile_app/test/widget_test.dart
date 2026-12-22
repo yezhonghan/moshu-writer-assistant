@@ -331,15 +331,21 @@ void main() {
     await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 250)));
     await tester.pumpAndSettle();
 
+    // Default home tab is 项目库 with 4-tile shortcut strip
     expect(find.byType(NavigationBar), findsOneWidget);
+    expect(find.text('灵感抽卡'), findsOneWidget);
     expect(tester.takeException(), isNull);
 
-    // Verify minimalist phone writer bottom utility bar (目录 sheet, 参考篮 page, AI 写作 sheet)
+    // Switch to 写作台 and verify full-screen 目录 page + AI 写作 sheet
+    await tester.tap(find.text('写作台').last);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
     await tester.tap(find.text('目录'));
     await tester.pumpAndSettle();
     expect(find.text('作品与章节目录'), findsOneWidget);
     expect(tester.takeException(), isNull);
-    await tester.tapAt(const Offset(180, 40));
+    await tester.pageBack();
     await tester.pumpAndSettle();
 
     await tester.tap(find.text('AI 写作'));
@@ -349,8 +355,8 @@ void main() {
     await tester.tapAt(const Offset(180, 40));
     await tester.pumpAndSettle();
 
-    // Switch bottom navigation tabs
-    for (final label in ['项目库', '拆书库', '设置']) {
+    // Switch remaining bottom navigation tabs (拆书库 with collapsible sidebar & 设置 with 5 themes)
+    for (final label in ['拆书库', '设置', '项目库']) {
       await tester.tap(find.text(label).last);
       await tester.pump();
       await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 500)));
@@ -892,7 +898,7 @@ void main() {
     });
     await tester.pumpAndSettle();
 
-    // 1. Project Bookshelf -> 「新建」Sheet -> Quick Create pushes full-screen page (no cramped AlertDialog on phone)
+    // 1. Project Bookshelf -> 「快速立项」shortcut tile pushes full-screen page (no cramped AlertDialog on phone)
     await tester.runAsync(() async {
       await tester.tap(find.text('项目库').last);
       await Future.delayed(const Duration(milliseconds: 120));
@@ -902,11 +908,9 @@ void main() {
       await tester.tap(find.byIcon(Icons.arrow_back_rounded));
       await tester.pumpAndSettle();
     }
-    expect(find.text('我的作品'), findsOneWidget);
-    await tester.tap(find.text('新建').first);
-    await tester.pumpAndSettle();
-    expect(find.text('快速立项新小说'), findsOneWidget);
-    await tester.tap(find.text('快速立项新小说'));
+    expect(find.text('灵感抽卡'), findsOneWidget);
+    expect(find.text('快速立项'), findsOneWidget);
+    await tester.tap(find.text('快速立项').first);
     await tester.pumpAndSettle();
     expect(find.byType(Dialog), findsNothing);
     expect(find.text('作品基础设定'), findsOneWidget);
@@ -914,14 +918,18 @@ void main() {
     await tester.pageBack();
     await tester.pumpAndSettle();
 
-    // 2. Settings Hub -> AI Model Routing pushes dedicated 2nd-level page
+    // 2. Settings Hub -> 5-Theme picker + AI Model Routing pushes dedicated 2nd-level page
     await tester.runAsync(() async {
       await tester.tap(find.text('设置').last);
       await Future.delayed(const Duration(milliseconds: 120));
     });
     await tester.pumpAndSettle();
-    expect(find.text('AI 模型路由（T2 / T1 / T3）'), findsOneWidget);
-    await tester.tap(find.text('AI 模型路由（T2 / T1 / T3）'));
+    expect(find.text('高定配色主题'), findsOneWidget);
+    final routingTile = find.text('AI 模型路由（T2 / T1 / T3）');
+    await tester.ensureVisible(routingTile);
+    await tester.pumpAndSettle();
+    expect(routingTile, findsOneWidget);
+    await tester.tap(routingTile);
     await tester.pumpAndSettle();
     expect(find.text('AI 模型路由配置'), findsOneWidget);
     expect(find.text('一键校验全部挡位连通性'), findsOneWidget);
@@ -929,13 +937,13 @@ void main() {
     await tester.pageBack();
     await tester.pumpAndSettle();
 
-    // 3. Discovery Hub -> RAG Library opens full-screen chunks browser page
+    // 3. Discovery Hub -> Collapsible rank sidebar & RAG Library opens full-screen chunks browser page
     await tester.runAsync(() async {
       await tester.tap(find.text('拆书库').last);
       await Future.delayed(const Duration(milliseconds: 150));
     });
     await tester.pumpAndSettle();
-    final ragTab = find.textContaining('参考书库 (').first;
+    final ragTab = find.textContaining('书库(').first;
     await tester.ensureVisible(ragTab);
     await tester.pumpAndSettle();
     await tester.runAsync(() async {
@@ -1269,5 +1277,247 @@ void main() {
     expect((blocked['notice'] ?? '').toString(), contains('冷却'));
 
     crawler.resetRateAndRiskGuardsForTest();
+  });
+
+  test('All 5 themes enforce concrete non-white Chip label contrast & m.qidian.com mobile rank parser extracts clean titles', () {
+    // 1. Regression guard: ChipThemeData.labelStyle & secondaryLabelStyle MUST have concrete non-null color
+    //    (using WidgetStateTextStyle here yields null .color in RawChip DefaultTextStyle -> invisible white text!)
+    for (final p in AppTheme.presets) {
+      final td = AppTheme.themeForPreset(p.id);
+      final ls = td.chipTheme.labelStyle;
+      final sls = td.chipTheme.secondaryLabelStyle;
+      expect(ls?.color, isNotNull, reason: 'Preset ${p.id} chip labelStyle.color must be concrete');
+      expect(sls?.color, isNotNull, reason: 'Preset ${p.id} chip secondaryLabelStyle.color must be concrete');
+      final bgLum = (td.chipTheme.backgroundColor ?? p.surface).computeLuminance();
+      final fgLum = ls!.color!.computeLuminance();
+      final ratio = (bgLum > fgLum ? (bgLum + 0.05) / (fgLum + 0.05) : (fgLum + 0.05) / (bgLum + 0.05));
+      expect(ratio, greaterThan(4.5), reason: 'Preset ${p.id} unselected ChoiceChip contrast ratio must exceed 4.5:1');
+    }
+
+    // 2. Regression guard: m.qidian.com mobile HTML wraps <h4> title + <p class="book-desc"> inside <a class="book-layout">
+    const mobileQidianHtml = '''
+      <ol class="book-ol">
+        <li class="book-li">
+          <a href="//m.qidian.com/book/103999001/" class="book-layout">
+            <img src="//bookcover.yuewen.com/qdbimg/349573/103999001/150" class="book-cover" />
+            <div class="book-cell">
+              <h4 class="book-title">夜无疆</h4>
+              <p class="book-desc">那一天太阳落下再也没有升起，长夜降临人间，少年提灯前行。</p>
+              <div class="book-meta">
+                <div class="book-meta-l"><span class="book-author">辰东</span></div>
+                <div class="book-meta-r"><em class="tag-small">玄幻</em><em class="tag-small">连载</em><em class="tag-small">128.5万字</em></div>
+              </div>
+            </div>
+          </a>
+        </li>
+      </ol>
+    ''';
+    final parsedMob = RankCrawlerMobileService.parseQidianRankHtml(mobileQidianHtml, topN: 10);
+    expect(parsedMob.length, 1);
+    expect(parsedMob.first['title'], '夜无疆');
+    expect(parsedMob.first['author'], '辰东');
+    expect(parsedMob.first['category'], '玄幻');
+    expect((parsedMob.first['synopsis'] ?? '').toString(), contains('长夜降临'));
+    expect((parsedMob.first['stats_text'] ?? '').toString(), contains('128.5万字'));
+  });
+
+  test('EPUB/GBK decoding, lkong_writer_config normalization, beat_sheet prompt, poison rules, and stats cleanup', () {
+    final storage = StorageExportService.instance;
+    final sampleProj = NovelProject(
+      title: '测试书',
+      genre: '玄幻',
+      worldBible: '## 市场读者毒点避坑红线\n- 【严禁圣母心 / 强行原谅仇人】',
+      createdAt: '2026-01-01',
+      updatedAt: '2026-01-01',
+    );
+    final epubBytes = storage.buildEpubBytes(sampleProj, [
+      Chapter(projectId: 1, chapterNum: 1, title: '第一章 破局', content: '寒风吹过城门。', updatedAt: '2026-01-01'),
+      Chapter(projectId: 1, chapterNum: 2, title: '第二章 反杀', content: '刀锋落定，尘埃散尽。', updatedAt: '2026-01-01'),
+    ]);
+    final extractedEpub = storage.extractTextFromFileBytes('sample.epub', epubBytes);
+    expect(extractedEpub, contains('第一章 破局'));
+    expect(extractedEpub, contains('寒风吹过城门。'));
+    expect(extractedEpub, contains('第二章 反杀'));
+    expect(extractedEpub, isNot(contains('<xhtml')));
+
+    final gbkSample = gbk.encode('第一章 初入边陲\n少年握紧长刀。');
+    expect(storage.extractTextFromFileBytes('gbk_novel.txt', gbkSample), contains('初入边陲'));
+
+    final imported = AppSettings.fromImportedMap({
+      'app': 'lkong_writer_settings',
+      'pg_dsn': ' postgres://127.0.0.1:5432/db ',
+      'obj_provider': 's3',
+      'obj_endpoint': ' https://cos.ap-beijing.myqcloud.com ',
+      'obj_bucket': ' novel ',
+      'obj_access_key': ' AKID_TRIM ',
+      'obj_secret_key': ' SECRET_TRIM ',
+    });
+    expect(imported.remoteDbUrl, 'postgres://127.0.0.1:5432/db');
+    expect(imported.objAccessKey, 'AKID_TRIM');
+    expect(imported.objSecretKey, 'SECRET_TRIM');
+    expect(imported.storageMode, 'object_storage');
+
+    final beatMsgs = WebnovelEngine.buildWriterMessages(
+      project: sampleProj,
+      mode: 'beat_sheet',
+      platformStyle: PlatformStyle.qidianClassic,
+      instruction: '',
+      draftText: '',
+      chapterOutline: '',
+      referenceChunks: const [],
+      includeWorldBible: true,
+      includeCharacters: false,
+      targetWords: 2000,
+    );
+    expect(beatMsgs.first['content'], contains('严禁撰写连贯小说正文'));
+    expect(beatMsgs.last['content'], isNot(contains('请继续撰写下一段正文')));
+    expect(beatMsgs.last['content'], contains('节拍'));
+
+    final comp = WebnovelEngine.runComplianceCheck(
+      '他心软了，冷哼一声：今天暂且放你一马。',
+      worldBible: sampleProj.worldBible,
+    );
+    expect(comp.passed, false);
+    expect(comp.activePoisonRules, contains('严禁圣母心 / 强行原谅仇人'));
+    expect(comp.hits.map((h) => h.match), contains('放你一马'));
+
+    expect(
+      RankCrawlerMobileService.cleanRankStatsText('连载中 | 在读： | | 12.3万 | 悬疑脑洞 | 最近更新：', category: '悬疑脑洞'),
+      '连载中 · 在读：12.3万',
+    );
+  });
+
+  test('LocalDesktopBridgeServer handles extended v4 routes, EPUB export, poison rules, and theme sync', () async {
+    await HttpOverrides.runWithHttpOverrides(() async {
+      final prevThemeMode = AppTheme.themeModeNotifier.value;
+      final bridge = LocalDesktopBridgeServer.instance;
+      final baseUrl = await bridge.ensureStarted();
+      final client = HttpClient();
+
+      Future<({int status, String body, List<int> bytes, String contentType})> reqJson(
+        String method,
+        String path, [
+        Map<String, dynamic>? body,
+      ]) async {
+        final r = await client.openUrl(method, Uri.parse(baseUrl).resolve(path));
+        if (body != null) {
+          r.headers.contentType = ContentType.json;
+          r.add(utf8.encode(jsonEncode(body)));
+        }
+        final resp = await r.close();
+        final bytes = await resp.expand((e) => e).toList();
+        final ct = resp.headers.contentType?.mimeType ?? '';
+        return (status: resp.statusCode, body: utf8.decode(bytes, allowMalformed: true), bytes: bytes, contentType: ct);
+      }
+
+      try {
+        // 1. Settings import (pg_dsn + embedding_mode) & embedding test
+        final imp = await reqJson('POST', '/api/settings/import', {
+          'settings': {
+            'pg_dsn': 'postgres://127.0.0.1/moshu',
+            'embedding_mode': 'local_hybrid',
+            'obj_endpoint': 'https://cos.example.com',
+            'obj_bucket': 'bucket1',
+            'obj_access_key': ' KEY_A ',
+            'obj_secret_key': ' SEC_B ',
+          }
+        });
+        expect(imp.status, 200);
+        final sGet = await reqJson('GET', '/api/settings');
+        final sMap = jsonDecode(sGet.body) as Map<String, dynamic>;
+        expect(sMap['embedding_mode'], 'local_hybrid');
+        final embTest = await reqJson('POST', '/api/settings/test', {'tier': 'embedding'});
+        expect(embTest.status, 200);
+        expect(jsonDecode(embTest.body)['ok'], isTrue);
+
+        // 2. Theme sync endpoint toggles Light <-> Dark cleanly
+        final tDark = await reqJson('POST', '/api/_mobile/theme', {'theme': 'dark'});
+        expect(tDark.status, 200);
+        expect(AppTheme.themeModeNotifier.value, ThemeMode.dark);
+        await reqJson('POST', '/api/_mobile/theme', {'theme': 'light'});
+        expect(AppTheme.themeModeNotifier.value, ThemeMode.light);
+
+        // 3. Project, chapter, scenes/assemble, pacing-radar, foreshadow-dashboard, export-epub, compliance poison check
+        final projRes = await reqJson('POST', '/api/projects', {
+          'title': '桥接测试书',
+          'genre': '玄幻',
+          'world_bible': '## 市场读者毒点避坑红线\n- 【严禁圣母心 / 强行原谅仇人】',
+        });
+        expect(projRes.status, 200);
+        final pid = (jsonDecode(projRes.body)['id'] as num).toInt();
+
+        final chRes = await reqJson('POST', '/api/projects/$pid/chapters', {
+          'chapter_num': 1,
+          'title': '第一章 测试',
+          'content': '初始内容',
+        });
+        final cid = (jsonDecode(chRes.body)['id'] as num).toInt();
+
+        await reqJson('POST', '/api/projects/$pid/chapters/$cid/scenes', {
+          'scene_order': 1,
+          'title': '场景一',
+          'content': '黑夜微雨，刀光骤起。',
+        });
+        final asmRes = await reqJson('POST', '/api/projects/$pid/chapters/$cid/scenes/assemble', {});
+        expect(asmRes.status, 200);
+        expect(jsonDecode(asmRes.body)['content'], contains('刀光骤起'));
+
+        final epubRes = await reqJson('GET', '/api/projects/$pid/export-epub');
+        expect(epubRes.status, 200);
+        expect(epubRes.contentType, 'application/epub+zip');
+        expect(StorageExportService.instance.extractTextFromFileBytes('out.epub', epubRes.bytes), contains('刀光骤起'));
+
+        final compRes = await reqJson('POST', '/api/writer/compliance-check', {
+          'project_id': pid,
+          'text': '主角犹豫半晌，竟决定放你一马。',
+        });
+        expect(compRes.status, 200);
+        final compObj = jsonDecode(compRes.body) as Map<String, dynamic>;
+        expect(compObj['passed'], isFalse);
+        expect(compObj['active_poison_rules'], contains('严禁圣母心 / 强行原谅仇人'));
+
+        // 4. Foreshadow dashboard & pacing radar
+        await reqJson('POST', '/api/projects/$pid/entities', {
+          'name': '神秘玉佩',
+          'category': '伏笔',
+          'status': '未回收',
+          'last_updated_chapter': 1,
+        });
+        final fdRes = await reqJson('GET', '/api/projects/$pid/foreshadow-dashboard');
+        expect(fdRes.status, 200);
+        expect(jsonDecode(fdRes.body)['open_count'], greaterThanOrEqualTo(1));
+
+        final prRes = await reqJson('GET', '/api/projects/$pid/pacing-radar');
+        expect(prRes.status, 200);
+        expect(jsonDecode(prRes.body)['total_chapters'], 1);
+
+        // 5. RAG book export-chunks & trends ingest-raw
+        final ragList = jsonDecode((await reqJson('GET', '/api/rag/books')).body) as List;
+        if (ragList.isNotEmpty) {
+          final bid = (ragList.first['id'] as num).toInt();
+          final expChunks = await reqJson('GET', '/api/rag/books/$bid/export-chunks');
+          expect(expChunks.status, 200);
+          expect(jsonDecode(expChunks.body)['book'], isNotNull);
+        }
+
+        final ingestRes = await reqJson('POST', '/api/trends/ingest-raw', {
+          'source_name': '测试采集榜',
+          'url': 'https://fanqienovel.com/rank/1_2_258',
+          'platform': 'fanqie',
+          'captured_links': [
+            {'title': '测试神作一号', 'url': 'https://fanqienovel.com/page/7000000000000000001'},
+          ],
+        });
+        expect(ingestRes.status, 200);
+        final ingestObj = jsonDecode(ingestRes.body) as Map<String, dynamic>;
+        expect((ingestObj['items'] as List).first['title'], '测试神作一号');
+      } finally {
+        client.close(force: true);
+        if (AppTheme.themeModeNotifier.value != prevThemeMode) {
+          AppTheme.toggleDarkMode();
+        }
+        await bridge.stop();
+      }
+    }, _DirectHttpOverrides());
   });
 }

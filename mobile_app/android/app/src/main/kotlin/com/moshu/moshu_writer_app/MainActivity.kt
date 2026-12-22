@@ -84,10 +84,12 @@ class MainActivity : FlutterActivity() {
                 "saveToDownloads" -> {
                     val rawName = call.argument<String>("filename")?.trim().orEmpty()
                     val content = call.argument<String>("content") ?: ""
+                    val showToast = call.argument<Boolean>("showToast") ?: true
                     val safeName = rawName.replace(Regex("[\\\\/:*?\"<>|]+"), "_").ifEmpty { "export.txt" }
                     val mime = guessMimeType(safeName)
                     try {
-                        val savedDisplayPath = saveBytesToPublicDownloads(safeName, content.toByteArray(Charsets.UTF_8), mime)
+                        deleteExistingPublicDownloadIfPresent(safeName)
+                        val savedDisplayPath = saveBytesToPublicDownloads(safeName, content.toByteArray(Charsets.UTF_8), mime, showToast)
                         result.success(savedDisplayPath)
                     } catch (e: Exception) {
                         result.error("SAVE_FAILED", e.message ?: "Failed to save to Downloads", null)
@@ -96,11 +98,13 @@ class MainActivity : FlutterActivity() {
                 "saveBytesToDownloads" -> {
                     val rawName = call.argument<String>("filename")?.trim().orEmpty()
                     val b64 = call.argument<String>("base64") ?: ""
+                    val showToast = call.argument<Boolean>("showToast") ?: true
                     val safeName = rawName.replace(Regex("[\\\\/:*?\"<>|]+"), "_").ifEmpty { "export.bin" }
                     val mime = guessMimeType(safeName)
                     try {
                         val bytes = Base64.decode(b64, Base64.DEFAULT)
-                        val savedDisplayPath = saveBytesToPublicDownloads(safeName, bytes, mime)
+                        deleteExistingPublicDownloadIfPresent(safeName)
+                        val savedDisplayPath = saveBytesToPublicDownloads(safeName, bytes, mime, showToast)
                         result.success(savedDisplayPath)
                     } catch (e: Exception) {
                         result.error("SAVE_FAILED", e.message ?: "Failed to save binary to Downloads", null)
@@ -179,6 +183,20 @@ class MainActivity : FlutterActivity() {
             low.endsWith(".epub") -> "application/epub+zip"
             low.endsWith(".zip") -> "application/zip"
             else -> "application/octet-stream"
+        }
+    }
+
+    private fun deleteExistingPublicDownloadIfPresent(safeName: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val relDir = Environment.DIRECTORY_DOWNLOADS + "/墨枢作家助手"
+        try {
+            val resolver = applicationContext.contentResolver
+            resolver.delete(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                "${MediaStore.Downloads.DISPLAY_NAME} = ? AND (${MediaStore.Downloads.RELATIVE_PATH} = ? OR ${MediaStore.Downloads.RELATIVE_PATH} = ?)",
+                arrayOf(safeName, relDir, "$relDir/"),
+            )
+        } catch (_: Exception) {
         }
     }
 

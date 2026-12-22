@@ -399,33 +399,137 @@ class WebnovelEngine {
     );
   }
 
-  static ComplianceReport runComplianceCheck(String text, {bool enabled = true}) {
+  static const List<Map<String, Object>> _poisonRulePatterns = [
+    {
+      'id': 'no_saint',
+      'label': '严禁圣母心 / 强行原谅仇人',
+      'anti': ['原谅他', '放你一马', '于心不忍', '得饶人处且饶人', '圣母'],
+      'rule': '主角面对背叛、陷害或生死仇敌时严禁圣母心泛滥或强行感化放生，必须以牙还牙、利益优先、干脆利落处理。',
+    },
+    {
+      'id': 'high_iq',
+      'label': '严禁降智反派与弱智误会',
+      'anti': ['找死', '区区蝼蚁', '给我废了他', '不听解释'],
+      'rule': '反派与配角必须具备正常逻辑与利益动机，禁止为强行装逼制造降智挑衅或一句话就能说清的弱智误会。',
+    },
+    {
+      'id': 'no_romance',
+      'label': '无女主 / 绝不恋爱脑舔狗',
+      'anti': ['舔狗', '为了她放弃', '一时心软', '英雄救美'],
+      'rule': '全书保持高浓度事业线与升级主线，主角严禁因美色降智、当舔狗或被感情线拖慢核心节奏。',
+    },
+    {
+      'id': 'fast_pacing',
+      'label': '拒绝慢热注水 / 黄金开篇快兑现',
+      'anti': ['话分两头', '说起这片大陆', '几千年前'],
+      'rule': '前3章必须完成世界观切入、核心冲突与金手指首次兑现，严禁大段静态背景说明书和无推进日常水字数。',
+    },
+    {
+      'id': 'no_harem',
+      'label': '拒绝无脑种马后宫 / 单女主或纯爽',
+      'anti': ['收入后宫', '投怀送抱', '绝色佳人'],
+      'rule': '女性角色须有独立弧光与功能价值，严禁见一个收一个的花瓶工具人后宫写法。',
+    },
+    {
+      'id': 'no_suppression',
+      'label': '拒绝憋屈压战力 / 爽点延迟不过章',
+      'anti': ['忍气吞声', '暂避锋芒', '只能作罢', '暗自发誓'],
+      'rule': '主角遭遇打压与羞辱后必须在 1-2 章内完成实质性反击兑现，严禁连续多章吃哑巴亏或人为强行封印战力。',
+    },
+    {
+      'id': 'original_cheat',
+      'label': '金手指规则清晰 / 拒绝套壳泛滥系统',
+      'anti': ['叮，恭喜宿主', '系统商城无限'],
+      'rule': '核心外挂或成长机制必须有清晰的代价、边界与推演逻辑，严禁随口开挂或无代价数值膨胀导致战力崩坏。',
+    },
+    {
+      'id': 'strong_emotion',
+      'label': '情绪张力拉满 / 拒绝平淡白开水',
+      'anti': ['平静地度过', '无事发生', '转眼过去了几天'],
+      'rule': '每章必须锚定一个明确的情绪峰谷（压迫→反杀 / 悬念→反转 / 痛点→共鸣），避免平铺直叙的流水账。',
+    },
+  ];
+
+  static ComplianceReport runComplianceCheck(
+    String text, {
+    bool enabled = true,
+    String worldBible = '',
+    List<String> extraRuleTexts = const [],
+  }) {
     if (!enabled) {
       return ComplianceReport(passed: true, hits: []);
     }
-    final complianceRules = <(RegExp, String)>[
-      (RegExp(r'(开膛破肚|碎尸万段|剥皮抽筋|血肉横飞|脑浆迸裂)'), '高危血腥描写：平台易判定过度血腥，建议改写为侧面动作与压迫感'),
-      (RegExp(r'(丰满酥胸|雪白大腿|娇喘连连|春光乍泄|衣衫尽碎)'), '高危擦边描写：番茄/起点极易触发低俗屏蔽，建议改为眼神或氛围留白'),
-      (RegExp(r'(政府腐败|官场黑幕|领导人|体制内黑|影射)'), '涉政/隐喻鉴证红线：2026平台绝对红线，建议彻底架空'),
-      (RegExp(r'(自杀|割腕|跳楼轻生|服毒自尽)'), '自残诱导风险：建议一笔带过或改用绝境对抗'),
-      (RegExp(r'(毒品|冰毒|海洛因|赌博网站|洗钱)'), '违法犯罪细描风险：避免具体流程细节，使用架空代称'),
-      (RegExp(r'(黑帮火拼|社团大哥|收保护费|地下势力|砍手剁脚)'), '黑道文红线：2026起点绝对红线，建议改为合法商战或正规宗门/武道组织'),
-      (RegExp(r'(初中生|高中生|未成年|少女娇躯|萝莉.*亲吻|校服.*诱惑)'), '未成年人保护红线：2026绝对红线，严禁未成年人任何肢体暧昧/性暗示'),
-      (RegExp(r'(教学楼诡异|高中校园.*鬼|初中.*规则怪谈|宿舍午夜敲门)'), '校园灵异红线：2026绝对红线，禁初高中校园灵异/规则怪谈'),
-      (RegExp(r'(屠城|灭绝人类|核平全城|屠杀平民|血流成河.*万)'), '极端灭世屠杀红线：2026绝对红线，冲突应聚焦敌对势力/反派'),
+    final complianceRules = <(RegExp, String, String)>[
+      (RegExp(r'(开膛破肚|碎尸万段|剥皮抽筋|血肉横飞|脑浆迸裂)'), '高危血腥描写', '平台易判定过度血腥，建议改写为侧面动作与压迫感'),
+      (RegExp(r'(丰满酥胸|雪白大腿|娇喘连连|春光乍泄|衣衫尽碎)'), '高危擦边描写', '番茄/起点极易触发低俗屏蔽，建议改为眼神或氛围留白'),
+      (RegExp(r'(政府腐败|官场黑幕|领导人|体制内黑|影射)'), '涉政/隐喻鉴证红线', '2026平台绝对红线，建议彻底架空'),
+      (RegExp(r'(自杀|割腕|跳楼轻生|服毒自尽)'), '自残诱导风险', '建议一笔带过或改用绝境对抗'),
+      (RegExp(r'(毒品|冰毒|海洛因|赌博网站|洗钱)'), '违法犯罪细描风险', '避免具体流程细节，使用架空代称'),
+      (RegExp(r'(黑帮火拼|社团大哥|收保护费|地下势力|砍手剁脚)'), '黑道文红线', '2026起点绝对红线，建议改为合法商战或正规宗门/武道组织'),
+      (RegExp(r'(初中生|高中生|未成年|少女娇躯|萝莉.*亲吻|校服.*诱惑)'), '未成年人保护红线', '2026绝对红线，严禁未成年人任何肢体暧昧/性暗示'),
+      (RegExp(r'(教学楼诡异|高中校园.*鬼|初中.*规则怪谈|宿舍午夜敲门)'), '校园灵异红线', '2026绝对红线，禁初高中校园灵异/规则怪谈'),
+      (RegExp(r'(屠城|灭绝人类|核平全城|屠杀平民|血流成河.*万)'), '极端灭世屠杀红线', '2026绝对红线，冲突应聚焦敌对势力/反派'),
     ];
     final lines = text.split('\n');
     final hits = <DeAiHit>[];
     for (int i = 0; i < lines.length; i++) {
       final line = lines[i];
-      for (final (reg, tip) in complianceRules) {
+      final snippet = line.trim().length > 80 ? line.trim().substring(0, 80) : line.trim();
+      for (final (reg, cat, tip) in complianceRules) {
         final m = reg.firstMatch(line);
         if (m != null) {
-          hits.add(DeAiHit(line: i + 1, match: m.group(0) ?? '', tip: tip));
+          hits.add(DeAiHit(
+            line: i + 1,
+            match: m.group(0) ?? '',
+            tip: '$cat：$tip',
+            category: cat,
+            snippet: snippet,
+          ));
         }
       }
     }
-    return ComplianceReport(passed: hits.isEmpty, hits: hits);
+
+    final ruleBlob = '$worldBible\n${extraRuleTexts.join('\n')}';
+    final activePoisonSpecs = <Map<String, Object>>[];
+    if (ruleBlob.contains('市场读者毒点避坑红线')) {
+      for (final spec in _poisonRulePatterns) {
+        final lbl = spec['label'] as String;
+        final shortLbl = lbl.split(' / ').first.trim();
+        if (ruleBlob.contains(lbl) || (shortLbl.isNotEmpty && ruleBlob.contains(shortLbl))) {
+          activePoisonSpecs.add(spec);
+        }
+      }
+    }
+
+    if (activePoisonSpecs.isNotEmpty) {
+      for (int i = 0; i < lines.length; i++) {
+        final line = lines[i];
+        final snippet = line.trim().length > 80 ? line.trim().substring(0, 80) : line.trim();
+        for (final spec in activePoisonSpecs) {
+          final anti = spec['anti'] as List<String>;
+          final lbl = spec['label'] as String;
+          final rule = spec['rule'] as String;
+          for (final kw in anti) {
+            if (kw.isNotEmpty && line.contains(kw)) {
+              hits.add(DeAiHit(
+                line: i + 1,
+                match: kw,
+                tip: '触发已注入红线「$lbl」：$rule',
+                category: '毒点避坑红线',
+                snippet: snippet,
+              ));
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    return ComplianceReport(
+      passed: hits.isEmpty,
+      hits: hits,
+      activePoisonRules: activePoisonSpecs.map((s) => s['label'] as String).toList(),
+    );
   }
 
   static const List<Map<String, String>> styleSceneMeta = [
@@ -654,11 +758,16 @@ class WebnovelEngine {
       PlatformStyle.fanficImmersion => '【同人原著沉浸】严格贴合原著时间线、战力与角色性格，绝不 OOC。',
     };
 
+    final isBeatMode = mode == 'beat_sheet';
     final sb = StringBuffer()
       ..writeln('你是龙空男频资深职业网文作家，严禁使用“嘴角微微上扬、眼中闪过一丝、空气仿佛凝固、不由得”等 AI 套话。')
       ..writeln(styleGuide)
       ..writeln('风格约束仲裁优先级：平台流派 > 专属文风指纹 > 对标指南，冲突时严格以高优先级为准。')
-      ..writeln('本次写作模式：$mode，目标输出约 $targetWords 字，直接输出小说正文（或按节拍模式输出大纲），不要寒暄。');
+      ..writeln(
+        isBeatMode
+            ? '本次写作模式：beat_sheet（节拍细纲规划）。严禁撰写连贯小说正文！请仅输出可直接落笔的结构化章节细纲/节拍骨架（含【开篇钩子】【推进节拍】【高潮爽点】【章末悬念】及每拍建议字数，合计对应约 $targetWords 字正文的体量），不要寒暄。'
+            : '本次写作模式：$mode，目标输出约 $targetWords 字，直接输出小说正文，不要寒暄。',
+      );
 
     if (project != null) {
       sb.writeln('\n【当前作品】《${project.title}》（${project.genre}）');
@@ -728,11 +837,22 @@ class WebnovelEngine {
         '② 严禁“指节发白/不是……而是……/他顿了顿/眼中闪过一丝/嘴角微微上扬/空气仿佛凝固/倒吸一口凉气/全场哗然/就在这时/下一刻/殊不知”；\n'
         '③ 结尾卡在具体动作、爆点台词或悬念画面，禁止总结升华句。',
       );
+    } else {
+      userSb.writeln(
+        '\n【节拍骨架输出校验（最高优先级）】\n'
+        '① 仅输出结构化 Markdown 节拍细纲（推荐 4~6 拍：1.入场困境/信息差 -> 2.试探与拉扯 -> 3.先抑后扬转折 -> 4.高潮爆发 -> 5.章末硬钩子）；\n'
+        '② 每拍标明 POV角色、关键动作锚点、信息差变化与目标字数；\n'
+        '③ 严禁直接写成连续小说正文！',
+      );
     }
+
+    final fallbackPrompt = mode == 'beat_sheet'
+        ? '请结合当前世界观、人物设定与前文剧情，为本章设计 4~6 个强冲突推进节拍骨架与章末钩子（不要写正文）。'
+        : '请继续撰写下一段正文。';
 
     return [
       {'role': 'system', 'content': sb.toString()},
-      {'role': 'user', 'content': userSb.toString().trim().isEmpty ? '请继续撰写下一段正文。' : userSb.toString()},
+      {'role': 'user', 'content': userSb.toString().trim().isEmpty ? fallbackPrompt : userSb.toString()},
     ];
   }
 
