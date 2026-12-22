@@ -42,7 +42,12 @@ from ..services.moshu_service import (
     run_de_ai_check,
 )
 from ..services.llm_service import chat_completion, chat_completion_json, stream_chat_completion
-from ..services.memory_service import assemble_writer_memory, load_benchmark_exemplars
+from ..services.memory_service import (
+    assemble_writer_memory,
+    load_benchmark_exemplars,
+    load_benchmark_pacing_guide,
+    load_benchmark_scene_dna,
+)
 from ..services.rag_service import search_chunks
 from ..services.self_rag_service import (
     format_for_platform,
@@ -134,6 +139,7 @@ def _load_writer_context(payload: Any) -> Dict[str, Any]:
     open_foreshadows = ""
     benchmark_guide = ""
     benchmark_report_id = 0
+    project_genre = ""
     chapter_outline = getattr(payload, "chapter_outline", "") or ""
     draft_text = getattr(payload, "draft_text", "") or getattr(payload, "written_so_far", "") or ""
     instruction = getattr(payload, "instruction", "") or ""
@@ -144,6 +150,7 @@ def _load_writer_context(payload: Any) -> Dict[str, Any]:
     reference_snippets: List[Dict[str, Any]] = []
     character_voices = ""
     self_book_recalls: List[Dict[str, Any]] = []
+    prev_avoid_phrases: List[str] = []
     current_ch_num: Optional[int] = None
 
     if getattr(payload, "project_id", None):
@@ -160,9 +167,13 @@ def _load_writer_context(payload: Any) -> Dict[str, Any]:
             include_lorebook=payload.include_lorebook,
         )
         world_bible = mem["world_bible"]
+        project_genre = str(mem.get("project_genre") or "")
         character_matrix = mem["character_matrix"]
         style_fingerprint = mem["style_fingerprint"]
         prev_memory = mem["prev_memory"]
+        prev_ch_content = str(mem.get("prev_chapter_content") or "")
+        if prev_ch_content:
+            prev_avoid_phrases = extract_overused_phrases_local(prev_ch_content, min_count=3)[:5]
         volume_memory = mem["volume_memory"]
         open_foreshadows = mem.get("open_foreshadows", "")
         benchmark_guide = mem["benchmark_guide"]
@@ -230,6 +241,7 @@ def _load_writer_context(payload: Any) -> Dict[str, Any]:
     )
 
     return {
+        "project_genre": project_genre,
         "world_bible": world_bible,
         "character_matrix": character_matrix,
         "character_voices": character_voices,
@@ -237,6 +249,7 @@ def _load_writer_context(payload: Any) -> Dict[str, Any]:
         "current_ch_num": current_ch_num,
         "style_fingerprint": style_fingerprint,
         "prev_memory": prev_memory,
+        "prev_avoid_phrases": prev_avoid_phrases,
         "volume_memory": volume_memory,
         "open_foreshadows": open_foreshadows,
         "benchmark_guide": benchmark_guide,
@@ -367,7 +380,12 @@ def _compute_beat_word_budget(
     return max(220, min(1200, balanced))
 
 
-async def _run_beat_de_ai_gate(beat_text: str, enabled: bool = True) -> Tuple[str, int, int, Dict[str, Any]]:
+async def _run_beat_de_ai_gate(
+    beat_text: str,
+    enabled: bool = True,
+    voice_anchor: str = "",
+    exit_handoff: str = "",
+) -> Tuple[str, int, int, Dict[str, Any]]:
     """Zero-cost local structural & blacklist de-AI check + 4-tier fault-tolerant micro surgical patch."""
     report = run_de_ai_check(beat_text)
     score = int(report.get("score", 100))
@@ -391,7 +409,12 @@ async def _run_beat_de_ai_gate(beat_text: str, enabled: bool = True) -> Tuple[st
         lines.append(f"- 章尾出现升华套话（匹配 {ew}），请删去升华改用具体动作/台词收尾")
 
     try:
-        patch_msgs = build_micro_de_ai_patch_messages(beat_text, "\n".join(lines))
+        patch_msgs = build_micro_de_ai_patch_messages(
+            beat_text,
+            "\n".join(lines),
+            voice_anchor=voice_anchor,
+            exit_handoff=exit_handoff,
+        )
         patch_obj = await chat_completion_json(patch_msgs, temperature=0.35, tier="fast")
         raw_patches = patch_obj.get("patches") if isinstance(patch_obj, dict) else []
         located_edits: List[Tuple[int, int, str]] = []
@@ -506,6 +529,8 @@ async def plan_director_beats(payload: WriterBeatPlanRequest):
         instruction=payload.instruction,
         reference_snippets=ctx["reference_snippets"],
         formulas=ctx["formulas"],
+        draft_text=getattr(payload, "draft_text", "") or "",
+        genre=ctx["project_genre"],
     )
     plan_obj = await chat_completion_json(plan_msgs, temperature=0.45, tier="architect")
     raw_beats = plan_obj.get("beats", []) if isinstance(plan_obj, dict) else []
@@ -540,7 +565,10 @@ async def expand_single_beat(payload: WriterExpandBeatRequest, request: Request)
             ctx["benchmark_report_id"], b_scene, str(payload.beat.get("goal") or ""), project_id=payload.project_id
         )
     )
-    avoid_phrases = extract_overused_phrases_local(payload.written_so_far, min_count=3)
+    avoid_phrases = list(dict.fromkeys(
+        extract_overused_phrases_local(payload.written_so_far, min_count=3) + list(ctx.get("prev_avoid_phrases") or [])
+    ))[:8]
+    bench_scene_dna = load_benchmark_scene_dna(ctx["benchmark_report_id"], scene_type=b_scene)
     sampling = get_scene_sampling_params(b_scene)
     beat_word_budget = _compute_beat_word_budget(payload.beat.get("target_words"))
     beat_for_prompt = {**payload.beat, "target_words": beat_word_budget}
@@ -571,6 +599,8 @@ async def expand_single_beat(payload: WriterExpandBeatRequest, request: Request)
         scene_state=payload.scene_state,
         avoid_phrases=avoid_phrases,
         example_seed=example_seed,
+        genre=ctx["project_genre"],
+        benchmark_scene_dna=bench_scene_dna,
     )
 
     async def single_beat_stream():
@@ -590,7 +620,10 @@ async def expand_single_beat(payload: WriterExpandBeatRequest, request: Request)
                 yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
             raw_text = "".join(buf).strip()
             final_text, de_ai_score, applied, gate_rep = await _run_beat_de_ai_gate(
-                raw_text, enabled=payload.auto_de_ai_gate
+                raw_text,
+                enabled=payload.auto_de_ai_gate,
+                voice_anchor=ctx["character_voices"],
+                exit_handoff=str(payload.beat.get("exit_handoff") or ""),
             )
             if applied > 0:
                 yield f"data: {json.dumps({'type': 'beat_refined', 'beat_index': payload.beat_index, 'content': final_text, 'applied_patches': applied, 'de_ai_score': de_ai_score}, ensure_ascii=False)}\n\n"
@@ -632,6 +665,7 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
             benchmark_report_id,
             detected_scene,
             f"{chapter_outline[:120]} {payload.instruction[:80]}",
+            project_id=payload.project_id,
         )
 
     # Industrial Director Craft 2.0: T1 Plan (or User-Edited Beats) -> Epistemically Isolated Beat-by-Beat Streaming + Micro De-AI Gate
@@ -667,6 +701,8 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                         instruction=payload.instruction,
                         reference_snippets=reference_snippets,
                         formulas=formulas,
+                        draft_text=payload.draft_text or "",
+                        genre=ctx["project_genre"],
                     )
                     plan_obj = await chat_completion_json(plan_msgs, temperature=0.45, tier="architect")
                     raw_beats = plan_obj.get("beats", []) if isinstance(plan_obj, dict) else []
@@ -708,7 +744,10 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                             benchmark_report_id, b_scene, str(beat.get("goal") or ""), project_id=payload.project_id
                         )
                     )
-                    avoid_phrases = extract_overused_phrases_local(full_written_acc, min_count=3)
+                    avoid_phrases = list(dict.fromkeys(
+                        extract_overused_phrases_local(full_written_acc, min_count=3) + list(ctx.get("prev_avoid_phrases") or [])
+                    ))[:8]
+                    bench_scene_dna = load_benchmark_scene_dna(benchmark_report_id, scene_type=b_scene)
                     sampling = get_scene_sampling_params(b_scene)
                     written_chars_so_far = len(re.sub(r"\s+", "", "".join(beat_texts)))
                     beat_word_budget = _compute_beat_word_budget(
@@ -747,6 +786,8 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                         # 章级种子在循环外统一算好：同章各拍 seed 一致（system 逐字节相同，命中 prefix cache），
                         # 不同章轮换不同的"白金质感"范例，避免同一意象跨章复读。
                         example_seed=example_seed,
+                        genre=ctx["project_genre"],
+                        benchmark_scene_dna=bench_scene_dna,
                     )
                     beat_buf: List[str] = []
                     async for token in stream_chat_completion(
@@ -763,20 +804,31 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                         yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
 
                     raw_beat_text = "".join(beat_buf).strip()
-                    final_beat_text, de_ai_score, applied, gate_rep = await _run_beat_de_ai_gate(
-                        raw_beat_text, enabled=payload.auto_de_ai_gate
-                    )
+                    # Run micro de-AI gate and Scene State Tracker in parallel on non-final beats to cut inter-beat latency ~40%
+                    if idx < total_beats:
+                        (final_beat_text, de_ai_score, applied, gate_rep), live_scene_state = await asyncio.gather(
+                            _run_beat_de_ai_gate(
+                                raw_beat_text,
+                                enabled=payload.auto_de_ai_gate,
+                                voice_anchor=ctx["character_voices"],
+                                exit_handoff=str(beat.get("exit_handoff") or ""),
+                            ),
+                            _update_scene_state_after_beat(raw_beat_text, live_scene_state, idx),
+                        )
+                    else:
+                        final_beat_text, de_ai_score, applied, gate_rep = await _run_beat_de_ai_gate(
+                            raw_beat_text,
+                            enabled=payload.auto_de_ai_gate,
+                            voice_anchor=ctx["character_voices"],
+                            exit_handoff=str(beat.get("exit_handoff") or ""),
+                        )
                     beat_texts.append(final_beat_text)
                     if applied > 0:
-                        yield f"data: {json.dumps({'type': 'beat_refined', 'beat_index': idx, 'content': final_beat_text, 'full_content': '\n\n'.join(beat_texts), 'applied_patches': applied, 'de_ai_score': de_ai_score}, ensure_ascii=False)}\n\n"
+                        refined_full = "\n\n".join(beat_texts)
+                        yield f"data: {json.dumps({'type': 'beat_refined', 'beat_index': idx, 'content': final_beat_text, 'full_content': refined_full, 'applied_patches': applied, 'de_ai_score': de_ai_score}, ensure_ascii=False)}\n\n"
 
-                    # Update live Scene State Ledger for all non-final beats so the next beat keeps physical continuity
-                    if idx < total_beats:
-                        live_scene_state = await _update_scene_state_after_beat(
-                            final_beat_text, live_scene_state, idx
-                        )
-                        if live_scene_state:
-                            yield f"data: {json.dumps({'type': 'scene_state', 'beat_index': idx, 'state': live_scene_state}, ensure_ascii=False)}\n\n"
+                    if idx < total_beats and live_scene_state:
+                        yield f"data: {json.dumps({'type': 'scene_state', 'beat_index': idx, 'state': live_scene_state}, ensure_ascii=False)}\n\n"
 
                     yield f"data: {json.dumps({'type': 'beat_done', 'beat_index': idx, 'beat_no': beat.get('beat_no', idx), 'content': final_beat_text, 'de_ai_score': de_ai_score, 'style_metrics': gate_rep.get('style_metrics', {})}, ensure_ascii=False)}\n\n"
 
@@ -794,6 +846,14 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
 
         return StreamingResponse(director_craft_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
 
+    scene_benchmark_guide = (
+        load_benchmark_pacing_guide(benchmark_report_id, scene_type=detected_scene)
+        if benchmark_report_id > 0
+        else benchmark_guide
+    )
+    regular_avoid_phrases = list(dict.fromkeys(
+        extract_overused_phrases_local(payload.draft_text or "", min_count=3) + list(ctx.get("prev_avoid_phrases") or [])
+    ))[:8]
     messages = build_writer_messages(
         mode=payload.mode,
         platform_style=payload.platform_style,
@@ -811,7 +871,7 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
         prev_memory=prev_memory,
         volume_memory=volume_memory,
         open_foreshadows=open_foreshadows,
-        benchmark_guide=benchmark_guide,
+        benchmark_guide=scene_benchmark_guide,
         style_anchors=style_anchors,
         lorebook_entities=lorebook_entities,
         lorebook_relations=lorebook_relations,
@@ -819,6 +879,9 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
         formulas=formulas,
         character_voices=ctx["character_voices"],
         self_book_recalls=ctx["self_book_recalls"],
+        genre=ctx["project_genre"],
+        example_seed=int(ctx.get("current_ch_num") or payload.chapter_id or 1),
+        avoid_phrases=regular_avoid_phrases,
     )
 
     # P0-2: max_tokens 是输出上限而非字数目标。中文约 1 字≈1.3~1.5 token，1.8 系数留余量但不放纵；
@@ -844,7 +907,9 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
             de_ai_score: Optional[int] = None
             if payload.mode != "beat_sheet" and raw_final.strip():
                 refined_text, de_ai_score, applied, _rep = await _run_beat_de_ai_gate(
-                    raw_final, enabled=payload.auto_de_ai_gate
+                    raw_final,
+                    enabled=payload.auto_de_ai_gate,
+                    voice_anchor=ctx["character_voices"],
                 )
                 if applied > 0:
                     yield f"data: {json.dumps({'type': 'beat_refined', 'content': refined_text, 'full_content': refined_text, 'applied_patches': applied, 'de_ai_score': de_ai_score}, ensure_ascii=False)}\n\n"
@@ -954,6 +1019,7 @@ async def director_refine(payload: DirectorRefineRequest):
     world_bible = ""
     ledger_text = ""
     style_fingerprint = ""
+    project_genre = ""
     if payload.project_id:
         mem = assemble_writer_memory(
             project_id=payload.project_id,
@@ -968,6 +1034,7 @@ async def director_refine(payload: DirectorRefineRequest):
             include_lorebook=True,
         )
         world_bible = mem["world_bible"]
+        project_genre = str(mem.get("project_genre") or "")
         character_matrix = mem["character_matrix"]
         style_fingerprint = resolve_style_fingerprint_for_scene(
             mem["style_fingerprint"],
@@ -999,6 +1066,7 @@ async def director_refine(payload: DirectorRefineRequest):
         ledger_text=ledger_text,
         style_fingerprint=style_fingerprint,
         auto_patch=payload.auto_patch,
+        genre=project_genre,
     )
 
 
@@ -1172,6 +1240,7 @@ async def generate_beat_variants(payload: BeatVariantsRequest):
             past_beats_summary=payload.past_beats_summary,
             scene_state=payload.scene_state,
             avoid_phrases=avoid_phrases,
+            genre=ctx["project_genre"],
         )
         raw = await chat_completion(msgs, temperature=temp, frequency_penalty=0.32, presence_penalty=0.22, tier="writer")
         clean = re.sub(r"<think>[\s\S]*?</think>", "", raw or "", flags=re.IGNORECASE).strip()

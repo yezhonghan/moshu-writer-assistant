@@ -1828,6 +1828,7 @@ class BridgeProjectsRagHandler {
         final reportObj = {
           'summary_verdict': (macro['story_overview'] ?? '源自本地参考书库《${book.title}》的节奏与文风标杆。').toString(),
           'style_dna_rules': styleLines,
+          if (macro['scene_style_dna'] is Map) 'scene_style_dna': macro['scene_style_dna'],
           'reusable_formulas': formulaLines,
           'exemplars': chunks.take(8).map((c) => {
             'chapter_title': c.chapterTitle,
@@ -1967,31 +1968,98 @@ class BridgeProjectsRagHandler {
         double? presencePenalty;
         if (path == '/api/writer/de-ai-rewrite') {
           msgs = [
-            {'role': 'system', 'content': '你是白金网文精修编辑，请消除以下正文的 AI 套话与排比感，直接输出精修后正文。'},
+            {
+              'role': 'system',
+              'content':
+                  '你是职业网文去 AI 味精修编辑。保留原有全部剧情与人物称呼口癖，消除心理播报、套壳神态、廉价比喻与三连短句排比，拆短超长段，结尾定格在动作或台词上。直接输出精修后正文。',
+            },
             {'role': 'user', 'content': '问题清单：${body['issues_summary'] ?? ''}\n\n原文：\n${body['text'] ?? ''}'},
           ];
           temperature = 0.55;
         } else if (path == '/api/writer/slash-beat') {
+          final pid = (body['project_id'] as num?)?.toInt();
+          final proj = (pid != null && pid > 0) ? await _db.getProject(pid) : null;
+          final track = WebnovelEngine.resolveGenreTrack(proj?.genre ?? '');
           msgs = [
             {
               'role': 'system',
-              'content': '请根据节拍指令，无缝衔接上下文写出 150~350 字高张力、无 AI 套壳词的网文正文（直接输出正文，禁“嘴角微微上扬/眼神微眯/空气仿佛凝固/心中暗想/不由得”）。',
+              'content':
+                  '你是职业网文极速节拍写作助手（赛道：${track['label']}）。${track['craft_rule']}\n'
+                  '根据光标处节拍指令无缝衔接上下文写出 150~350 字高质感正文（情绪落到具体动作与物件反馈，禁心理播报、廉价比喻与升华结尾；直接输出正文）。',
             },
             {'role': 'user', 'content': '节拍指令：${body['beat_instruction'] ?? ''}\n上文：${body['preceding_text'] ?? ''}\n下文：${body['following_text'] ?? ''}'},
           ];
           maxTokens = 700;
         } else if (path == '/api/writer/expand-beat') {
+          final pid = (body['project_id'] as num?)?.toInt();
+          final proj = (pid != null && pid > 0) ? await _db.getProject(pid) : null;
+          final track = WebnovelEngine.resolveGenreTrack(proj?.genre ?? '');
           final beatObj = (body['beat'] is Map) ? Map<String, dynamic>.from(body['beat'] as Map) : <String, dynamic>{};
           final bw = (_asInt(beatObj['target_words']) ?? 450).clamp(220, 1200);
           maxTokens = max(400, (bw * 1.8).round());
+          final writtenTail = (body['written_so_far'] ?? '').toString();
+          final slicedTail = writtenTail.length > 1100 ? writtenTail.substring(writtenTail.length - 1100) : writtenTail;
           msgs = [
-            {'role': 'system', 'content': '你是顶级网文作家，严格只写当前节拍的内容（约 $bw 字），严禁抢跑后续节拍或使用AI套壳词，直接输出正文。'},
-            {'role': 'user', 'content': '当前节拍：${jsonEncode(beatObj)}\n已写正文尾部：${body['written_so_far'] ?? ''}'},
+            {
+              'role': 'system',
+              'content':
+                  '你是职业网文白金主笔（赛道：${track['label']}），每次只精写当前指定一拍正文（约 $bw 字）。\n'
+                  '${track['craft_rule']}\n'
+                  '严格遵守本拍角色认知边界与脱敏止步线，绝不抢写后续节拍；情绪转为动作与物件反馈，禁心理播报与升华结尾，直接输出正文。',
+            },
+            {
+              'role': 'user',
+              'content':
+                  '${proj != null ? '【作品】《${proj.title}》（${proj.genre}）\n' : ''}'
+                  '【当前拍指令】${jsonEncode(beatObj)}\n'
+                  '${slicedTail.isNotEmpty ? '【紧接前文末尾（禁复述已写句）】\n$slicedTail' : ''}',
+            },
           ];
         } else {
           final pid = (body['project_id'] as num?)?.toInt();
+          final cid = (body['chapter_id'] as num?)?.toInt();
           final proj = pid != null ? await _db.getProject(pid) : null;
           final volMemories = pid != null ? await _db.listVolumeMemories(pid) : const <VolumeMemory>[];
+          // Assemble L1 immediate previous chapters continuity for offline tablet/desktop bridge
+          String prevSummaries = '';
+          String prevChapterTail = '';
+          final avoidPhrases = <String>[];
+          int exampleSeed = 1;
+          if (pid != null && pid > 0 && body['include_prev_memory'] != false) {
+            final allChs = await _db.listChapters(pid);
+            int? curNum;
+            if (cid != null && cid > 0) {
+              for (final c in allChs) {
+                if (c.id == cid) {
+                  curNum = c.chapterNum;
+                  break;
+                }
+              }
+            }
+            exampleSeed = curNum ?? (allChs.isNotEmpty ? allChs.last.chapterNum + 1 : 1);
+            final earlier = (curNum != null ? allChs.where((c) => c.chapterNum < curNum!) : allChs).toList()
+              ..sort((a, b) => a.chapterNum.compareTo(b.chapterNum));
+            if (earlier.isNotEmpty) {
+              final recent3 = earlier.length > 3 ? earlier.sublist(earlier.length - 3) : earlier;
+              prevSummaries = recent3
+                  .where((c) => c.summary.trim().isNotEmpty)
+                  .map((c) => '第${c.chapterNum}章《${c.title}》：${c.summary.trim()}')
+                  .join('\n');
+              final lastCh = earlier.last;
+              if (lastCh.content.trim().isNotEmpty) {
+                prevChapterTail = lastCh.content.trim();
+                avoidPhrases.addAll(
+                  WebnovelEngine.extractOverusedPhrasesLocal(lastCh.content, minCount: 3, maxItems: 5),
+                );
+              }
+            }
+          }
+          final draftStr = (body['draft_text'] ?? '').toString();
+          if (draftStr.trim().isNotEmpty) {
+            for (final p in WebnovelEngine.extractOverusedPhrasesLocal(draftStr, minCount: 3, maxItems: 5)) {
+              if (!avoidPhrases.contains(p)) avoidPhrases.add(p);
+            }
+          }
           final refIdsRaw = (body['reference_chunk_ids'] as List?) ?? const [];
           final refIds = refIdsRaw.whereType<num>().map((e) => e.toInt()).toList();
           final refChunks = refIds.isNotEmpty ? await _db.getRagChunksByIds(refIds) : const <RagChunk>[];
@@ -2014,7 +2082,7 @@ class BridgeProjectsRagHandler {
             ),
             mode: (body['mode'] ?? 'expand_outline').toString(),
             chapterOutline: outline,
-            draftText: (body['draft_text'] ?? '').toString(),
+            draftText: draftStr,
             instruction: instruction,
             targetWords: targetWords,
             includeWorldBible: body['include_world_bible'] != false,
@@ -2023,6 +2091,10 @@ class BridgeProjectsRagHandler {
             styleScene: styleScene,
             referenceChunks: refChunks,
             volumeMemories: volMemories,
+            prevSummaries: prevSummaries,
+            prevChapterTail: prevChapterTail,
+            avoidPhrases: avoidPhrases.take(8).toList(),
+            exampleSeed: exampleSeed,
           );
         }
 
@@ -2089,6 +2161,13 @@ class BridgeProjectsRagHandler {
 
     if (path == '/api/writer/plan-beats' && m == 'POST') {
       final body = await BridgeHttp.readJsonBody(req);
+      final pid = (body['project_id'] as num?)?.toInt();
+      final proj = (pid != null && pid > 0) ? await _db.getProject(pid) : null;
+      final track = WebnovelEngine.resolveGenreTrack(proj?.genre ?? '');
+      final draftText = (body['draft_text'] ?? '').toString().trim();
+      final draftNote = draftText.isNotEmpty
+          ? '\n【本章已写正文末尾（严禁重复规划！第1拍必须紧接此处往下推）】\n${draftText.length > 800 ? draftText.substring(draftText.length - 800) : draftText}'
+          : '';
       final settings = await _db.getSettings();
       final raw = await _llm.chatCompletion(
         settings,
@@ -2096,9 +2175,11 @@ class BridgeProjectsRagHandler {
           {
             'role': 'system',
             'content':
-                '请将本章细纲拆分为 4 个连续节拍，严格输出合法 JSON：{"chapter_hook_goal":"章末钩子","beats":[{"beat_index":1,"title":"节拍名","goal":"目标","conflict":"冲突","target_words":500,"must_include":"关键细节"}]}',
+                '你是职业网文总导演兼分镜编剧（赛道：${track['label']}）。${track['craft_rule']}\n'
+                '请将本章拆分为 4~5 个连续分镜拍，每拍含角色认知边界与脱敏止步线（绝不剧透下拍反转），严格输出合法 JSON：'
+                '{"chapter_hook_goal":"章末钩子","beats":[{"beat_no":1,"scene_type":"battle|dialogue|thrill|daily|suspense|scene","pov_character":"主角名","emotion_level":5,"goal":"本拍核心目标","character_knowledge":{"protagonist_knows":"此刻已知","protagonist_blind":"此刻未知","others_misjudge":"配角误判"},"exit_handoff":"脱敏止步线","do_not_touch":"负向禁区","action_anchors":"动作物件锚点","dialogue_tone":"台词意图","target_words":500}]}',
           },
-          {'role': 'user', 'content': '章纲：${body['chapter_outline'] ?? ''}\n指令：${body['instruction'] ?? ''}'},
+          {'role': 'user', 'content': '章纲：${body['chapter_outline'] ?? ''}$draftNote\n指令：${body['instruction'] ?? ''}'},
         ],
         tier: 'architect',
         temperature: 0.45,
@@ -2193,12 +2274,13 @@ class BridgeProjectsRagHandler {
         final conflict = (beat['conflict'] ?? '').toString();
         final targetWords = _asInt(beat['target_words']) ?? 600;
         final tailCtx = writtenSoFar.length > 1500 ? writtenSoFar.substring(writtenSoFar.length - 1500) : writtenSoFar;
+        final track = WebnovelEngine.resolveGenreTrack(proj?.genre ?? '');
         final raw = await _llm.chatCompletion(
           settings,
           [
             {
               'role': 'system',
-              'content': '你是龙空男频资深职业网文作家（风格：$platformStyle），正在对第 $beatIdx/$totalBeats 拍进行高质量扩写。$angleNote\n严禁使用“嘴角微微上扬/眼中闪过一丝/空气仿佛凝固/不由得”等AI套话，直接输出小说正文（约 $targetWords 字）。',
+              'content': '你是职业网文白金作家（赛道：${track['label']} | 风格：$platformStyle），正在对第 $beatIdx/$totalBeats 拍进行高质量扩写。${track['craft_rule']} $angleNote\n情绪必须落到具体动作、生理反应与物件反馈，禁心理播报、廉价比喻与升华尾巴，直接输出约 $targetWords 字正文。',
             },
             {
               'role': 'user',
@@ -2246,16 +2328,18 @@ class BridgeProjectsRagHandler {
       final excerpt = text.length > 4400 ? text.substring(0, 4400) : text;
       final wbHint = (proj?.worldBible ?? '').length > 1200 ? proj!.worldBible.substring(0, 1200) : (proj?.worldBible ?? '');
       final cmHint = (proj?.characterMatrix ?? '').length > 1000 ? proj!.characterMatrix.substring(0, 1000) : (proj?.characterMatrix ?? '');
+      final track = WebnovelEngine.resolveGenreTrack(proj?.genre ?? '');
       final raw = await _llm.chatCompletion(
         settings,
         [
           {
             'role': 'system',
             'content':
-                '你是三席位联合男频审稿总监（一致性审计官 + 挑剔读者试读团 + 对话声纹督察）。禁止礼貌打高分！严格返回 JSON 对象：\n'
-                '{"scores":{"logic":78,"thrill":75,"craft":76,"retention":74,"voice":77},'
+                '你是三席位联合职业网文审稿总监（赛道：${track['label']}；一致性审计官 + 试读评审团 + 声纹督察）。\n'
+                '【客观评分铁律】：严禁无脑吹捧，也严禁为了压分硬凑莫须有的毒点！逻辑严密、节奏流畅且无明显 AI 味的优质稿可直接给 85~95 分放行（patches 留空）；有真实硬伤或套壳词再给精准局部替换补丁。严格返回 JSON 对象：\n'
+                '{"scores":{"logic":82,"thrill":82,"craft":82,"retention":82,"voice":82},'
                 '"critic_issues":[{"severity":"high|medium","detail":"具体问题","fix":"修改方向"}],'
-                '"reader_comments":[{"persona":"老白爽文党","score":75,"comment":"点评"},{"persona":"细节考据党","score":75,"comment":"点评"},{"persona":"试读编辑","score":75,"comment":"点评"}],'
+                '"reader_comments":[{"persona":"老白追更党","score":82,"comment":"点评"},{"persona":"细节考据党","score":82,"comment":"点评"},{"persona":"试读编辑","score":82,"comment":"点评"}],'
                 '"ooc_warnings":[{"character":"角色名","line":"台词片段","reason":"违和原因"}],'
                 '"patches":[{"issue_type":"logic|ooc|pacing|de_ai","original_excerpt":"原文中一字不差的原句或原段","revised_excerpt":"精修后文本","reason":"15字内原因"}]}',
           },

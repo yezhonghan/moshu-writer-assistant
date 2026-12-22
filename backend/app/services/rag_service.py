@@ -856,7 +856,8 @@ async def macro_analyze_book(book_id: int) -> Dict[str, Any]:
         {
             "role": "system",
             "content": (
-                "你是起点/番茄金牌审稿编辑与资深拆书专家（融合龙空拆书体系、星河商业拆书与三幕剧结构）。\n"
+                "你是起点/番茄金牌审稿编辑与资深拆书专家（融合商业拆书与三幕剧结构）。\n"
+                "【证据锚定铁律】：所有拆解结论必须引用样本中的具体角色名、道具/能力名或事件证据，严禁输出空泛套话！\n"
                 "请根据下面抽样的小说开篇、中段与高潮片段，为这本书生成一份**完整、深刻、可直接用于仿写与立项参考的全书拆书报告**。\n"
                 "严格输出合法 JSON（不要 markdown 代码块外多余文字）：\n"
                 "{\n"
@@ -872,9 +873,18 @@ async def macro_analyze_book(book_id: int) -> Dict[str, Any]:
                 '    {"name":"角色名","role":"主角/核心反派/关键配角","personality":"性格标签与反差","desire_and_flaw":"核心欲望与性格缺陷","ability":"金手指/战力/底牌","arc":"成长或命运弧光"}\n'
                 "  ],\n"
                 '  "character_relations": "Markdown格式：正/反/中三方阵营格局、核心人物网与利益/宿命/情感冲突关系",\n'
-                '  "golden_three_chapters": "Markdown格式：黄金三章逐章拆解（立危、破局、钩子与代入感四要素）",\n'
+                '  "golden_three_chapters": "Markdown格式：黄金三章逐章拆解（立危、破局、钩子与代入感四要素，附具体事件证据）",\n'
                 '  "plot_and_pacing": "Markdown格式：压抑-铺垫-爆发的循环结构与高潮设计规律",\n'
-                '  "style_and_techniques": "Markdown格式：文风指纹（句式/对话/感官/微表情描写特色）与可复用写作技法"\n'
+                '  "style_and_techniques": "Markdown格式：文风指纹（句式/对话/感官/微表情描写特色）与可复用写作技法",\n'
+                '  "scene_style_dna": {\n'
+                '    "global": "全局视角、句长习惯与核心禁忌（80字内）",\n'
+                '    "battle": "战斗/动作场景写法特征（未出现可留空）",\n'
+                '    "dialogue": "群像对话口癖与潜台词特征（未出现可留空）",\n'
+                '    "thrill": "爆发/打脸/反转释放节奏特征（未出现可留空）",\n'
+                '    "daily": "日常/发育/交易烟火气特征（未出现可留空）",\n'
+                '    "suspense": "悬疑/压迫/钩子铺设特征（未出现可留空）",\n'
+                '    "scene": "环境与人物交互描写特征（未出现可留空）"\n'
+                "  }\n"
                 "}"
             ),
         },

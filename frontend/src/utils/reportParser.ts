@@ -123,6 +123,8 @@ export function repairAndParseJsonObject(raw: string): Record<string, unknown> |
     'climax_cycle',
     'expectation_ladder',
     'reaction_chain',
+    'style_dna_rules',
+    'scene_style_dna',
     'reusable_formulas',
     'world_and_characters',
     'protagonist_profile',
@@ -132,6 +134,7 @@ export function repairAndParseJsonObject(raw: string): Record<string, unknown> |
     'commercial_packaging',
     'golden_three_chapters',
     'pacing_and_expectation',
+    'scene_style_dna',
     'world_and_characters',
   ]);
   const anchors: { start: number; valStart: number; key: string }[] = [];

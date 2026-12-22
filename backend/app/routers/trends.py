@@ -900,7 +900,13 @@ async def apply_report_to_project(report_id: int, payload: ApplyReportToProjectR
 
             scenes = parse_style_fingerprint(proj["style_fingerprint"] or "")
             scenes["global"] = _replace_or_append_benchmark_slot(scenes.get("global", ""), dna_text)
-            if isinstance(pacing, dict) and pacing.get("reaction_chain"):
+            scene_dna = rep.get("scene_style_dna") if isinstance(rep.get("scene_style_dna"), dict) else {}
+            for sc_key in ("battle", "dialogue", "thrill", "daily", "suspense", "scene"):
+                sc_val = str(scene_dna.get(sc_key) or "").strip()
+                if sc_val:
+                    sc_note = f"【对标《{rec['title']}》{sc_key}场景 DNA】{sc_val}"
+                    scenes[sc_key] = _replace_or_append_benchmark_slot(scenes.get(sc_key, ""), sc_note)
+            if isinstance(pacing, dict) and pacing.get("reaction_chain") and not str(scene_dna.get("thrill") or "").strip():
                 t_note = f"【对标《{rec['title']}》爆发与反应链】{pacing['reaction_chain']}"
                 scenes["thrill"] = _replace_or_append_benchmark_slot(scenes.get("thrill", ""), t_note)
             serialized = serialize_style_fingerprint(scenes)

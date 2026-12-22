@@ -397,6 +397,8 @@ export interface ChapterBeat {
   chapter_num: number;
   title: string;
   role: string;
+  setup_cost?: string;
+  info_asymmetry?: string;
   conflict: string;
   payoff: string;
   hook: string;
@@ -540,6 +542,7 @@ export interface RankBookDeconstructReport {
     world_hook?: string;
   };
   style_dna_rules?: string[];
+  scene_style_dna?: Record<string, string>;
   exemplars_count?: number;
   reusable_formulas?: string[];
   reader_feedback_audit?: ReaderFeedbackAudit;

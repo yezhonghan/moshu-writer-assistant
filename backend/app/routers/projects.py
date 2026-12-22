@@ -974,22 +974,102 @@ async def close_loop_chapter(project_id: int, chapter_id: int):
     prev_memory = "\n".join(f"第{r['chapter_num']}章《{r['title']}》：{r['summary']}" for r in reversed(prev_rows))
 
     de_ai_report = run_de_ai_check(ch["content"])
-    messages = build_close_loop_audit_messages(
-        ch["chapter_num"], ch["title"], ch["content"], entities_text, prev_memory, ledger_text=ledger_text
-    )
-    # Upgraded default tier from 'fast' to 'writer' for higher continuity & knowledge-graph extraction accuracy
-    parsed = await chat_completion_json(messages, temperature=0.25, tier="writer")
-    audit_data = (
-        parsed
-        if isinstance(parsed, dict)
-        else {
-            "summary": "",
-            "consistency_issues": [],
-            "entity_updates": [],
-            "relation_updates": [],
-            "ledger_updates": [],
+    content_full = str(ch["content"] or "")
+    # Lossless segmented close-loop audit for long chapters (>7200 chars) so mid-chapter ledger spends / exits are never dropped.
+    # Use overlap_chars=0 (paragraph-aligned non-overlapping segments) to avoid double-counting delta_value ledger transactions.
+    if len(content_full) > 7200:
+        from ..services.agent_pipeline import split_chapter_for_lossless_audit
+
+        segs = split_chapter_for_lossless_audit(content_full, max_seg_chars=4600, overlap_chars=0)
+        seg_calls = [
+            chat_completion_json(
+                build_close_loop_audit_messages(
+                    ch["chapter_num"],
+                    f"{ch['title']}（第{idx}/{len(segs)}段）",
+                    seg,
+                    entities_text,
+                    prev_memory,
+                    ledger_text=ledger_text,
+                ),
+                temperature=0.25,
+                tier="writer",
+            )
+            for idx, seg in enumerate(segs, start=1)
+        ]
+        seg_results = await asyncio.gather(*seg_calls, return_exceptions=True)
+        merged_summaries: List[str] = []
+        merged_issues: List[Dict[str, Any]] = []
+        merged_entities: Dict[str, Dict[str, Any]] = {}
+        merged_relations: List[Dict[str, Any]] = []
+        merged_ledgers: List[Dict[str, Any]] = []
+        seen_rel = set()
+        seen_iss = set()
+        seen_led = set()
+        for res_item in seg_results:
+            if not isinstance(res_item, dict):
+                continue
+            s_part = str(res_item.get("summary") or "").strip()
+            if s_part:
+                merged_summaries.append(s_part)
+            for iss in res_item.get("consistency_issues") or []:
+                if isinstance(iss, dict):
+                    ik = str(iss.get("issue") or "")[:36]
+                    if ik and ik not in seen_iss:
+                        seen_iss.add(ik)
+                        merged_issues.append(iss)
+            for eu in res_item.get("entity_updates") or []:
+                if isinstance(eu, dict) and str(eu.get("name") or "").strip():
+                    ename_key = str(eu["name"]).strip()
+                    prev_eu = merged_entities.get(ename_key)
+                    if prev_eu:
+                        # Non-destructive merge: preserve earlier non-empty description/status if later segment omits it
+                        merged_entities[ename_key] = {
+                            **prev_eu,
+                            **{k: v for k, v in eu.items() if str(v or "").strip()},
+                        }
+                    else:
+                        merged_entities[ename_key] = dict(eu)
+            for ru in res_item.get("relation_updates") or []:
+                if isinstance(ru, dict):
+                    rk = (str(ru.get("source") or ""), str(ru.get("target") or ""), str(ru.get("relation_type") or ""))
+                    if rk[0] and rk[1] and rk not in seen_rel:
+                        seen_rel.add(rk)
+                        merged_relations.append(ru)
+            for lu in res_item.get("ledger_updates") or []:
+                if isinstance(lu, dict) and str(lu.get("item_name") or "").strip():
+                    lk = (
+                        str(lu.get("item_name") or "").strip(),
+                        str(lu.get("delta_value") if lu.get("delta_value") is not None else "").strip(),
+                        str(lu.get("numeric_value") if lu.get("numeric_value") is not None else "").strip(),
+                        str(lu.get("text_value") or "").strip(),
+                    )
+                    if lk not in seen_led:
+                        seen_led.add(lk)
+                        merged_ledgers.append(lu)
+        audit_data = {
+            "summary": "；".join(merged_summaries)[:260],
+            "consistency_issues": merged_issues,
+            "entity_updates": list(merged_entities.values()),
+            "relation_updates": merged_relations,
+            "ledger_updates": merged_ledgers,
         }
-    )
+    else:
+        messages = build_close_loop_audit_messages(
+            ch["chapter_num"], ch["title"], content_full, entities_text, prev_memory, ledger_text=ledger_text
+        )
+        # Upgraded default tier from 'fast' to 'writer' for higher continuity & knowledge-graph extraction accuracy
+        parsed = await chat_completion_json(messages, temperature=0.25, tier="writer")
+        audit_data = (
+            parsed
+            if isinstance(parsed, dict)
+            else {
+                "summary": "",
+                "consistency_issues": [],
+                "entity_updates": [],
+                "relation_updates": [],
+                "ledger_updates": [],
+            }
+        )
 
     now = datetime.now().isoformat(timespec="seconds")
     summary_text = str(audit_data.get("summary", "")).strip()

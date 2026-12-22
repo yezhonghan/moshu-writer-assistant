@@ -244,6 +244,9 @@ class WebnovelEngine {
       (RegExp(r'心中掀起惊涛骇浪|脑海轰然一震|如遭雷击'), '廉价震惊模板：建议写具体呼吸停滞/手抖/器物掉落'),
       (RegExp(r'缓缓吐出一口浊气|深吸一口气|深吸了一口气'), '高频过渡废话：直接切入下一个动作或台词'),
       (RegExp(r'脸色铁青|面色阴沉如水|瞳孔骤缩'), '陈旧反应词：建议替换为下颌绷紧/脚步后撤/指尖敲桌等具体反应'),
+      (RegExp(r'像一把钝刀|如同实质|仿佛某种无形的|像在看一个死人|空气中弥漫着'), '新型AI比喻模板：删去抽象比喻，直接写具体动作或感官声响'),
+      (RegExp(r'没有[^。！？\n]{1,6}。没有[^。！？\n]{1,6}。只有'), '伪深沉三连短句排比：合并为自然流畅的动作或对话句'),
+      (RegExp(r'一丝不易察觉|某种难以名状|一种诡异的默契'), '抽象修饰起手式：直接写具体的视线、手势或停顿'),
     ];
     final psychPatterns = <(RegExp, String)>[
       (RegExp(r'心中暗想|心里暗道|心中暗道|内心暗自|暗自思忖'), '心理直述过重：改为动作、停顿或具体反应'),
@@ -258,6 +261,7 @@ class WebnovelEngine {
       RegExp(r'命运的齿轮'),
       RegExp(r'他知道.{0,15}才刚刚开始'),
       RegExp(r'或许这就是'),
+      RegExp(r'那一刻.{0,8}突然明白'),
     ];
 
     final cleanChars = countCleanChars(text);
@@ -735,6 +739,58 @@ class WebnovelEngine {
     return chosen.map((e) => e.body).join('\n\n');
   }
 
+  static const List<(String, String)> _positiveCraftExamples = [
+    (
+      '劣质套壳（禁止）：“他眼神微眯，指节发白，心中掀起惊涛骇浪，空气仿佛凝固了。就在这时，他嘴角微微上扬，不是愤怒，而是冷笑。”',
+      '白金质感（效仿）：“杯沿磕在案几上，茶水晃出半指宽的湿痕。他把茶碗推远两寸，视线从对方腰间玉牌移到那张发红的脸上：‘价钱不对。’”',
+    ),
+    (
+      '劣质套壳（禁止）：“他心头一震，不由得倒吸一口凉气，全场哗然，气氛瞬间压抑。他缓缓抬眼，眼中闪过一丝寒光。”',
+      '白金质感（效仿）：“门轴吱呀一声，尘土从门框上簌簌落下，落了他一肩。他伸手抵住门板，没急着进，先拿指腹蹭掉门槛上那枚新脚印的泥边。”',
+    ),
+    (
+      '劣质套壳（禁止）：“灯光昏暗，他感到一阵不安，仿佛有什么不好的预感，思绪万千。”',
+      '白金质感（效仿）：“灯芯爆了个火花，窗棂上的影子跟着一晃。他伸手把灯罩往里推了半寸，风从窗缝里钻进来，吹得纸角啪嗒一声贴回窗框。”',
+    ),
+  ];
+
+  static Map<String, String> resolveGenreTrack(String genre) {
+    final g = genre.trim().toLowerCase();
+    if (RegExp(r'悬疑|诡异|怪谈|民俗|克苏鲁|无限流|灵异|推理|惊悚|规则').hasMatch(g)) {
+      return const {
+        'key': 'suspense_mystery',
+        'label': '悬疑诡异',
+        'craft_rule': '【题材看点：悬疑诡异】以感官异常细节、信息严格留白与逻辑推演制造压迫感；禁止爽文式嘴炮说教与廉价“全场震惊”，危险须通过环境异变与规则代价体现。',
+      };
+    }
+    if (RegExp(r'历史|架空|权谋|朝堂|谍战|争霸|种田|官场|三国|大明|大唐').hasMatch(g)) {
+      return const {
+        'key': 'history_intrigue',
+        'label': '历史权谋',
+        'craft_rule': '【题材看点：历史权谋】严守时代器物、制度与称谓考据，杜绝现代网络热梗；冲突立足派系利益算计与台词潜台词，用蝴蝶效应与局势博弈推进，反派须智商在线。',
+      };
+    }
+    if (RegExp(r'言情|甜宠|轻小说|宫斗|宅斗|治愈|女频|恋爱|现言|古言').hasMatch(g)) {
+      return const {
+        'key': 'character_romance',
+        'label': '情感群像',
+        'craft_rule': '【题材看点：情感群像】重人物关系推拉、情绪克制留白与各自独立弧光；用微动作、视线落点与生活细节承载心动或暗涌，严禁生硬套用粗暴打脸模板。',
+      };
+    }
+    if (RegExp(r'都市|脑洞|职场|商战|文娱|神豪|黑科技|年代|日常|鉴宝').hasMatch(g)) {
+      return const {
+        'key': 'urban_brainhole',
+        'label': '都市脑洞',
+        'craft_rule': '【题材看点：都市脑洞】扎根现代生活烟火气与真实物价/职场细节；核心看点在于“反常金手指如何改变人与人的利益、地位和情感关系”，节奏轻快可带克制生活吐槽。',
+      };
+    }
+    return const {
+      'key': 'upgrade_thrill',
+      'label': '升级爽文',
+      'craft_rule': '【题材看点：升级爽文】围绕“信息差落差 + 资源/实力实质兑现”推进；配角与反派须有真实利益动机，忌无脑挑衅；爽点落在实际收获与对方态度被迫转向。',
+    };
+  }
+
   static List<Map<String, String>> buildWriterMessages({
     required NovelProject? project,
     required String mode,
@@ -749,92 +805,137 @@ class WebnovelEngine {
     bool includeStyleFingerprint = true,
     String styleScene = 'auto',
     List<VolumeMemory> volumeMemories = const [],
+    String prevSummaries = '',
+    String prevChapterTail = '',
+    List<String> avoidPhrases = const [],
+    int exampleSeed = 0,
   }) {
     final styleGuide = switch (platformStyle) {
-      PlatformStyle.qidianClassic => '【起点经典慢热】世界观扎实、人物有理有据、伏笔草蛇灰线，避免无脑降智。',
-      PlatformStyle.fanqieFast => '【番茄快节奏短句】单段不超3行，对话与动作高频推进，每千字一个小冲突，章末强悬念钩子。',
-      PlatformStyle.feiluCool => '【飞卢极致爽点】开篇直奔爽点与装逼打脸，节奏极快，零拖泥带水。',
-      PlatformStyle.urbanBrainhole => '【都市脑洞反套路】切口清奇、日常反差情绪拉满，对话接地气有梗。',
-      PlatformStyle.fanficImmersion => '【同人原著沉浸】严格贴合原著时间线、战力与角色性格，绝不 OOC。',
+      PlatformStyle.qidianClassic => '【平台流派：起点经典剧情】世界观扎实、人物有理有据、伏笔草蛇灰线，避免无脑降智。',
+      PlatformStyle.fanqieFast => '【平台流派：番茄快节奏短句】单段不超3行，对话与动作高频推进，每千字一个小冲突，章末强悬念钩子。',
+      PlatformStyle.feiluCool => '【平台流派：飞卢极致爽点】开篇直奔爽点与反差反馈，节奏极快，零拖泥带水。',
+      PlatformStyle.urbanBrainhole => '【平台流派：都市脑洞反套路】切口清奇、日常反差情绪拉满，对话接地气有梗。',
+      PlatformStyle.fanficImmersion => '【平台流派：同人原著沉浸】严格贴合原著时间线、战力与角色性格，绝不 OOC。',
     };
+    final track = resolveGenreTrack(project?.genre ?? '');
+    final fastMobile = platformStyle == PlatformStyle.fanqieFast ||
+        platformStyle == PlatformStyle.feiluCool ||
+        platformStyle == PlatformStyle.urbanBrainhole;
+    final maxParaChars = fastMobile ? 85 : 120;
+    final avgPara = fastMobile ? 60 : 85;
+    final estParas = max(3, (max(180, targetWords) / avgPara).round());
+    final paraMin = max(3, (estParas * 0.8).floor());
+    final paraMax = max(paraMin + 2, (estParas * 1.25).ceil());
+    final pair = _positiveCraftExamples[exampleSeed.abs() % _positiveCraftExamples.length];
 
     final isBeatMode = mode == 'beat_sheet';
-    final sb = StringBuffer()
-      ..writeln('你是龙空男频资深职业网文作家，严禁使用“嘴角微微上扬、眼中闪过一丝、空气仿佛凝固、不由得”等 AI 套话。')
-      ..writeln(styleGuide)
-      ..writeln('风格约束仲裁优先级：平台流派 > 专属文风指纹 > 对标指南，冲突时严格以高优先级为准。')
-      ..writeln(
-        isBeatMode
-            ? '本次写作模式：beat_sheet（节拍细纲规划）。严禁撰写连贯小说正文！请仅输出可直接落笔的结构化章节细纲/节拍骨架（含【开篇钩子】【推进节拍】【高潮爽点】【章末悬念】及每拍建议字数，合计对应约 $targetWords 字正文的体量），不要寒暄。'
-            : '本次写作模式：$mode，目标输出约 $targetWords 字，直接输出小说正文，不要寒暄。',
-      );
+    final sysSb = StringBuffer();
+    if (isBeatMode) {
+      sysSb
+        ..writeln('你是职业网文两段式工业化编剧（当前赛道：${track['label']}）。严禁撰写连贯小说正文！')
+        ..writeln(styleGuide)
+        ..writeln(track['craft_rule']!)
+        ..writeln('请仅输出可直接落笔的结构化章节细纲/节拍骨架（对应约 $targetWords 字正文的体量），不要寒暄。');
+    } else {
+      final prepW = (targetWords * 0.3).round();
+      final climaxW = (targetWords * 0.5).round();
+      final hookW = max(150, targetWords - prepW - climaxW);
+      sysSb
+        ..writeln('你是职业网文白金作家，严格按以下规则直接输出小说正文（禁输出标题、前言或任何解释）：')
+        ..writeln('1. $styleGuide')
+        ..writeln('2. ${track['craft_rule']!}')
+        ..writeln('3. 视听质感与去套壳（禁止心理播报、万能比喻、廉价震惊与伪深沉排比）：')
+        ..writeln('   - ${pair.$1}')
+        ..writeln('   - ${pair.$2}')
+        ..writeln('4. 对话与手机端节奏：单段不超过 $maxParaChars 字；长短句交错，杜绝连续三段同主语开头；台词自带动作与口癖，砍掉冗余“XXX道”；章尾必须卡在具体动作、爆点台词或悬念画面，严禁总结升华。')
+        ..writeln('5. 篇幅配比（模式：$mode）：目标约 $targetWords 字（建议 $paraMin~$paraMax 段；铺垫约 $prepW 字 → 核心冲突约 $climaxW 字 → 余波与钩子约 $hookW 字）。')
+        ..writeln('6. 风格约束仲裁优先级：平台流派 > 专属文风指纹 > 题材看点 > 对标指南。');
+    }
 
+    final userSb = StringBuffer();
     if (project != null) {
-      sb.writeln('\n【当前作品】《${project.title}》（${project.genre}）');
-      if (project.logline.isNotEmpty) sb.writeln('核心梗：${project.logline}');
+      userSb.writeln('【当前作品】《${project.title}》（${project.genre}）');
+      if (project.logline.isNotEmpty) userSb.writeln('核心梗：${_clip(project.logline, 400)}');
       if (includeStyleFingerprint && project.styleFingerprint.isNotEmpty) {
         final resolved = resolveStyleForScene(
           project.styleFingerprint,
           styleScene: styleScene,
           hintText: '$chapterOutline\n$instruction',
         );
-        if (resolved.isNotEmpty) sb.writeln('\n$resolved');
+        if (resolved.isNotEmpty) userSb.writeln('\n$resolved');
       }
       final queryBlob = '$chapterOutline\n${draftText.length > 800 ? draftText.substring(draftText.length - 800) : draftText}\n$instruction';
       if (includeWorldBible && project.worldBible.isNotEmpty) {
         final wb = selectRelevantMarkdownSections(
           project.worldBible,
           queryBlob,
-          maxChars: 2600,
-          alwaysIncludeHints: const ['核心梗', '金手指', '力量体系', '刻度尺'],
+          maxChars: 2200,
+          alwaysIncludeHints: const ['核心梗', '金手指', '力量体系', '刻度尺', '毒点避坑'],
         );
-        sb.writeln('\n【世界观相关设定（按需抽取）】\n$wb');
+        userSb.writeln('\n【世界观相关设定（按需抽取，严禁违背）】\n$wb');
       }
       if (includeCharacters && project.characterMatrix.isNotEmpty) {
         final cm = selectRelevantMarkdownSections(
           project.characterMatrix,
           queryBlob,
-          maxChars: 2400,
+          maxChars: 2000,
           alwaysIncludeHints: const ['主角', '核心角色', '男主'],
         );
-        sb.writeln('\n【相关人物卡与口癖】\n$cm');
+        userSb.writeln('\n【相关人物卡与口癖（严禁 OOC）】\n$cm');
       }
       if (volumeMemories.isNotEmpty) {
         final recentVms = volumeMemories.length > 4
             ? volumeMemories.sublist(volumeMemories.length - 4)
             : volumeMemories;
-        sb.writeln('\n【L2 卷级滚动总记忆与未回收伏笔】');
+        userSb.writeln('\n【L2 卷级滚动总记忆与未回收伏笔】');
         for (final vm in recentVms) {
           final fs = vm.openForeshadows.trim().isNotEmpty ? ' | 未回收伏笔：${vm.openForeshadows.trim()}' : '';
-          sb.writeln('- 第${vm.chapterStart}–${vm.chapterEnd}章：${vm.summary}$fs');
+          userSb.writeln('- 第${vm.chapterStart}–${vm.chapterEnd}章：${vm.summary}$fs');
         }
       }
     }
 
-    if (referenceChunks.isNotEmpty) {
-      sb.writeln('\n【参考片段（仅学习节奏、爽点与行文质感，严禁照抄人名/剧情）】');
-      for (int i = 0; i < referenceChunks.length; i++) {
-        final c = referenceChunks[i];
-        sb.writeln('参考${i + 1}（《${c.bookTitle}》${c.chapterTitle}）：${_clip(c.content, 700)}');
+    if (prevSummaries.trim().isNotEmpty || prevChapterTail.trim().isNotEmpty) {
+      userSb.writeln('\n【L1 近期剧情记忆与上章结尾衔接（严禁吃书或断档）】');
+      if (prevSummaries.trim().isNotEmpty) {
+        userSb.writeln(_clip(prevSummaries.trim(), 900));
+      }
+      if (prevChapterTail.trim().isNotEmpty) {
+        final tail = prevChapterTail.trim();
+        final sliced = tail.length > 800 ? tail.substring(tail.length - 800) : tail;
+        userSb.writeln('上一章结尾：\n$sliced');
       }
     }
 
-    final userSb = StringBuffer();
+    if (referenceChunks.isNotEmpty) {
+      userSb.writeln('\n【参考片段（仅学习节奏、动作质感与情绪结构，严禁照抄人名/剧情）】');
+      for (int i = 0; i < min(3, referenceChunks.length); i++) {
+        final c = referenceChunks[i];
+        userSb.writeln('参考${i + 1}（《${c.bookTitle}》${c.chapterTitle}）：${_clip(c.content, 550)}');
+      }
+    }
+
     if (chapterOutline.trim().isNotEmpty) {
-      userSb.writeln('【本章细纲】\n${chapterOutline.trim()}\n');
+      userSb.writeln('\n【本章细纲】\n${_clip(chapterOutline.trim(), 2200)}');
     }
     if (draftText.trim().isNotEmpty) {
       final tail = draftText.length > 1800 ? draftText.substring(draftText.length - 1800) : draftText;
-      userSb.writeln('【已有正文末尾】\n$tail\n');
+      userSb.writeln('\n【已有正文末尾（紧接此处续写，禁复述已写句）】\n$tail');
     }
     if (instruction.trim().isNotEmpty) {
-      userSb.writeln('【作者指令】\n${instruction.trim()}');
+      userSb.writeln('\n【作者指令】\n${instruction.trim()}');
     }
-    if (mode != 'beat_sheet') {
+    if (avoidPhrases.isNotEmpty) {
+      final cleanAvoid = avoidPhrases.map((e) => e.trim()).where((e) => e.isNotEmpty).take(8).toList();
+      if (cleanAvoid.isNotEmpty) {
+        userSb.writeln('\n【跨章/本章高频复读动作词（本段请换新写法，避免疲劳）】：${cleanAvoid.join('、')}');
+      }
+    }
+    if (!isBeatMode) {
       userSb.writeln(
-        '\n【落笔前最终校验（最高优先级）】\n'
-        '① 字数控制在约 $targetWords 字，不要欠写或严重超写；\n'
-        '② 严禁“指节发白/不是……而是……/他顿了顿/眼中闪过一丝/嘴角微微上扬/空气仿佛凝固/倒吸一口凉气/全场哗然/就在这时/下一刻/殊不知”；\n'
+        '\n【落笔前 3 项底线（最高优先级）】\n'
+        '① 篇幅落在约 $targetWords 字（建议 $paraMin~$paraMax 个短段），不欠写不严重超写；\n'
+        '② 情绪与反应落到具体动作、呼吸与物件反馈，杜绝心理播报、万能过渡词、廉价比喻与三连短句排比；\n'
         '③ 结尾卡在具体动作、爆点台词或悬念画面，禁止总结升华句。',
       );
     } else {
@@ -846,14 +947,52 @@ class WebnovelEngine {
       );
     }
 
-    final fallbackPrompt = mode == 'beat_sheet'
+    final fallbackPrompt = isBeatMode
         ? '请结合当前世界观、人物设定与前文剧情，为本章设计 4~6 个强冲突推进节拍骨架与章末钩子（不要写正文）。'
         : '请继续撰写下一段正文。';
 
     return [
-      {'role': 'system', 'content': sb.toString()},
+      {'role': 'system', 'content': sysSb.toString()},
       {'role': 'user', 'content': userSb.toString().trim().isEmpty ? fallbackPrompt : userSb.toString()},
     ];
+  }
+
+  static List<String> extractOverusedPhrasesLocal(String text, {int minCount = 3, int maxItems = 8}) {
+    if (text.length < 120) return const [];
+    const stopPhrases = <String>{
+      '没有', '不是', '已经', '一个', '自己', '这个', '那个', '什么', '怎么', '他们',
+      '我们', '可以', '因为', '所以', '但是', '不过', '只是', '看着', '说道', '这时候',
+      '不知道', '忍不住', '一下子', '这一刻', '一瞬间', '看起来', '好像是', '并没有',
+    };
+    final counts = <String, int>{};
+    for (final m in RegExp(r'[\u4e00-\u9fff]{3,}').allMatches(text)) {
+      final run = m.group(0)!;
+      final rlen = run.length;
+      for (final n in const [3, 4]) {
+        if (rlen < n) continue;
+        for (int i = 0; i <= rlen - n; i++) {
+          final seg = run.substring(i, i + n);
+          if (stopPhrases.contains(seg)) continue;
+          counts[seg] = (counts[seg] ?? 0) + 1;
+        }
+      }
+    }
+    final ranked = counts.entries.where((e) => e.value >= minCount).toList()
+      ..sort((a, b) {
+        final cmpCnt = b.value.compareTo(a.value);
+        if (cmpCnt != 0) return cmpCnt;
+        final cmpLen = b.key.length.compareTo(a.key.length);
+        if (cmpLen != 0) return cmpLen;
+        return a.key.compareTo(b.key);
+      });
+    final chosen = <String>[];
+    for (final entry in ranked) {
+      final phrase = entry.key;
+      if (chosen.any((c) => phrase.contains(c) || c.contains(phrase))) continue;
+      chosen.add(phrase);
+      if (chosen.length >= maxItems) break;
+    }
+    return chosen;
   }
 
   static String _clip(String s, int maxLen) => s.length <= maxLen ? s : '${s.substring(0, maxLen)}...';

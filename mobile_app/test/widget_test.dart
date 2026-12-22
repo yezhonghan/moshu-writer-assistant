@@ -141,9 +141,10 @@ void main() {
       includeCharacters: false,
       volumeMemories: vms,
     );
-    expect(msgs.first['content'], contains('幽冥古船'));
-    expect(msgs.first['content'], contains('林渊逃出青云宗'));
-    expect(msgs.first['content'], contains('古镜来源未明'));
+    expect(msgs.length, 2);
+    expect(msgs.last['content'], contains('幽冥古船'));
+    expect(msgs.last['content'], contains('林渊逃出青云宗'));
+    expect(msgs.last['content'], contains('古镜来源未明'));
   });
 
   test('Mobile Schema v4 lossless cloud merge, gzip backup, ThinkTag filter & 3.0 local engine', () async {
@@ -1615,5 +1616,83 @@ void main() {
     final savedChapters = await tester.runAsync(() => LocalDbService.instance.listChapters(created.id!));
     expect(savedChapters!.length, 1);
     expect(savedChapters.first.content, contains('零章节自动落库正文内容'));
+  });
+
+  test('Mobile V4 writer engine: 5-track genre routing, De-AI 4.0 clichés, L1 prevChapterTail & clean system/user split', () {
+    // 1. 5-track genre routing
+    expect(WebnovelEngine.resolveGenreTrack('悬疑诡异')['key'], 'suspense_mystery');
+    expect(WebnovelEngine.resolveGenreTrack('历史权谋')['key'], 'history_intrigue');
+    expect(WebnovelEngine.resolveGenreTrack('都市脑洞')['key'], 'urban_brainhole');
+    expect(WebnovelEngine.resolveGenreTrack('古言甜宠')['key'], 'character_romance');
+    expect(WebnovelEngine.resolveGenreTrack('传统玄幻')['key'], 'upgrade_thrill');
+
+    // 2. De-AI 4.0 detects new-gen simile / triad clichés
+    final deAi = WebnovelEngine.runDeAiCheck(
+      '空气中弥漫着血腥味，寒意像一把钝刀划过。\n没有废话。没有犹豫。只有冷意。\n那一刻他突然明白了全部真相。',
+    );
+    expect(deAi.hits.length, greaterThanOrEqualTo(2));
+    expect(deAi.structuralWarnings.any((w) => w.contains('章尾')), isTrue);
+    expect(deAi.score, lessThan(80));
+
+    // 3. buildWriterMessages keeps system compact and places worldBible + L1 prevChapterTail in user message
+    final proj = NovelProject(
+      id: 1,
+      title: '红雾规则',
+      genre: '悬疑诡异',
+      logline: '医院夜班规则怪谈',
+      worldBible: '## 核心规则\n午夜十二点禁止照镜子。',
+      characterMatrix: '## 林深\n冷静、说话不超过十个字。',
+      createdAt: '2026-12-22',
+      updatedAt: '2026-12-22',
+    );
+    final msgs = WebnovelEngine.buildWriterMessages(
+      project: proj,
+      mode: 'expand_outline',
+      platformStyle: PlatformStyle.fanqieFast,
+      instruction: '推进二楼走廊冲突',
+      draftText: '',
+      chapterOutline: '推开值班室门发现病历单',
+      referenceChunks: const [],
+      targetWords: 1800,
+      includeWorldBible: true,
+      includeCharacters: true,
+      prevSummaries: '第1章《值夜》：林深拿到404钥匙',
+      prevChapterTail: '门把手渗出一层细密水珠，走廊尽头的灯突然熄灭。',
+      exampleSeed: 2,
+    );
+    expect(msgs.length, 2);
+    expect(msgs[0]['content'], contains('悬疑诡异'));
+    expect(msgs[0]['content'], contains('单段不超过 85 字'));
+    expect(msgs[0]['content']!.length, lessThan(900));
+    expect(msgs[1]['content'], contains('门把手渗出一层细密水珠'));
+    expect(msgs[1]['content'], contains('午夜十二点禁止照镜子'));
+
+    // 4. RankCrawlerMobileService.parseJsonObjectRobust handles <think> + fences + trailing commas cleanly
+    const malformedJson = '''
+<think>先推理一下拆书结构</think>
+```json
+{
+  "summary_verdict": "强钩子开篇",
+  "style_dna_rules": ["短句爆破", "动作驱动",],
+  "scene_style_dna": {"battle": "三招定胜负",},
+}
+```
+''';
+    final parsed = RankCrawlerMobileService.parseJsonObjectRobust(malformedJson);
+    expect(parsed, isNotNull);
+    expect(parsed!['summary_verdict'], '强钩子开篇');
+    expect((parsed['style_dna_rules'] as List).length, 2);
+    expect((parsed['scene_style_dna'] as Map)['battle'], '三招定胜负');
+
+    // 5. extractOverusedPhrasesLocal catches odd-indexed repeated phrases & filters stop words
+    const repeatedProse =
+        '清晨院里起雾，他端起茶碗喝了两口，又不知道门外是谁，这一刻脚步声停在石阶下。\n'
+        '午后账房闷热，遂端起茶碗压住火气，却不知道掌柜早走了，这一刻算盘珠子滚落一地。\n'
+        '黄昏巷口风急，便端起茶碗盯着窗格，仍不知道暗桩藏在哪，这一刻灯笼被风吹得乱晃。\n'
+        '深夜驿馆寂静，刚端起茶碗没再开口，更不知道密信已失窃，这一刻屋瓦上传来轻响。';
+    final overused = WebnovelEngine.extractOverusedPhrasesLocal(repeatedProse, minCount: 3, maxItems: 6);
+    expect(overused, contains('端起茶碗'));
+    expect(overused.contains('不知道'), isFalse);
+    expect(overused.contains('这一刻'), isFalse);
   });
 }

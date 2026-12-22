@@ -132,7 +132,34 @@ def select_relevant_markdown_sections(
     return "\n\n".join(body for _, body in chosen)
 
 
-def load_benchmark_pacing_guide(benchmark_report_id: int) -> str:
+def load_benchmark_scene_dna(benchmark_report_id: int, scene_type: str = "") -> str:
+    """Load only the scene-specific DNA slice from a bound benchmark report (for dynamic per-beat suffix without breaking Prefix Cache)."""
+    sc_key = (scene_type or "").strip().lower()
+    if not benchmark_report_id or benchmark_report_id <= 0 or not sc_key or sc_key in ("auto", "global"):
+        return ""
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT title, report_json FROM book_deconstruct_reports WHERE id = ?",
+            (benchmark_report_id,),
+        ).fetchone()
+    if not row or not row["report_json"]:
+        return ""
+    try:
+        rep = json.loads(row["report_json"], strict=False)
+    except Exception:
+        return ""
+    if not isinstance(rep, dict):
+        return ""
+    scene_dna = rep.get("scene_style_dna")
+    if not isinstance(scene_dna, dict):
+        return ""
+    val = str(scene_dna.get(sc_key) or "").strip()
+    if not val:
+        return ""
+    return f"【对标书《{row['title']}》本拍场景 DNA（{sc_key}）】{val[:260]}"
+
+
+def load_benchmark_pacing_guide(benchmark_report_id: int, scene_type: str = "") -> str:
     """Load structured commercial pacing & hook guide from a bound deconstruct report."""
     if not benchmark_report_id or benchmark_report_id <= 0:
         return ""
@@ -168,9 +195,23 @@ def load_benchmark_pacing_guide(benchmark_report_id: int) -> str:
             lines.append(f"- 期待感阶梯：{pacing['expectation_ladder']}")
         if pacing.get("reaction_chain"):
             lines.append(f"- 群像反应链：{pacing['reaction_chain']}")
-    style_dna = rep.get("style_dna_rules") or []
-    if isinstance(style_dna, list) and style_dna:
-        lines.append(f"- 可执行文风 DNA 硬规：{'；'.join(str(x) for x in style_dna[:4])}")
+    scene_dna = rep.get("scene_style_dna")
+    if isinstance(scene_dna, dict) and any(str(v or "").strip() for v in scene_dna.values()):
+        picked_dna: List[str] = []
+        g_dna = str(scene_dna.get("global") or "").strip()
+        if g_dna:
+            picked_dna.append(f"[全局] {g_dna[:220]}")
+        sc_key = (scene_type or "").strip().lower()
+        if sc_key and sc_key not in ("auto", "global"):
+            sc_dna = str(scene_dna.get(sc_key) or "").strip()
+            if sc_dna:
+                picked_dna.append(f"[{sc_key}] {sc_dna[:240]}")
+        if picked_dna:
+            lines.append(f"- 对标分场景文风 DNA：{'；'.join(picked_dna)}")
+    else:
+        style_dna = rep.get("style_dna_rules") or []
+        if isinstance(style_dna, list) and style_dna:
+            lines.append(f"- 可执行文风 DNA 硬规：{'；'.join(str(x) for x in style_dna[:4])}")
     formulas = rep.get("reusable_formulas") or []
     if isinstance(formulas, list) and formulas:
         lines.append(f"- 可复用结构公式：{'；'.join(str(x) for x in formulas[:2])}")
@@ -328,16 +369,19 @@ def assemble_writer_memory(
     include_style_fingerprint: bool = True,
     include_prev_memory: bool = True,
     include_lorebook: bool = True,
+    scene_type: str = "",
 ) -> Dict[str, Any]:
     """Assemble 4-layer lossless writing context for a project & chapter."""
     world_bible = ""
     character_matrix = ""
     style_fingerprint = ""
     prev_memory = ""
+    prev_chapter_content = ""
     volume_memory = ""
     open_foreshadows = ""
     benchmark_guide = ""
     benchmark_report_id = 0
+    project_genre = ""
     lorebook_entities: List[Dict[str, Any]] = []
     lorebook_relations: List[Dict[str, Any]] = []
     ledger_items: List[Dict[str, Any]] = []
@@ -348,7 +392,7 @@ def assemble_writer_memory(
     with db_session() as conn:
         proj = conn.execute(
             """
-            SELECT world_bible, character_matrix, style_fingerprint, benchmark_report_id
+            SELECT genre, world_bible, character_matrix, style_fingerprint, benchmark_report_id
             FROM projects WHERE id = ?
             """,
             (project_id,),
@@ -367,6 +411,7 @@ def assemble_writer_memory(
         query_blob = f"{resolved_outline}\n{draft_text[-1200:]}\n{instruction}"
 
         if proj:
+            project_genre = str(proj["genre"] or "").strip()
             if include_world_bible and proj["world_bible"]:
                 world_bible = select_relevant_markdown_sections(
                     proj["world_bible"],
@@ -385,7 +430,7 @@ def assemble_writer_memory(
                 style_fingerprint = proj["style_fingerprint"]
             if proj["benchmark_report_id"]:
                 benchmark_report_id = int(proj["benchmark_report_id"])
-                benchmark_guide = load_benchmark_pacing_guide(benchmark_report_id)
+                benchmark_guide = load_benchmark_pacing_guide(benchmark_report_id, scene_type=scene_type)
 
         if include_prev_memory:
             # L1: Immediate 3 chapters + last 800 chars of immediately preceding chapter
@@ -434,6 +479,7 @@ def assemble_writer_memory(
                 if (pr["summary"] or "").strip():
                     mem_parts.append(f"第{pr['chapter_num']}章《{pr['title']}》摘要：{pr['summary']}")
                 if idx == len(ordered) - 1 and (pr["content"] or "").strip():
+                    prev_chapter_content = str(pr["content"] or "")
                     mem_parts.append(f"上一章结尾衔接（保留动作与情绪张力）：\n{pr['content'][-800:]}")
             prev_memory = "\n\n".join(mem_parts)
 
@@ -462,10 +508,12 @@ def assemble_writer_memory(
         lorebook_entities, lorebook_relations = get_chapter_subgraph(project_id, eff_ch, scan_blob)
 
     return {
+        "project_genre": project_genre,
         "world_bible": world_bible,
         "character_matrix": character_matrix,
         "style_fingerprint": style_fingerprint,
         "prev_memory": prev_memory,
+        "prev_chapter_content": prev_chapter_content,
         "volume_memory": volume_memory,
         "open_foreshadows": open_foreshadows,
         "benchmark_guide": benchmark_guide,

@@ -1246,6 +1246,21 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
         : null;
     final beats = parsed?['chapter_beats'] is List ? parsed!['chapter_beats'] as List : const [];
     final dnaRules = parsed?['style_dna_rules'] is List ? parsed!['style_dna_rules'] as List : const [];
+    final sceneDnaRaw = parsed?['scene_style_dna'] is Map
+        ? Map<String, dynamic>.from(parsed!['scene_style_dna'] as Map)
+        : const <String, dynamic>{};
+    final sceneDnaEntries = const [
+      ('global', '全局基调'),
+      ('battle', '战斗交锋'),
+      ('dialogue', '群像对话'),
+      ('thrill', '爆发反转'),
+      ('daily', '日常发育'),
+      ('suspense', '悬疑压迫'),
+      ('scene', '环境交互'),
+    ]
+        .where((e) => (sceneDnaRaw[e.$1] ?? '').toString().trim().isNotEmpty)
+        .map((e) => (e.$2, sceneDnaRaw[e.$1].toString().trim()))
+        .toList();
     final formulas = parsed?['reusable_formulas'] is List ? parsed!['reusable_formulas'] as List : const [];
     final feedbackAudit = parsed?['reader_feedback_audit'] is Map
         ? Map<String, dynamic>.from(parsed!['reader_feedback_audit'] as Map)
@@ -1386,13 +1401,23 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                                 ),
                                 const SizedBox(height: 4),
                                 Text(
-                                  '冲突：${bt['conflict'] ?? ''}\n爽点：${bt['payoff'] ?? ''}\n钩子：${bt['hook'] ?? ''}',
+                                  [
+                                    if ((bt['setup_cost'] ?? '').toString().trim().isNotEmpty) '压抑代价：${bt['setup_cost']}',
+                                    if ((bt['info_asymmetry'] ?? '').toString().trim().isNotEmpty) '信息差：${bt['info_asymmetry']}',
+                                    '冲突：${bt['conflict'] ?? ''}',
+                                    '爽点：${bt['payoff'] ?? ''}',
+                                    '钩子：${bt['hook'] ?? ''}',
+                                  ].join('\n'),
                                   style: TextStyle(fontSize: 12, height: 1.5, color: secondary),
                                 ),
                               ],
                             ),
                           ),
                         ),
+                  ]),
+                if (sceneDnaEntries.isNotEmpty)
+                  sectionCard('分场景文风 DNA (${sceneDnaEntries.length})', [
+                    for (final entry in sceneDnaEntries) kvRow(entry.$1, entry.$2),
                   ]),
                 if (dnaRules.isNotEmpty)
                   sectionCard('文风 DNA 硬规', [

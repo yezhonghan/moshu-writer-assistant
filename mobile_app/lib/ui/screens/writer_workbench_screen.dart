@@ -451,6 +451,38 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
     }
     final settings = await _db.getSettings();
     final volMemories = _project?.id != null ? await _db.listVolumeMemories(_project!.id!) : <VolumeMemory>[];
+    // Assemble L1 immediate continuity: summaries of up to 3 preceding chapters + last 800 chars of immediately preceding chapter
+    String prevSummaries = '';
+    String prevChapterTail = '';
+    final avoidPhrases = <String>[];
+    final curChNum = _activeChapter?.chapterNum;
+    if (curChNum != null && _chapters.isNotEmpty) {
+      final earlier = _chapters.where((c) => c.chapterNum < curChNum).toList()
+        ..sort((a, b) => a.chapterNum.compareTo(b.chapterNum));
+      if (earlier.isNotEmpty) {
+        final recent3 = earlier.length > 3 ? earlier.sublist(earlier.length - 3) : earlier;
+        final sumLines = <String>[];
+        for (final pc in recent3) {
+          if (pc.summary.trim().isNotEmpty) {
+            sumLines.add('第${pc.chapterNum}章《${pc.title}》：${pc.summary.trim()}');
+          }
+        }
+        prevSummaries = sumLines.join('\n');
+        final immediate = earlier.last;
+        if (immediate.content.trim().isNotEmpty) {
+          prevChapterTail = immediate.content.trim();
+          avoidPhrases.addAll(
+            WebnovelEngine.extractOverusedPhrasesLocal(immediate.content, minCount: 3, maxItems: 5),
+          );
+        }
+      }
+    }
+    if (_draftCtrl.text.trim().isNotEmpty) {
+      final draftAvoid = WebnovelEngine.extractOverusedPhrasesLocal(_draftCtrl.text, minCount: 3, maxItems: 5);
+      for (final p in draftAvoid) {
+        if (!avoidPhrases.contains(p)) avoidPhrases.add(p);
+      }
+    }
     final messages = WebnovelEngine.buildWriterMessages(
       project: _project,
       mode: _mode,
@@ -465,6 +497,10 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
       includeStyleFingerprint: _includeStyleFingerprint,
       styleScene: _styleScene,
       volumeMemories: volMemories,
+      prevSummaries: prevSummaries,
+      prevChapterTail: prevChapterTail,
+      avoidPhrases: avoidPhrases.take(8).toList(),
+      exampleSeed: curChNum ?? 1,
     );
 
     final isBeatMode = _mode == 'beat_sheet';
@@ -526,7 +562,30 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
         }
         await _persistCurrentChapterToLocalDb(showSnackOnSuccess: false, includeCloudAndExport: false);
         if (!mounted) return;
-        _showSnack(isBeatMode ? '节拍骨架已写入「本章细纲」并自动保存' : '生成完成并自动保存，建议运行「体检」');
+        if (isBeatMode) {
+          _showSnack('节拍骨架已写入「本章细纲」并自动保存');
+          return;
+        }
+        // Instant zero-cost local De-AI 4.0 health check (<1ms) with one-tap refine shortcut
+        final deAi = WebnovelEngine.runDeAiCheck(_draftCtrl.text);
+        final needsCheck = deAi.score < 82 || deAi.hits.isNotEmpty;
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              needsCheck
+                  ? '生成完成并已保存 · 去AI体检 ${deAi.score}分（命中 ${deAi.hits.length} 处套壳）'
+                  : '生成完成并已保存 · 去AI体检 ${deAi.score}分（状态良好）',
+            ),
+            duration: Duration(seconds: needsCheck ? 5 : 3),
+            action: needsCheck
+                ? SnackBarAction(
+                    label: '一键体检',
+                    onPressed: _showCheckDialog,
+                  )
+                : null,
+          ),
+        );
       },
       cancelOnError: true,
     );

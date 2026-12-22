@@ -496,7 +496,19 @@ export function DeconstructReportModal({
                           第{b.chapter_num}章
                         </td>
                         <td className="py-2 px-2 text-slate-400 whitespace-nowrap">{b.role}</td>
-                        <td className="py-2 px-2 leading-relaxed">{b.conflict}</td>
+                        <td className="py-2 px-2 leading-relaxed">
+                          <div>{b.conflict}</div>
+                          {b.setup_cost && (
+                            <div className="mt-1 text-[10px] text-amber-400/90">
+                              压抑代价：{b.setup_cost}
+                            </div>
+                          )}
+                          {b.info_asymmetry && (
+                            <div className="mt-0.5 text-[10px] text-sky-400/90">
+                              信息差：{b.info_asymmetry}
+                            </div>
+                          )}
+                        </td>
                         <td className="py-2 px-2 leading-relaxed">{b.payoff}</td>
                         <td className="py-2 pl-2 text-slate-200 leading-relaxed">{b.hook}</td>
                       </tr>
@@ -524,6 +536,42 @@ export function DeconstructReportModal({
               </ul>
             </div>
           )}
+
+          {inspectedReport.scene_style_dna &&
+            Object.entries(inspectedReport.scene_style_dna).some(([, v]) => String(v || '').trim().length > 0) && (
+              <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-100">
+                    7 场景分桶文风 DNA（导演逐拍按当前场景精准直通）
+                  </span>
+                  <span className="rounded border border-slate-800 bg-slate-900 px-1.5 py-0.5 text-[10px] text-amber-300">
+                    Scene-Aware DNA
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                  {(
+                    [
+                      ['global', '全局基调'],
+                      ['battle', '战斗交锋'],
+                      ['dialogue', '群像对话'],
+                      ['thrill', '爆发反转'],
+                      ['daily', '日常发育'],
+                      ['suspense', '悬疑压迫'],
+                      ['scene', '环境交互'],
+                    ] as const
+                  )
+                    .filter(([k]) => String(inspectedReport.scene_style_dna?.[k] || '').trim().length > 0)
+                    .map(([k, lbl]) => (
+                      <div key={k} className="rounded-lg border border-slate-800/80 bg-slate-900/60 p-2.5 text-[11px] leading-relaxed">
+                        <span className="inline-block rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 mr-1.5">
+                          {lbl}
+                        </span>
+                        <span className="text-slate-300">{inspectedReport.scene_style_dna?.[k]}</span>
+                      </div>
+                    ))}
+                </div>
+              </div>
+            )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {inspectedReport.pacing_and_expectation && (

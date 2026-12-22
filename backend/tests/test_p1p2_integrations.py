@@ -2193,6 +2193,155 @@ class TestP1P2HardeningAndIntegrations(IsolatedDbTestCase):
             )
         )
 
+    def test_prompt_v4_genre_routing_de_ai_budget_clipping_and_continue_confidence(self):
+        """V4 提示词优化回归：5赛道路由、新型AI腔检测、按行边界截断、半章续写防重、分场景对标DNA与续拆低置信度打标。"""
+        from app.services.memory_service import load_benchmark_pacing_guide, load_benchmark_scene_dna
+        from app.services.moshu_service import (
+            build_beat_expand_messages,
+            build_director_beat_plan_messages,
+            build_micro_de_ai_patch_messages,
+            build_writer_messages,
+            resolve_genre_track,
+            run_de_ai_check,
+        )
+        from app.services.self_rag_service import _clip_at_line_boundary
+        from app.services import trend_deconstruct_service as tds
+
+        # 1. 5-track genre routing
+        self.assertEqual(resolve_genre_track("悬疑诡异")["key"], "suspense_mystery")
+        self.assertEqual(resolve_genre_track("历史权谋")["key"], "history_intrigue")
+        self.assertEqual(resolve_genre_track("都市脑洞")["key"], "urban_brainhole")
+        self.assertEqual(resolve_genre_track("古言甜宠")["key"], "character_romance")
+        self.assertEqual(resolve_genre_track("东方玄幻")["key"], "upgrade_thrill")
+
+        # 2. De-AI 4.0 catches 2025-2026 LLM clichés (simile templates, pseudo-deep triad, abstract openers)
+        ai_v4_sample = (
+            "空气中弥漫着铁锈味，那股寒意像一把钝刀刮过脊背。\n"
+            "没有废话。没有犹豫。只有死寂。\n"
+            "他露出一丝不易察觉的笑意，那一刻他突然明白了真相。"
+        )
+        rep = run_de_ai_check(ai_v4_sample)
+        self.assertGreaterEqual(rep["total_hit_count"], 3)
+        self.assertGreaterEqual(len(rep["ending_warnings"]), 1)
+
+        # 3. Line-boundary budget clipping avoids shearing the last bullet in half
+        lines_blob = "\n".join(f"- 设定条目{i}：这是完整的一条长设定内容用于边界校验。" for i in range(1, 15))
+        clipped = _clip_at_line_boundary(lines_blob, 120)
+        self.assertLessEqual(len(clipped), 120)
+        self.assertTrue(clipped.endswith("。"))
+
+        # 4. Director beat planner includes partial draft tail; beat writer keeps static prefix cacheable + injects dynamic benchmark_scene_dna
+        plan_msgs = build_director_beat_plan_messages(
+            chapter_outline="探索废弃病院二楼",
+            target_words=1800,
+            platform_style="qidian_classic",
+            world_bible="",
+            character_matrix="",
+            prev_memory="",
+            volume_memory="",
+            benchmark_guide="",
+            lorebook_text="",
+            ledger_text="",
+            instruction="",
+            draft_text="林深推开铁门，走廊尽头的红灯忽明忽暗。",
+            genre="悬疑诡异",
+        )
+        self.assertIn("悬疑诡异", plan_msgs[0]["content"])
+        self.assertIn("林深推开铁门", plan_msgs[1]["content"])
+
+        beat_msgs = build_beat_expand_messages(
+            beat={"beat_no": 1, "scene_type": "battle", "goal": "破局", "target_words": 450},
+            beat_index=1,
+            total_beats=4,
+            written_so_far="",
+            platform_style="fanqie_fast",
+            style_block="",
+            character_matrix="",
+            lorebook_text="",
+            ledger_text="",
+            benchmark_guide="",
+            genre="悬疑诡异",
+            benchmark_scene_dna="【对标书《测试》本拍场景 DNA（battle）】短句爆破控制在10字内",
+        )
+        self.assertIn("单段不超过 85 字", beat_msgs[0]["content"])
+        self.assertIn("短句爆破控制在10字内", beat_msgs[1]["content"])
+
+        # Regular mode budget-compiled + cross-chapter avoid phrases + micro patch anchor lock
+        reg_msgs = build_writer_messages(
+            mode="continue",
+            platform_style="qidian_classic",
+            reference_focus="rhythm_action",
+            target_words=1500,
+            instruction="",
+            draft_text="",
+            selected_text="",
+            chapter_outline="权谋博弈",
+            reference_snippets=[],
+            world_bible="世界观" * 3000,
+            character_matrix="人物卡" * 3000,
+            genre="历史权谋",
+            avoid_phrases=["端起茶碗", "敲了敲桌面"],
+        )
+        self.assertIn("历史权谋", reg_msgs[0]["content"])
+        self.assertIn("端起茶碗", reg_msgs[1]["content"])
+        self.assertLess(len(reg_msgs[1]["content"]), 9500)
+
+        patch_msgs = build_micro_de_ai_patch_messages(
+            "他嘴角微微上扬。",
+            "命中嘴角微微上扬",
+            voice_anchor="称主角为「小师弟」",
+            exit_handoff="停在推门瞬间",
+        )
+        self.assertIn("小师弟", patch_msgs[1]["content"])
+        self.assertIn("停在推门瞬间", patch_msgs[1]["content"])
+
+        # 5. Continue low_metadata tagging covers new_* keys & scene_style_dna
+        cont_fake = {
+            "new_reusable_formulas": ["推演公式A"],
+            "new_style_dna_rules": ["推演规则A"],
+            "scene_style_dna": {"battle": "推演打斗DNA"},
+            "new_poison_points": [{"location": "第6章", "issue": "可能拖沓"}],
+        }
+        tds._tag_low_metadata_confidence(cont_fake)
+        self.assertTrue(cont_fake["new_reusable_formulas"][0].startswith(tds._LOW_METADATA_CONFIDENCE_NOTE))
+        self.assertTrue(cont_fake["new_style_dna_rules"][0].startswith(tds._LOW_METADATA_CONFIDENCE_NOTE))
+        self.assertTrue(cont_fake["scene_style_dna"]["battle"].startswith(tds._LOW_METADATA_CONFIDENCE_NOTE))
+        self.assertTrue(cont_fake["new_poison_points"][0]["issue"].startswith(tds._LOW_METADATA_CONFIDENCE_NOTE))
+
+        # 6. Benchmark scene_style_dna selective loader
+        with database.db_session() as conn:
+            rid = conn.execute(
+                """
+                INSERT INTO book_deconstruct_reports (book_key, platform, title, chapters_analyzed, report_json, status, created_at, updated_at)
+                VALUES ('scene_dna_test', 'qidian', '场景DNA测试书', 5, ?, 'done', '2026-12-22T00:00:00', '2026-12-22T00:00:00')
+                """,
+                (
+                    json.dumps(
+                        {
+                            "scene_style_dna": {
+                                "global": "白描克制",
+                                "battle": "三招定胜负写清重心",
+                                "daily": "市井烟火对话",
+                            }
+                        },
+                        ensure_ascii=False,
+                    ),
+                ),
+            ).lastrowid
+        guide_battle = load_benchmark_pacing_guide(int(rid), scene_type="battle")
+        self.assertIn("三招定胜负写清重心", guide_battle)
+        self.assertNotIn("市井烟火对话", guide_battle)
+        self.assertIn("三招定胜负写清重心", load_benchmark_scene_dna(int(rid), scene_type="battle"))
+
+        # 7. Non-overlapping segmented split for close-loop ledger audit (overlap_chars=0 must not duplicate boundary paragraph)
+        from app.services.agent_pipeline import split_chapter_for_lossless_audit
+
+        long_paras = [f"第{i}段测试剧情消耗五百灵石用于炼丹推进情节。" + ("细节描写" * 40) for i in range(1, 55)]
+        segs_no_overlap = split_chapter_for_lossless_audit("\n\n".join(long_paras), max_seg_chars=2200, overlap_chars=0)
+        self.assertGreaterEqual(len(segs_no_overlap), 2)
+        first_tail_para = segs_no_overlap[0].split("\n\n")[-1]
+        self.assertNotIn(first_tail_para, segs_no_overlap[1])
+
 
 if __name__ == "__main__":
     unittest.main()

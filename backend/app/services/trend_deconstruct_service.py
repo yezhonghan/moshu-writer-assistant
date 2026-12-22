@@ -186,15 +186,27 @@ def _resolve_confidence_label(confidence_level: str) -> str:
 def _tag_low_metadata_confidence(report_obj: Dict[str, Any]) -> Dict[str, Any]:
     """Mark inference-only fields so low_metadata reports aren't mistaken for fulltext-verified ones."""
     note = _LOW_METADATA_CONFIDENCE_NOTE
-    for field in ("reusable_formulas", "style_dna_rules"):
+    for field in ("reusable_formulas", "style_dna_rules", "new_reusable_formulas", "new_style_dna_rules"):
         vals = report_obj.get(field)
         if isinstance(vals, list):
             report_obj[field] = [
                 note + v if isinstance(v, str) and not v.startswith(note) else v for v in vals
             ]
+    scene_dna = report_obj.get("scene_style_dna")
+    if isinstance(scene_dna, dict):
+        report_obj["scene_style_dna"] = {
+            k: (note + v if isinstance(v, str) and v.strip() and not v.startswith(note) else v)
+            for k, v in scene_dna.items()
+        }
     audit = report_obj.get("reader_feedback_audit")
     if isinstance(audit, dict) and isinstance(audit.get("poison_points"), list):
         for pp in audit["poison_points"]:
+            if isinstance(pp, dict):
+                issue = pp.get("issue")
+                if isinstance(issue, str) and not issue.startswith(note):
+                    pp["issue"] = note + issue
+    if isinstance(report_obj.get("new_poison_points"), list):
+        for pp in report_obj["new_poison_points"]:
             if isinstance(pp, dict):
                 issue = pp.get("issue")
                 if isinstance(issue, str) and not issue.startswith(note):
@@ -2671,11 +2683,12 @@ async def _run_map_reduce_beats(
     book_title: str,
     report_id: int,
     initial_rolling_context: str = "",
+    para_comments_by_ch: Optional[Dict[int, List[Dict[str, Any]]]] = None,
     progress_base: int = 30,
     progress_span: int = 12,
     stage_label: str = "滑动上下文精拆进度",
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Shared Map-Reduce beat extraction with 1x retry and coverage tracking."""
+    """Shared Map-Reduce beat extraction with 3-part chapter sampling, 480-char clue carryover & 1x retry."""
     beats: List[Dict[str, Any]] = []
     coverage: Dict[str, Any] = {
         "enabled": bool(chapters) and len(chapters) >= 6,
@@ -2690,15 +2703,16 @@ async def _run_map_reduce_beats(
     batch_size = 4
     batches = [chapters[i : i + batch_size] for i in range(0, len(chapters), batch_size)]
     coverage["total"] = len(batches)
-    rolling_context = (initial_rolling_context or "").strip()[:240]
+    rolling_context = (initial_rolling_context or "").strip()[:480]
 
     for b_idx, batch_chs in enumerate(batches, start=1):
         b_digest = "\n\n".join(
-            f"=== 第 {c['chapter_num']} 章：{c['title']}（约{len(c['content'])}字）===\n{_sample_chapter_head_tail(c['content'], 2400)}"
+            f"=== 第 {c['chapter_num']} 章：{c['title']}（约{len(c['content'])}字）===\n"
+            f"{_sample_chapter_for_exemplars(c['content'], para_rows=(para_comments_by_ch or {}).get(int(c.get('chapter_num') or 0)), max_chars=2800)}"
             for c in batch_chs
         )
         prev_ctx_note = (
-            f"【前一批次主线与未回收悬念接力】\n{rolling_context}\n\n"
+            f"【前一批次主线、势力与未回收伏笔账本接力】\n{rolling_context}\n\n"
             if rolling_context
             else ""
         )
@@ -2706,9 +2720,9 @@ async def _run_map_reduce_beats(
             {
                 "role": "system",
                 "content": (
-                    "你是起点/番茄拆书专家。请结合前批剧情接力，对以下连续章节逐章提炼真实节拍，保留跨章伏笔、中段反转与配角反应细节。\n"
+                    "你是起点/番茄拆书专家。请结合前批伏笔接力，对以下连续章节逐章提炼真实节拍，必须给出具体角色名/道具名/事件证据，严禁空泛套话。\n"
                     "严格返回 JSON 对象：\n"
-                    '{"batch_carryover":"120字以内总结本批推进的主线、已埋未回收伏笔与当前悬念，供下一批接力","beats":[{"chapter_num":1,"title":"章名","role":"立危开篇/压抑铺垫/金手指激活/小高潮打脸/悬念断章","conflict":"核心矛盾或信息差","payoff":"爽点或收益兑现","hook":"章末断章钩子","pacing_score":8}]}'
+                    '{"batch_carryover":"360字以内结构化接力：主线进度 | 关键人物状态 | 未回收长线伏笔清单（便于跨章识别回收）","beats":[{"chapter_num":1,"title":"章名","role":"立危开篇/压抑铺垫/金手指激活/小高潮打脸/悬念断章","setup_cost":"本拍或前序压抑代价/困境","info_asymmetry":"主角与配角的信息差落差","conflict":"核心矛盾(含具体人物与事件)","payoff":"爽点或实质收益兑现","hook":"章末断章钩子","pacing_score":8}]}'
                 ),
             },
             {"role": "user", "content": f"作品：《{book_title}》\n{prev_ctx_note}{b_digest}"},
@@ -2723,7 +2737,7 @@ async def _run_map_reduce_beats(
                         beats.extend(b for b in res["beats"] if isinstance(b, dict))
                     carry = str(res.get("batch_carryover") or "").strip()
                     if carry:
-                        rolling_context = carry[:240]
+                        rolling_context = carry[:480]
                 batch_ok = True
                 break
             except Exception as exc:
@@ -2982,6 +2996,7 @@ async def deconstruct_rank_item(
             chapters=chapters,
             book_title=item["title"],
             report_id=report_id,
+            para_comments_by_ch=para_comments_by_ch if use_reviews_in_ai else None,
             progress_base=30,
             progress_span=12,
             stage_label="滑动上下文精拆进度",
@@ -3017,8 +3032,8 @@ async def deconstruct_rank_item(
             {
                 "role": "system",
                 "content": (
-                    "你是起点白金责编兼番茄百万爆款主编，精通龙空《男频网文31篇精华》、商业包装三件套、S级关系改变金手指、期待感阶梯与三幕节奏曲线。\n"
-                    "你的任务是对目标作品的前 N 章进行专业、犀利、可直接指导写作与仿写的工业级商业拆书。\n"
+                    "你是起点白金责编兼番茄百万爆款主编，精通商业包装三件套、S级关系改变金手指、期待感阶梯与三幕节奏曲线。\n"
+                    "【证据锚定铁律】：所有拆解结论必须引用样本中的具体角色名、道具/能力名、事件或客观指标，严禁输出“节奏紧凑、冲突激烈”等空泛套话！\n"
                     "请严格返回合法 JSON 对象（字符串内部换行用 \\n 表示，不要输出未转义双引号或额外说明）。"
                 ),
             },
@@ -3056,8 +3071,10 @@ async def deconstruct_rank_item(
       "chapter_num": 1,
       "title": "章名或阶段名",
       "role": "立危开篇/压抑铺垫/金手指激活/小高潮打脸/悬念断章",
-      "conflict": "本章节核心矛盾或信息差",
-      "payoff": "本章节爽点或收益兑现",
+      "setup_cost": "本章铺垫的困境、压抑或代价",
+      "info_asymmetry": "主角已知但配角不知的关键信息差",
+      "conflict": "本章节核心矛盾（须指明具体角色与事件）",
+      "payoff": "本章节爽点或实质收益兑现",
       "hook": "章末断章钩子",
       "pacing_score": 8
     }}
@@ -3065,11 +3082,11 @@ async def deconstruct_rank_item(
   "pacing_and_expectation": {{
     "climax_cycle": "爽点节奏周期（例如：每2-3章一小爽，每8-10章一大高潮）",
     "expectation_ladder": "长/中/短期期待感如何嵌套铺设",
-    "reaction_chain": "配角震惊与群像反应链设计特色"
+    "reaction_chain": "配角反应链与情绪放大特色"
   }},
   "world_and_characters": {{
-    "protagonist_profile": "主角人设底色、性格反差与行为准则",
-    "antagonist_and_cast": "初期反派拉仇恨方式与功能型配角配置",
+    "protagonist_profile": "主角人设底色、性格反差与行为准则（附具体事件证据）",
+    "antagonist_and_cast": "初期对手利益动机与功能型配角配置",
     "world_hook": "世界观独特切口与力量/资源刻度尺"
   }},
   "style_dna_rules": [
@@ -3077,6 +3094,15 @@ async def deconstruct_rank_item(
     "可直接注入写作台执行的硬文风规则 2",
     "可直接注入写作台执行的硬文风规则 3"
   ],
+  "scene_style_dna": {{
+    "global": "全局视角、句长习惯与核心禁忌（80字内）",
+    "battle": "战斗/动作场景写法特征（未出现可留空）",
+    "dialogue": "群像对话口癖与潜台词特征（未出现可留空）",
+    "thrill": "爆发/打脸/反转释放节奏特征（未出现可留空）",
+    "daily": "日常/发育/交易烟火气特征（未出现可留空）",
+    "suspense": "悬疑/压迫/钩子铺设特征（未出现可留空）",
+    "scene": "环境与人物交互描写特征（未出现可留空）"
+  }},
   "reusable_formulas": [
     "可直接复用的开篇/桥段仿写公式 1（剥离原著专有名词，给出 4 步骨架）",
     "可直接复用的开篇/桥段仿写公式 2",
@@ -3574,7 +3600,8 @@ async def _run_continue_deconstruct(
             chapters=chapters,
             book_title=rec["title"],
             report_id=report_id,
-            initial_rolling_context=prev_tail_summary[:240] if prev_beats else "",
+            initial_rolling_context=prev_tail_summary[:480] if prev_beats else "",
+            para_comments_by_ch=para_comments_by_ch if is_reviews_in_ai_enabled() else None,
             progress_base=32,
             progress_span=14,
             stage_label="续拆滑动精拆进度",
@@ -3633,7 +3660,9 @@ async def _run_continue_deconstruct(
       "chapter_num": {start_ch},
       "title": "章名或阶段名",
       "role": "剧情定位",
-      "conflict": "核心矛盾或信息差",
+      "setup_cost": "铺垫困境或代价",
+      "info_asymmetry": "信息差落差",
+      "conflict": "核心矛盾（须指明具体角色与事件）",
       "payoff": "爽点或收益兑现",
       "hook": "章末断章钩子",
       "pacing_score": 8
@@ -3644,11 +3673,28 @@ async def _run_continue_deconstruct(
     "expectation_ladder": "中后期期待感阶梯升级方式",
     "reaction_chain": "群像反应链与情绪放大规律"
   }},
+  "updated_world_and_characters": {{
+    "protagonist_profile": "主角最新成长与行为变化（无新变化可留空）",
+    "antagonist_and_cast": "新登场反派/配角与势力格局变化（无新变化可留空）",
+    "world_hook": "中后期世界观/力量刻度扩展（无新变化可留空）"
+  }},
   "new_style_dna_rules": [
     "第 {start_ch}–{end_ch} 章新总结的可执行文风/节奏硬规"
   ],
+  "scene_style_dna": {{
+    "battle": "续拆章节新观察到的战斗写法（无则留空）",
+    "dialogue": "续拆章节新观察到的对话写法（无则留空）",
+    "thrill": "续拆章节新观察到的爆发/反转写法（无则留空）",
+    "suspense": "续拆章节新观察到的悬疑钩子写法（无则留空）"
+  }},
   "new_reusable_formulas": [
     "第 {start_ch}–{end_ch} 章新提炼的可复用桥段/推进公式"
+  ],
+  "new_validated_highlights": [
+    {{"chapter_num": {start_ch}, "excerpt_hint": "结合读者反馈或高能正文确认的精彩桥段", "heat_signal": "读者好评或热度信号", "why_it_works": "精彩原因"}}
+  ],
+  "new_poison_points": [
+    {{"location": "第{start_ch}–{end_ch}章", "issue": "续拆阶段新暴露的读者吐槽毒点或节奏硬伤（无则空数组）", "reader_evidence": "具体读者证据或文本问题", "avoidance_rule": "避坑硬规"}}
   ]
 }}""",
             },
@@ -3711,6 +3757,44 @@ async def _run_continue_deconstruct(
             if sr and sr not in merged_style_dna:
                 merged_style_dna.append(sr)
 
+        # Merge 7-scene style DNA non-destructively
+        merged_scene_dna = dict(existing_report.get("scene_style_dna") or {}) if isinstance(existing_report.get("scene_style_dna"), dict) else {}
+        if isinstance(parsed.get("scene_style_dna"), dict):
+            for sk, sv in parsed["scene_style_dna"].items():
+                sv_clean = str(sv or "").strip()
+                if sv_clean and not str(merged_scene_dna.get(sk) or "").strip():
+                    merged_scene_dna[sk] = sv_clean
+
+        # Merge world_and_characters updates without wiping opening profile
+        merged_world_chars = dict(existing_report.get("world_and_characters") or {}) if isinstance(existing_report.get("world_and_characters"), dict) else {}
+        if isinstance(parsed.get("updated_world_and_characters"), dict):
+            for wk, wv in parsed["updated_world_and_characters"].items():
+                wv_clean = str(wv or "").strip()
+                if wv_clean:
+                    prev_v = str(merged_world_chars.get(wk) or "").strip()
+                    merged_world_chars[wk] = f"{prev_v}；[第{start_ch}-{end_ch}章进展]{wv_clean}"[:420] if prev_v and wv_clean not in prev_v else wv_clean
+
+        # Merge newly discovered reader highlights & poison points from continuation chapters
+        prev_audit = dict(existing_report.get("reader_feedback_audit") or {}) if isinstance(existing_report.get("reader_feedback_audit"), dict) else {}
+        merged_highlights = list(prev_audit.get("validated_highlights") or [])
+        seen_hl = {str(h.get("excerpt_hint") or "")[:30] for h in merged_highlights if isinstance(h, dict)}
+        for hl in (parsed.get("new_validated_highlights") or []):
+            if isinstance(hl, dict):
+                hk = str(hl.get("excerpt_hint") or "").strip()[:30]
+                if hk and hk not in seen_hl:
+                    seen_hl.add(hk)
+                    merged_highlights.append(hl)
+        merged_poisons = list(prev_audit.get("poison_points") or [])
+        seen_pp = {str(p.get("issue") or "")[:30] for p in merged_poisons if isinstance(p, dict)}
+        for pp in (parsed.get("new_poison_points") or []):
+            if isinstance(pp, dict):
+                pk = str(pp.get("issue") or "").strip()[:30]
+                if pk and pk not in seen_pp:
+                    seen_pp.add(pk)
+                    merged_poisons.append(pp)
+        prev_audit["validated_highlights"] = merged_highlights[:12]
+        prev_audit["poison_points"] = merged_poisons[:12]
+
         prev_fb_stats = existing_report.get("reader_feedback_stats") or {}
         merged_fb_stats = {
             "reviews_count": max(int(prev_fb_stats.get("reviews_count") or 0), int(cont_fb_stats.get("reviews_count") or 0)),
@@ -3746,8 +3830,11 @@ async def _run_continue_deconstruct(
             "summary_verdict": parsed.get("updated_summary_verdict") or parsed.get("summary_verdict") or existing_report.get("summary_verdict", ""),
             "chapter_beats": merged_beats,
             "pacing_and_expectation": parsed.get("updated_pacing_and_expectation") or existing_report.get("pacing_and_expectation"),
+            "world_and_characters": merged_world_chars or existing_report.get("world_and_characters"),
             "style_dna_rules": merged_style_dna[:8],
+            "scene_style_dna": merged_scene_dna,
             "reusable_formulas": merged_formulas,
+            "reader_feedback_audit": prev_audit,
             "generated_at": datetime.now().isoformat(timespec="seconds"),
         }
         if parsed.get("raw_markdown"):
@@ -4584,6 +4671,7 @@ def promote_rag_book_to_benchmark(book_id: int, project_id: Optional[int] = None
             "reaction_chain": str(macro.get("plot_and_pacing") or "")[:220],
         },
         "style_dna_rules": style_dna,
+        "scene_style_dna": macro.get("scene_style_dna") if isinstance(macro.get("scene_style_dna"), dict) else {},
         "reusable_formulas": formulas,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
     }

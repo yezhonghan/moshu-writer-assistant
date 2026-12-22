@@ -5,7 +5,7 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 from .json_utils import parse_json_robust, strip_think_and_fences
-from .moshu_service import run_de_ai_check
+from .moshu_service import resolve_genre_track, run_de_ai_check
 from .llm_service import chat_completion, chat_completion_json
 
 logger = logging.getLogger(__name__)
@@ -77,15 +77,16 @@ def split_chapter_for_lossless_audit(
     for p in paras:
         if cur_len + len(p) > max_seg_chars and cur_len >= 1200:
             segments.append("\n\n".join(cur))
-            # Carry trailing overlap paragraphs for cross-segment continuity
+            # Carry trailing overlap paragraphs for cross-segment continuity only when overlap_chars > 0
             overlap: List[str] = []
-            olen = 0
-            for prev in reversed(cur):
-                if olen + len(prev) <= overlap_chars or not overlap:
-                    overlap.insert(0, prev)
-                    olen += len(prev)
-                else:
-                    break
+            if overlap_chars > 0:
+                olen = 0
+                for prev in reversed(cur):
+                    if olen + len(prev) <= overlap_chars or not overlap:
+                        overlap.insert(0, prev)
+                        olen += len(prev)
+                    else:
+                        break
             cur = overlap
             cur_len = sum(len(x) for x in cur)
         cur.append(p)
@@ -434,6 +435,7 @@ async def run_director_pipeline(
     ledger_text: str = "",
     style_fingerprint: str = "",
     auto_patch: bool = True,
+    genre: str = "",
 ) -> Dict[str, Any]:
     """
     Multi-Agent Adversarial Critique & Reader Simulation Pipeline (Full-Baseline 3.0):
@@ -444,6 +446,7 @@ async def run_director_pipeline(
     """
     pre_de_ai = run_de_ai_check(text)
     telemetry_block = _format_style_telemetry(pre_de_ai)
+    track = resolve_genre_track(genre)
     segments = split_chapter_for_lossless_audit(text, max_seg_chars=4400, overlap_chars=240)
     if not segments:
         segments = [text]
@@ -483,28 +486,31 @@ async def run_director_pipeline(
             {
                 "role": "system",
                 "content": (
-                    "你是一个极其挑剔、绝不讨好作者的三人男频试读评审团。严格返回 JSON，不要多余文字。\n"
-                    "【反讨好铁律】：禁止礼貌性给 80+ 高分！必须结合【客观量化体检】以起点 1500 全勤 / 四轮 PK 留存的残酷标准审稿，每位读者必须指出至少 1~2 个具体毒点、水字处或拖沓点。"
+                    f"你是三人职业网文试读评审团（当前赛道：{track['label']}），严格返回 JSON，不要多余文字。\n"
+                    "【客观评分铁律】：严禁无脑吹捧，也严禁为了压分而硬凑莫须有的毒点！\n"
+                    "- 85~95 分：逻辑严密、节奏流畅、有清晰高光且无明显 AI 味（直接肯定亮点，无需强凑修改项）；\n"
+                    "- 72~84 分：存在具体拖沓、套壳词、比喻模板或铺垫不足，须精准指出句段；\n"
+                    "- < 72 分：存在明显毒点、吃书、OOC 或严重 AI 腔。"
                 ),
             },
             {
                 "role": "user",
-                "content": f"""请结合以下客观文体体检指标，分别以三位读者视角给这段正文{seg_label}打分（0-100）并给出毒点/改进建议：
-1. 老白爽文党（看重期待感、先抑后扬、打脸痛快度）
-2. 细节考据党（看重物理动作质感、环境交互、对话不塑料、无心理直述）
+                "content": f"""请结合以下客观文体体检指标与赛道标准（{track['craft_rule']}），分别以三位读者视角给这段正文{seg_label}打分（0-100）并给出客观评价：
+1. 老白追更党（看重期待感、情绪推进与读完是否想点下一章）
+2. 细节考据党（看重物理动作质感、环境交互、对话不塑料、无心理直述与廉价比喻）
 3. 试读编辑（看重手机端短段节奏、句长错落感、钩子吸引力、无AI套壳词）
 
 {telemetry_block}
 
 {f'【本书目标文风规范参考】\n{style_fingerprint[:900]}\n' if style_fingerprint else ''}返回严格 JSON：
 {{
-  "thrill_score": 75,
-  "craft_score": 75,
-  "retention_score": 75,
+  "thrill_score": 82,
+  "craft_score": 82,
+  "retention_score": 82,
   "reader_comments": [
-    {{"persona": "老白爽文党", "score": 75, "comment": "具体评价与毒点"}},
-    {{"persona": "细节考据党", "score": 75, "comment": "具体评价"}},
-    {{"persona": "试读编辑", "score": 75, "comment": "具体评价"}}
+    {{"persona": "老白追更党", "score": 82, "comment": "具体亮点或需改处"}},
+    {{"persona": "细节考据党", "score": 82, "comment": "具体亮点或需改处"}},
+    {{"persona": "试读编辑", "score": 82, "comment": "具体亮点或需改处"}}
   ]
 }}
 

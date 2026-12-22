@@ -287,6 +287,24 @@ def load_character_voices_block(project_id: int, hint_text: str = "", limit: int
     return "\n".join(lines)
 
 
+def _clip_at_line_boundary(text: str, cap: int) -> str:
+    """Truncate text within `cap` chars without shearing the last sentence/bullet in half."""
+    s = (text or "").strip()
+    if len(s) <= cap:
+        return s
+    if cap <= 0:
+        return ""
+    window = s[:cap]
+    last_nl = window.rfind("\n")
+    if last_nl >= int(cap * 0.6):
+        return window[:last_nl].rstrip()
+    for sep in ("。", "！", "？", "；"):
+        pos = window.rfind(sep)
+        if pos >= int(cap * 0.65):
+            return window[: pos + 1].rstrip()
+    return window.rstrip()
+
+
 def compile_beat_context_budget(
     *,
     world_bible: str,
@@ -370,7 +388,7 @@ def compile_beat_context_budget(
         if cap < 80:
             compiled[key] = ""
             continue
-        piece = txt[:cap]
+        piece = _clip_at_line_boundary(txt, cap)
         compiled[key] = piece
         used += len(piece)
     return compiled
