@@ -13,6 +13,7 @@ import '../widgets/editorial_ui_kit.dart';
 
 class ProjectAssetsScreen extends StatefulWidget {
   final int? activeProjectId;
+  final bool initialDetailOpen;
   final ValueChanged<int?> onSelectProject;
   final ValueChanged<int> onJumpToWriter;
   final VoidCallback onOpenFusion;
@@ -21,6 +22,7 @@ class ProjectAssetsScreen extends StatefulWidget {
   const ProjectAssetsScreen({
     super.key,
     required this.activeProjectId,
+    this.initialDetailOpen = false,
     required this.onSelectProject,
     required this.onJumpToWriter,
     required this.onOpenFusion,
@@ -65,6 +67,7 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
   @override
   void initState() {
     super.initState();
+    _phoneDetailOpen = widget.initialDetailOpen && widget.activeProjectId != null;
     _loadProjects();
   }
 
@@ -72,6 +75,9 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
   void didUpdateWidget(covariant ProjectAssetsScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.activeProjectId != widget.activeProjectId) {
+      if (widget.initialDetailOpen && widget.activeProjectId != null) {
+        _phoneDetailOpen = true;
+      }
       _loadProjects();
     }
   }
@@ -93,10 +99,17 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
         if (p.id == widget.activeProjectId) target = p;
       }
     }
+    final shouldResetDetail = _phoneDetailOpen && target == null;
     setState(() {
       _projects = list;
       _project = target;
+      if (shouldResetDetail) _phoneDetailOpen = false;
     });
+    if (shouldResetDetail) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) widget.onDetailOpenChanged?.call(false);
+      });
+    }
     _syncAssetText();
     if (target?.id != null) {
       final chs = await _db.listChapters(target!.id!);

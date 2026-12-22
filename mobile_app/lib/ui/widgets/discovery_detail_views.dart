@@ -630,6 +630,8 @@ class _MobileChapterReaderBodyState extends State<MobileChapterReaderBody> {
     var comments = List<Map<String, dynamic>>.from(initialComments);
     var hasMore = totalHint > comments.length || comments.length >= 15;
     var loading = comments.isEmpty;
+    var initialLoadStarted = false;
+    var reqSeq = 0;
 
     await showModalBottomSheet<void>(
       context: context,
@@ -644,6 +646,7 @@ class _MobileChapterReaderBodyState extends State<MobileChapterReaderBody> {
           final accent = AppTheme.accentOf(sCtx);
 
           Future<void> fetchSeg({required bool reset}) async {
+            final mySeq = ++reqSeq;
             setSheet(() => loading = true);
             try {
               final nextPage = reset ? 1 : page + 1;
@@ -655,7 +658,7 @@ class _MobileChapterReaderBodyState extends State<MobileChapterReaderBody> {
                 pageSize: 20,
                 sort: sort,
               );
-              if (!sCtx.mounted) return;
+              if (!sCtx.mounted || mySeq != reqSeq) return;
               setSheet(() {
                 if (reset) {
                   comments = List<Map<String, dynamic>>.from(res.comments);
@@ -671,13 +674,14 @@ class _MobileChapterReaderBodyState extends State<MobileChapterReaderBody> {
                 loading = false;
               });
             } catch (_) {
-              if (sCtx.mounted) setSheet(() => loading = false);
+              if (sCtx.mounted && mySeq == reqSeq) setSheet(() => loading = false);
             }
           }
 
-          if (loading && comments.isEmpty) {
+          if (!initialLoadStarted && comments.isEmpty) {
+            initialLoadStarted = true;
             WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (sCtx.mounted && loading && comments.isEmpty) {
+              if (sCtx.mounted) {
                 fetchSeg(reset: true);
               }
             });

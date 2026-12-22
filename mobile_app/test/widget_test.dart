@@ -16,6 +16,8 @@ import 'package:moshu_writer_app/services/rank_crawler_mobile_service.dart';
 import 'package:moshu_writer_app/services/storage_export_service.dart';
 import 'package:moshu_writer_app/services/webnovel_engine.dart';
 import 'package:moshu_writer_app/ui/screens/discovery_hub_screen.dart';
+import 'package:moshu_writer_app/ui/screens/project_assets_screen.dart';
+import 'package:moshu_writer_app/ui/screens/writer_workbench_screen.dart';
 import 'package:moshu_writer_app/ui/theme/app_theme.dart';
 import 'package:moshu_writer_app/ui/widgets/desktop_webview_shell.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -1519,5 +1521,99 @@ void main() {
         await bridge.stop();
       }
     }, _DirectHttpOverrides());
+  });
+
+  testWidgets('Review-push regressions: broken EPUB, OPF ../ paths, Phone initialDetailOpen, 0-chapter flush',
+      (tester) async {
+    // 1. Corrupt EPUB returns empty string (no binary ZIP fallback); relative OPF ../Text path resolves cleanly.
+    expect(
+      StorageExportService.instance.extractTextFromFileBytes('broken.epub', [0x50, 0x4b, 0x03, 0x04, 0xff, 0xfe, 0x80]),
+      isEmpty,
+    );
+    final relArchive = Archive()
+      ..addFile(ArchiveFile.string(
+        'META-INF/container.xml',
+        '<container version="1.0"><rootfiles><rootfile full-path="OPS/package.opf"/></rootfiles></container>',
+      ))
+      ..addFile(ArchiveFile.string(
+        'OPS/package.opf',
+        '<package><manifest><item id="c1" href="../Text/ch1.xhtml" media-type="application/xhtml+xml"/></manifest>'
+        '<spine><itemref idref="c1"/></spine></package>',
+      ))
+      ..addFile(ArchiveFile.string(
+        'Text/ch1.xhtml',
+        '<html><body><p>相对路径第一章正文</p></body></html>',
+      ));
+    final relBytes = ZipEncoder().encode(relArchive);
+    expect(
+      StorageExportService.instance.extractTextFromFileBytes('rel.epub', relBytes),
+      contains('相对路径第一章正文'),
+    );
+
+    // 2. Phone initialDetailOpen opens detail view directly instead of trapping on bookshelf hub.
+    final created = await tester.runAsync(() async {
+      return LocalDbService.instance.createProject(
+        NovelProject(
+          title: '融合直达测试书',
+          genre: '玄幻',
+          createdAt: '2026-12-22T21:20:00',
+          updatedAt: '2026-12-22T21:20:00',
+        ),
+      );
+    });
+    expect(created?.id, isNotNull);
+
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.themeForPreset('editorial'),
+        home: Scaffold(
+          body: ProjectAssetsScreen(
+            activeProjectId: created!.id,
+            initialDetailOpen: true,
+            onSelectProject: (_) {},
+            onJumpToWriter: (_) {},
+            onOpenFusion: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 250)));
+    await tester.pumpAndSettle();
+    expect(find.text('融合直达测试书'), findsWidgets);
+    expect(find.text('世界观'), findsOneWidget);
+
+    // 3. Zero-chapter WriterWorkbenchScreen flushes unsaved draft to Chapter 1 on dispose.
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.themeForPreset('editorial'),
+        home: Scaffold(
+          body: WriterWorkbenchScreen(
+            activeProjectId: created.id,
+            onSelectProject: (_) {},
+            onZenModeChanged: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 250)));
+    await tester.pumpAndSettle();
+    final draftField = find.byWidgetPredicate(
+      (w) => w is TextField && (w.decoration?.hintText?.contains('开始写作') ?? false),
+    );
+    expect(draftField, findsOneWidget);
+    await tester.enterText(draftField, '零章节自动落库正文内容');
+    await tester.pump();
+    await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+    await tester.pump();
+    await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 350)));
+    await tester.pump();
+    await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 200)));
+    final savedChapters = await tester.runAsync(() => LocalDbService.instance.listChapters(created.id!));
+    expect(savedChapters!.length, 1);
+    expect(savedChapters.first.content, contains('零章节自动落库正文内容'));
   });
 }

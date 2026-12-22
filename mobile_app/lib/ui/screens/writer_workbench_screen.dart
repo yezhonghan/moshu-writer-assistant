@@ -67,9 +67,13 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
   StreamSubscription<String>? _streamSub;
 
   static Future<void>? _pendingFlush;
+  Future<void>? _saveInFlight;
   Timer? _autoSaveTimer;
   bool _dirty = false;
   bool _suppressDirtyTracking = false;
+
+  static bool _hasEditableChapterContent(String title, String outline, String draft) =>
+      title.trim().isNotEmpty || outline.trim().isNotEmpty || draft.trim().isNotEmpty;
 
   void _markDirtyForAutoSave() {
     if (_suppressDirtyTracking) return;
@@ -96,7 +100,24 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
     required String outline,
     required String draft,
   }) async {
-    if (projectId == null || chapter == null) return;
+    if (projectId == null) return;
+    if (chapter == null) {
+      if (!_hasEditableChapterContent(title, outline, draft)) return;
+      final existing = await _db.listChapters(projectId);
+      final nextNum = existing.isEmpty ? 1 : existing.last.chapterNum + 1;
+      final now = DateTime.now().toIso8601String().substring(0, 19);
+      await _db.createChapter(
+        Chapter(
+          projectId: projectId,
+          chapterNum: nextNum,
+          title: title.trim().isEmpty ? '第$nextNum章' : title.trim(),
+          outline: outline,
+          content: draft,
+          updatedAt: now,
+        ),
+      );
+      return;
+    }
     final cleanTitle = title.trim().isEmpty ? chapter.title : title.trim();
     if (cleanTitle == chapter.title && outline == chapter.outline && draft == chapter.content) {
       return;
@@ -114,13 +135,19 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
 
   void _scheduleDisposeFlush({
     required int? projectId,
-    required Chapter? chapter,
+    required Chapter? Function() resolveChapter,
     required String title,
     required String outline,
     required String draft,
+    Future<void>? waitFor,
   }) {
     final prev = _pendingFlush;
-    _pendingFlush = Future(() async {
+    _pendingFlush = () async {
+      if (waitFor != null) {
+        try {
+          await waitFor;
+        } catch (_) {}
+      }
       if (prev != null) {
         try {
           await prev;
@@ -129,13 +156,13 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
       try {
         await _flushSnapshotToDb(
           projectId: projectId,
-          chapter: chapter,
+          chapter: resolveChapter(),
           title: title,
           outline: outline,
           draft: draft,
         );
       } catch (_) {}
-    });
+    }();
   }
 
   @override
@@ -157,16 +184,21 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
   @override
   void didUpdateWidget(covariant WriterWorkbenchScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.activeProjectId != widget.activeProjectId) {
-      if (_dirty && _activeChapter != null && _project?.id != null) {
+    if (oldWidget.activeProjectId != widget.activeProjectId &&
+        (widget.activeProjectId == null || _project?.id != widget.activeProjectId)) {
+      if (_dirty &&
+          _project?.id != null &&
+          (_activeChapter != null ||
+              _hasEditableChapterContent(_titleCtrl.text, _outlineCtrl.text, _draftCtrl.text))) {
         _dirty = false;
         _autoSaveTimer?.cancel();
         _scheduleDisposeFlush(
           projectId: _project?.id,
-          chapter: _activeChapter,
+          resolveChapter: () => _activeChapter,
           title: _titleCtrl.text,
           outline: _outlineCtrl.text,
           draft: _draftCtrl.text,
+          waitFor: _saveInFlight,
         );
         final pending = _pendingFlush;
         if (pending != null) {
@@ -184,14 +216,18 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
   void dispose() {
     _streamSub?.cancel();
     _autoSaveTimer?.cancel();
-    if (_dirty && _activeChapter != null && _project?.id != null) {
+    if (_dirty &&
+        _project?.id != null &&
+        (_activeChapter != null ||
+            _hasEditableChapterContent(_titleCtrl.text, _outlineCtrl.text, _draftCtrl.text))) {
       _dirty = false;
       _scheduleDisposeFlush(
         projectId: _project?.id,
-        chapter: _activeChapter,
+        resolveChapter: () => _activeChapter,
         title: _titleCtrl.text,
         outline: _outlineCtrl.text,
         draft: _draftCtrl.text,
+        waitFor: _saveInFlight,
       );
     }
     _titleCtrl.dispose();
@@ -203,13 +239,14 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
     super.dispose();
   }
 
-  Future<void> _loadProjects() async {
+  Future<void> _loadProjects({int? targetProjectIdOverride}) async {
     final list = await _db.listProjects();
     if (!mounted) return;
+    final desiredId = targetProjectIdOverride ?? widget.activeProjectId;
     NovelProject? target;
-    if (widget.activeProjectId != null) {
+    if (desiredId != null) {
       for (final p in list) {
-        if (p.id == widget.activeProjectId) target = p;
+        if (p.id == desiredId) target = p;
       }
     }
     target ??= list.isNotEmpty ? list.first : null;
@@ -220,13 +257,19 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
     if (target?.id != null) {
       await _loadChapters(target!.id!);
     } else {
-      setState(() {
-        _chapters = [];
-        _activeChapter = null;
-        _titleCtrl.text = '';
-        _outlineCtrl.text = '';
-        _draftCtrl.text = '';
-      });
+      _suppressDirtyTracking = true;
+      try {
+        setState(() {
+          _chapters = [];
+          _activeChapter = null;
+          _dirty = false;
+          _titleCtrl.text = '';
+          _outlineCtrl.text = '';
+          _draftCtrl.text = '';
+        });
+      } finally {
+        _suppressDirtyTracking = false;
+      }
     }
   }
 
@@ -274,47 +317,74 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
     bool includeCloudAndExport = true,
   }) async {
     _autoSaveTimer?.cancel();
-    if (_activeChapter == null) {
-      if (!showSnackOnSuccess) return;
-      if (_project?.id != null) {
+    if (_saveInFlight != null) {
+      await _saveInFlight;
+    }
+    final completer = Completer<void>();
+    _saveInFlight = completer.future;
+    try {
+      final snapshotTitle = _titleCtrl.text;
+      final snapshotOutline = _outlineCtrl.text;
+      final snapshotDraft = _draftCtrl.text;
+      if (_activeChapter == null) {
+        if (_project?.id == null) {
+          if (showSnackOnSuccess) _showSnack('请先立项后再保存章节');
+          return;
+        }
+        if (!showSnackOnSuccess &&
+            !_hasEditableChapterContent(snapshotTitle, snapshotOutline, snapshotDraft)) {
+          return;
+        }
+        final existing = await _db.listChapters(_project!.id!);
+        final nextNum = existing.isEmpty ? 1 : existing.last.chapterNum + 1;
         final now = DateTime.now().toIso8601String().substring(0, 19);
         final created = await _db.createChapter(
           Chapter(
             projectId: _project!.id!,
-            chapterNum: _chapters.length + 1,
-            title: _titleCtrl.text.trim().isEmpty ? '第1章' : _titleCtrl.text.trim(),
-            outline: _outlineCtrl.text,
-            content: _draftCtrl.text,
+            chapterNum: nextNum,
+            title: snapshotTitle.trim().isEmpty ? '第$nextNum章' : snapshotTitle.trim(),
+            outline: snapshotOutline,
+            content: snapshotDraft,
             updatedAt: now,
           ),
         );
-        _dirty = false;
-        await _loadChapters(_project!.id!);
+        _activeChapter = created;
+        _chapters = [...existing, created];
+        final unchangedSinceSnapshot =
+            _titleCtrl.text == snapshotTitle &&
+            _outlineCtrl.text == snapshotOutline &&
+            _draftCtrl.text == snapshotDraft;
+        _dirty = !unchangedSinceSnapshot;
         if (mounted) {
-          _suppressDirtyTracking = true;
-          try {
-            setState(() => _selectChapter(created));
-          } finally {
-            _suppressDirtyTracking = false;
+          if (showSnackOnSuccess && snapshotTitle.trim().isEmpty) {
+            _suppressDirtyTracking = true;
+            try {
+              setState(() => _titleCtrl.text = created.title);
+            } finally {
+              _suppressDirtyTracking = false;
+            }
+          } else {
+            setState(() {});
           }
         }
       } else {
-        _showSnack('请先立项后再保存章节');
-        return;
+        final now = DateTime.now().toIso8601String().substring(0, 19);
+        final updated = _activeChapter!.copyWith(
+          title: snapshotTitle.trim().isEmpty ? _activeChapter!.title : snapshotTitle.trim(),
+          outline: snapshotOutline,
+          content: snapshotDraft,
+          updatedAt: now,
+        );
+        await _db.updateChapter(updated);
+        _activeChapter = updated;
+        final idx = _chapters.indexWhere((c) => c.id == updated.id);
+        if (idx >= 0) _chapters[idx] = updated;
+        final unchangedSinceSnapshot =
+            _titleCtrl.text == snapshotTitle &&
+            _outlineCtrl.text == snapshotOutline &&
+            _draftCtrl.text == snapshotDraft;
+        _dirty = !unchangedSinceSnapshot;
       }
-    } else {
-      final now = DateTime.now().toIso8601String().substring(0, 19);
-      final updated = _activeChapter!.copyWith(
-        title: _titleCtrl.text.trim().isEmpty ? _activeChapter!.title : _titleCtrl.text.trim(),
-        outline: _outlineCtrl.text,
-        content: _draftCtrl.text,
-        updatedAt: now,
-      );
-      await _db.updateChapter(updated);
-      _activeChapter = updated;
-      final idx = _chapters.indexWhere((c) => c.id == updated.id);
-      if (idx >= 0) _chapters[idx] = updated;
-      _dirty = false;
       if (includeCloudAndExport && _project?.id != null) {
         final settings = await _db.getSettings();
         if (settings.autoSyncMarkdown) {
@@ -333,8 +403,11 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
         }
         await _loadChapters(_project!.id!);
       }
+      if (showSnackOnSuccess) _showSnack('已保存至本地数据库');
+    } finally {
+      _saveInFlight = null;
+      if (!completer.isCompleted) completer.complete();
     }
-    if (showSnackOnSuccess) _showSnack('已保存至本地数据库');
   }
 
   Future<void> _saveChapter() => _persistCurrentChapterToLocalDb(
@@ -780,8 +853,14 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
                                 return GestureDetector(
                                   onTap: () async {
                                     if (p.id == null || active) return;
+                                    if (_dirty && _project?.id != null) {
+                                      await _persistCurrentChapterToLocalDb(
+                                        showSnackOnSuccess: false,
+                                        includeCloudAndExport: false,
+                                      );
+                                    }
                                     widget.onSelectProject(p.id);
-                                    await _loadProjects();
+                                    await _loadProjects(targetProjectIdOverride: p.id);
                                     if (sCtx.mounted) setPage(() {});
                                   },
                                   child: Container(

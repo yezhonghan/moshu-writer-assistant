@@ -90,6 +90,7 @@ class _MainWorkspacePageState extends State<MainWorkspacePage> {
         final body = switch (_navIndex) {
           0 => ProjectAssetsScreen(
               activeProjectId: _activeProjectId,
+              initialDetailOpen: _inProjectDetail,
               onSelectProject: (id) => setState(() => _activeProjectId = id),
               onDetailOpenChanged: (open) => setState(() => _inProjectDetail = open),
               onJumpToWriter: (pid) => setState(() {

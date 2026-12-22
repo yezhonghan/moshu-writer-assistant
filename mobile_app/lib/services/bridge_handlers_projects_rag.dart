@@ -24,6 +24,18 @@ class BridgeProjectsRagHandler {
   final Set<String> _cancelledRagJobs = {};
   int _ragJobSeq = 0;
 
+  static int? _asInt(Object? v) {
+    if (v is num) return v.toInt();
+    if (v is String) return num.tryParse(v.trim())?.toInt();
+    return null;
+  }
+
+  static double? _asDouble(Object? v) {
+    if (v is num) return v.toDouble();
+    if (v is String) return num.tryParse(v.trim())?.toDouble();
+    return null;
+  }
+
   Future<int> _deepAnalyzePendingChunks(int bookId, {int maxChunks = 40, String? jobId}) async {
     final settings = await _db.getSettings();
     final pending = await _db.listPendingAnalyzeChunks(bookId, limit: maxChunks);
@@ -632,7 +644,7 @@ class BridgeProjectsRagHandler {
           for (int i = 0; i < list.length; i++) {
             final item = list[i];
             if (item is! Map) continue;
-            final cnum = (item['chapter_num'] as num?)?.toInt() ?? (start + i);
+            final cnum = _asInt(item['chapter_num']) ?? (start + i);
             final ctitle = (item['title'] ?? '第$cnum章').toString();
             final cout = (item['outline'] ?? '').toString();
             int cid = 0;
@@ -651,7 +663,7 @@ class BridgeProjectsRagHandler {
               'chapter_num': cnum,
               'title': ctitle,
               'pacing_role': (item['pacing_role'] ?? '推进').toString(),
-              'tension_score': (item['tension_score'] as num?)?.toInt() ?? 6,
+              'tension_score': _asInt(item['tension_score']) ?? 6,
               'outline': cout,
             });
           }
@@ -787,17 +799,12 @@ class BridgeProjectsRagHandler {
                 temperature: 0.35,
               );
               final items = BridgeHttp.extractJsonArray(raw);
-              if (items.isEmpty) {
-                await BridgeHttp.sendError(res, 400, '未能拆解出原子场景');
-                return true;
-              }
               final now = _store.nowIso();
-              await db.delete('chapter_scenes', where: 'chapter_id = ?', whereArgs: [cid]);
-              final created = <Map<String, dynamic>>[];
+              final pendingScenes = <Map<String, Object?>>[];
               int order = 1;
               for (final rawItem in items.take(6)) {
                 if (rawItem is! Map) continue;
-                final sid = await db.insert('chapter_scenes', {
+                pendingScenes.add({
                   'project_id': pid,
                   'chapter_id': cid,
                   'scene_order': order++,
@@ -805,14 +812,26 @@ class BridgeProjectsRagHandler {
                   'pov': (rawItem['pov'] ?? '主角').toString(),
                   'location': (rawItem['location'] ?? '').toString(),
                   'conflict': (rawItem['conflict'] ?? '').toString(),
-                  'target_words': (rawItem['target_words'] as num?)?.toInt() ?? 700,
+                  'target_words': (_asInt(rawItem['target_words']) ?? 700).clamp(100, 5000),
                   'content': '',
                   'status': 'draft',
                   'updated_at': now,
                 });
-                final row = (await db.query('chapter_scenes', where: 'id = ?', whereArgs: [sid])).first;
-                created.add(row);
               }
+              if (pendingScenes.isEmpty) {
+                await BridgeHttp.sendError(res, 400, '未能拆解出原子场景');
+                return true;
+              }
+              final created = await db.transaction((txn) async {
+                await txn.delete('chapter_scenes', where: 'chapter_id = ?', whereArgs: [cid]);
+                final rows = <Map<String, dynamic>>[];
+                for (final sceneRow in pendingScenes) {
+                  final sid = await txn.insert('chapter_scenes', sceneRow);
+                  final row = (await txn.query('chapter_scenes', where: 'id = ?', whereArgs: [sid])).first;
+                  rows.add(row);
+                }
+                return rows;
+              });
               await BridgeHttp.sendJson(res, created);
               return true;
             }
@@ -1036,7 +1055,7 @@ class BridgeProjectsRagHandler {
               'project_id': pid,
               'item_name': iname,
               'category': (l['category'] ?? '其他').toString(),
-              'numeric_value': (l['numeric_value'] as num?)?.toDouble() ?? 0.0,
+              'numeric_value': _asDouble(l['numeric_value']) ?? 0.0,
               'unit': (l['unit'] ?? '').toString(),
               'text_value': (l['text_value'] ?? '').toString(),
               'notes': (l['notes'] ?? '').toString(),
@@ -1963,7 +1982,7 @@ class BridgeProjectsRagHandler {
           maxTokens = 700;
         } else if (path == '/api/writer/expand-beat') {
           final beatObj = (body['beat'] is Map) ? Map<String, dynamic>.from(body['beat'] as Map) : <String, dynamic>{};
-          final bw = ((beatObj['target_words'] as num?)?.toInt() ?? 450).clamp(220, 1200);
+          final bw = (_asInt(beatObj['target_words']) ?? 450).clamp(220, 1200);
           maxTokens = max(400, (bw * 1.8).round());
           msgs = [
             {'role': 'system', 'content': '你是顶级网文作家，严格只写当前节拍的内容（约 $bw 字），严禁抢跑后续节拍或使用AI套壳词，直接输出正文。'},
@@ -2172,7 +2191,7 @@ class BridgeProjectsRagHandler {
         final (label, angleNote, temp) = a;
         final goal = (beat['goal'] ?? '').toString();
         final conflict = (beat['conflict'] ?? '').toString();
-        final targetWords = (beat['target_words'] as num?)?.toInt() ?? 600;
+        final targetWords = _asInt(beat['target_words']) ?? 600;
         final tailCtx = writtenSoFar.length > 1500 ? writtenSoFar.substring(writtenSoFar.length - 1500) : writtenSoFar;
         final raw = await _llm.chatCompletion(
           settings,
@@ -2254,7 +2273,7 @@ class BridgeProjectsRagHandler {
       );
       final parsed = BridgeHttp.extractJsonObject(raw);
       final rawScores = parsed['scores'] is Map ? Map<String, dynamic>.from(parsed['scores'] as Map) : <String, dynamic>{};
-      int clampScore(Object? v) => ((v as num?)?.toInt() ?? preDeAi.score).clamp(0, 100);
+      int clampScore(Object? v) => (_asInt(v) ?? preDeAi.score).clamp(0, 100);
       final scores = {
         'logic': clampScore(rawScores['logic']),
         'thrill': clampScore(rawScores['thrill']),

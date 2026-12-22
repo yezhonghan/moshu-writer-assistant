@@ -33,10 +33,15 @@ class StorageExportService {
   String extractTextFromFileBytes(String filename, List<int> bytes) {
     final lower = filename.trim().toLowerCase();
     if (lower.endsWith('.epub')) {
-      final extracted = _extractTextFromEpubBytes(bytes);
-      if (extracted.trim().isNotEmpty) return extracted;
+      return _extractTextFromEpubBytes(bytes);
     }
     return decodeTextBytes(bytes);
+  }
+
+  String _normalizeZipPath(String rawPath) {
+    final cleaned = rawPath.replaceAll('\\', '/').split('#').first.split('?').first.trim();
+    final norm = p.posix.normalize(cleaned).replaceFirst(RegExp(r'^/+'), '');
+    return norm == '.' ? '' : norm;
   }
 
   String _extractTextFromEpubBytes(List<int> bytes) {
@@ -45,11 +50,12 @@ class StorageExportService {
       final byLowerPath = <String, ArchiveFile>{};
       for (final f in archive.files) {
         if (!f.isFile) continue;
-        byLowerPath[f.name.replaceAll('\\', '/').toLowerCase()] = f;
+        final key = _normalizeZipPath(f.name).toLowerCase();
+        if (key.isNotEmpty) byLowerPath[key] = f;
       }
 
       ArchiveFile? findEntry(String rawPath) {
-        final norm = rawPath.replaceAll('\\', '/').replaceFirst(RegExp(r'^/+'), '').toLowerCase();
+        final norm = _normalizeZipPath(rawPath).toLowerCase();
         return byLowerPath[norm];
       }
 
@@ -58,7 +64,7 @@ class StorageExportService {
       if (containerFile != null) {
         final cXml = decodeTextBytes(containerFile.content);
         final rootM = RegExp(r'full-path\s*=\s*"([^"]+)"', caseSensitive: false).firstMatch(cXml);
-        final opfPath = rootM?.group(1)?.trim() ?? '';
+        final opfPath = _normalizeZipPath(rootM?.group(1) ?? '');
         final opfFile = opfPath.isNotEmpty ? findEntry(opfPath) : null;
         if (opfFile != null) {
           final opfDir = opfPath.contains('/') ? opfPath.substring(0, opfPath.lastIndexOf('/') + 1) : '';
@@ -75,12 +81,14 @@ class StorageExportService {
             if (id.isNotEmpty &&
                 href.isNotEmpty &&
                 (mt.contains('html') || href.toLowerCase().endsWith('.xhtml') || href.toLowerCase().endsWith('.html') || href.toLowerCase().endsWith('.htm'))) {
-              idToHref[id] = Uri.decodeFull('$opfDir$href');
+              final decodedHref = Uri.decodeFull(href);
+              final resolved = _normalizeZipPath('$opfDir$decodedHref');
+              if (resolved.isNotEmpty) idToHref[id] = resolved;
             }
           }
           for (final m in RegExp(r'<itemref\b[^>]*\bidref\s*=\s*"([^"]+)"', caseSensitive: false).allMatches(opfXml)) {
             final pth = idToHref[m.group(1) ?? ''];
-            if (pth != null && pth.isNotEmpty) orderedPaths.add(pth.replaceAll('\\', '/').toLowerCase());
+            if (pth != null && pth.isNotEmpty) orderedPaths.add(pth.toLowerCase());
           }
         }
       }

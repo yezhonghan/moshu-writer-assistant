@@ -166,16 +166,15 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
     }
   }
 
-  Future<void> _loadRankItems(MobileRankList list) async {
+  Future<void> _loadRankItems(MobileRankList list, {int? expectedSeq}) async {
     if (list.id == null) return;
     final items = await _db.listRankItems(list.id!, fallbackPlatform: list.platform);
-    if (mounted) {
-      setState(() {
-        _selectedRankList = list;
-        _rankItems = items;
-        _selectedRankItemKeys.clear();
-      });
-    }
+    if (!mounted || (expectedSeq != null && expectedSeq != _boardFetchSeq)) return;
+    setState(() {
+      _selectedRankList = list;
+      _rankItems = items;
+      _selectedRankItemKeys.clear();
+    });
   }
 
   String _rankItemKey(MobileRankItem it) => '${it.platform}:${it.bookId.isNotEmpty ? it.bookId : it.title}';
@@ -184,20 +183,30 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
     final cached = _rankLists
         .where((rl) => rl.sourceUrl == board.url || rl.sourceName == board.name)
         .firstOrNull;
+    if (cached != null) {
+      final reqSeq = ++_boardFetchSeq;
+      setState(() {
+        _boardPlatformTab = board.platform;
+        _expandedBoardGroupKey = board.groupKey;
+        _selectedBoardId = board.id;
+        _fetchingBoard = false;
+        _rankError = '';
+      });
+      await _loadRankItems(cached, expectedSeq: reqSeq);
+      return;
+    }
+    if (!autoFetch) {
+      ++_boardFetchSeq;
+    }
     setState(() {
       _boardPlatformTab = board.platform;
       _expandedBoardGroupKey = board.groupKey;
       _selectedBoardId = board.id;
+      if (!autoFetch) _fetchingBoard = false;
       _rankError = '';
-      if (cached == null) {
-        _selectedRankList = null;
-        _rankItems = [];
-      }
+      _selectedRankList = null;
+      _rankItems = [];
     });
-    if (cached != null) {
-      await _loadRankItems(cached);
-      return;
-    }
     if (autoFetch) {
       await _scanSelectedBoard(forceBoard: board);
     }
@@ -221,7 +230,7 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
       if (!mounted || reqSeq != _boardFetchSeq) return;
       final matched = _rankLists.where((r) => r.id == listId).firstOrNull;
       if (matched != null) {
-        await _loadRankItems(matched);
+        await _loadRankItems(matched, expectedSeq: reqSeq);
       }
       if (!mounted || reqSeq != _boardFetchSeq) return;
       _showSnack('已扫榜：${board.name}（${_rankItems.length} 本）');
@@ -235,7 +244,6 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
   }
 
   Future<void> _searchKeywordBoard({String? platformOverride}) async {
-    if (_fetchingBoard) return;
     final kw = _keywordBoardCtrl.text.trim();
     if (kw.isEmpty) {
       _showSnack('请输入要搜索的题材或关键词');
@@ -258,6 +266,7 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
       path: path,
       fullUrl: fullUrl,
     );
+    final reqSeq = ++_boardFetchSeq;
     setState(() {
       _boardPlatformTab = pf;
       _fetchingBoard = true;
@@ -265,19 +274,22 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
     });
     try {
       final listId = await _crawler.fetchAndSaveBoard(board, _db, topN: _rankTopN);
+      if (!mounted || reqSeq != _boardFetchSeq) return;
       await _loadBooks();
+      if (!mounted || reqSeq != _boardFetchSeq) return;
       final matched = _rankLists.where((r) => r.id == listId).firstOrNull;
       if (matched != null) {
         if (mounted) setState(() => _lastSearchListId = matched.id);
-        await _loadRankItems(matched);
+        await _loadRankItems(matched, expectedSeq: reqSeq);
       }
+      if (!mounted || reqSeq != _boardFetchSeq) return;
       _showSnack('搜索完成：$title（${_rankItems.length} 本）');
     } catch (e) {
-      if (mounted) {
+      if (mounted && reqSeq == _boardFetchSeq) {
         setState(() => _rankError = e.toString().replaceFirst('Exception: ', ''));
       }
     } finally {
-      if (mounted) setState(() => _fetchingBoard = false);
+      if (mounted && reqSeq == _boardFetchSeq) setState(() => _fetchingBoard = false);
     }
   }
 
@@ -4182,14 +4194,18 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                               label: '番茄',
                               color: AppTheme.fanqieOrange,
                               onTap: () {
+                                final prevChannel = _phoneRankChannel;
                                 setState(() {
                                   _phoneRankChannel = 'fanqie';
                                   _showKeywordBoardBar = false;
                                 });
-                                if (_boardPlatformTab != 'fanqie') {
-                                  final first = RankCrawlerMobileService.presetBoards
-                                      .firstWhere((b) => b.platform == 'fanqie');
-                                  _selectPresetBoard(first, autoFetch: true);
+                                if (_boardPlatformTab != 'fanqie' || prevChannel != 'fanqie') {
+                                  final target = RankCrawlerMobileService.presetBoards.firstWhere(
+                                    (b) => b.platform == 'fanqie' && b.id == _selectedBoardId,
+                                    orElse: () => RankCrawlerMobileService.presetBoards
+                                        .firstWhere((b) => b.platform == 'fanqie'),
+                                  );
+                                  _selectPresetBoard(target, autoFetch: true);
                                 }
                               },
                             ),
@@ -4198,14 +4214,18 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                               label: '起点',
                               color: AppTheme.qidianCrimson,
                               onTap: () {
+                                final prevChannel = _phoneRankChannel;
                                 setState(() {
                                   _phoneRankChannel = 'qidian';
                                   _showKeywordBoardBar = false;
                                 });
-                                if (_boardPlatformTab != 'qidian') {
-                                  final first = RankCrawlerMobileService.presetBoards
-                                      .firstWhere((b) => b.platform == 'qidian');
-                                  _selectPresetBoard(first, autoFetch: true);
+                                if (_boardPlatformTab != 'qidian' || prevChannel != 'qidian') {
+                                  final target = RankCrawlerMobileService.presetBoards.firstWhere(
+                                    (b) => b.platform == 'qidian' && b.id == _selectedBoardId,
+                                    orElse: () => RankCrawlerMobileService.presetBoards
+                                        .firstWhere((b) => b.platform == 'qidian'),
+                                  );
+                                  _selectPresetBoard(target, autoFetch: true);
                                 }
                               },
                             ),
@@ -4819,6 +4839,7 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
       limit: (b['limit'] as num?)?.toInt() ?? 30,
     );
     final fullTitle = '番茄APP·${nextGender == '1' ? '男频' : '女频'}$bName${catName == '全部' ? '' : '·$catName'}';
+    final reqSeq = ++_boardFetchSeq;
     setState(() {
       _fqAppAlgo = nextAlgo;
       _fqAppGender = nextGender;
@@ -4839,14 +4860,19 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
         fullUrl: u,
       );
       final lid = await _crawler.fetchAndSaveBoard(preset, _db, topN: 30);
+      if (!mounted || reqSeq != _boardFetchSeq) return;
       await _loadBooks();
+      if (!mounted || reqSeq != _boardFetchSeq) return;
       final matched = _rankLists.where((r) => r.id == lid).firstOrNull;
-      if (matched != null) await _loadRankItems(matched);
-      if (mounted) _showSnack('已加载 $fullTitle（${_rankItems.length} 本）');
+      if (matched != null) await _loadRankItems(matched, expectedSeq: reqSeq);
+      if (!mounted || reqSeq != _boardFetchSeq) return;
+      _showSnack('已加载 $fullTitle（${_rankItems.length} 本）');
     } catch (e) {
-      if (mounted) setState(() => _rankError = e.toString().replaceFirst('Exception: ', ''));
+      if (mounted && reqSeq == _boardFetchSeq) {
+        setState(() => _rankError = e.toString().replaceFirst('Exception: ', ''));
+      }
     } finally {
-      if (mounted) setState(() => _fetchingBoard = false);
+      if (mounted && reqSeq == _boardFetchSeq) setState(() => _fetchingBoard = false);
     }
   }
 
