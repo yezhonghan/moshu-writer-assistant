@@ -1,12 +1,89 @@
-# 墨枢作家助手（moshu-writer-assistant）
+<p align="center">
+  <img src="frontend/public/favicon.svg" width="84" height="84" alt="墨枢作家助手" />
+</p>
+<h1 align="center">墨枢作家助手</h1>
+<p align="center">
+  <strong>长篇网文 AI 工业化创作台，统一覆盖 Web、Windows 桌面端与 Android 端。</strong>
+</p>
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.13-3776ab" alt="Python 3.13" />
+  <img src="https://img.shields.io/badge/React-19-006d5c" alt="React 19" />
+  <img src="https://img.shields.io/badge/Dart-%5E3.9.2-6556cf" alt="Dart ^3.9.2" />
+</p>
+<p align="center">
+  <a href="#快速启动">快速启动</a> · <a href="#核心能力">核心能力</a> · <a href="#构建与测试">构建与测试</a> · <a href="#仓库目录">仓库目录</a>
+</p>
 
-长篇网文 AI 工业化创作台，统一覆盖 **Web 网页端**、**Windows 桌面端（PyWebView + 安装向导）** 与 **Android 端（手机原生 + 平板大屏离线桌面桥接）**，采用「素纸浅色 / 墨夜深色」双主题设计。
+`moshu-writer-assistant` 面向长篇网文创作场景，采用「素纸浅色 / 墨夜深色」双主题设计，提供从立项设定、榜单拆书、RAG/GraphRAG 记忆管理到流式写作与闭环审计的完整工作流。日常创作与界面操作详见 [使用教程.md](使用教程.md)。
 
-> 详细操作指南见：[使用教程.md](使用教程.md)
+## 快速启动
 
----
+以下命令均在项目根目录 **Windows PowerShell** 中执行。三端可按需独立准备环境、启动或打包。
 
-## 核心能力全景
+- **Web 网页端** · Python 3.13、Node.js（含 npm），前后端热更新开发或静态构建托管。
+- **Windows 桌面端** · Python 3.13（已含 `pywebview`、`pyinstaller`）、Node.js（含 npm）；如需生成单文件 GUI 安装向导，另需系统自带 `.NET Framework 4.x` `csc.exe`（由 `build_all.ps1` 自动探测）。
+- **Android 端** · Flutter SDK（Dart `^3.9.2`）、Android SDK + JDK 11+、Node.js（含 npm，用于编译平板大屏 `>= 840dp` 离线加载的前端包）。
+
+> **Windows 下首次解析 Flutter 插件**需开启**开发者模式**（`Win + R` 运行 `start ms-settings:developers`）或使用**管理员终端**。
+
+### Web 网页端
+
+初始化并启动开发模式（前端 `http://localhost:5173`，后端 `http://127.0.0.1:8000`，Swagger 文档 `http://127.0.0.1:8000/docs`）：
+
+```powershell
+python -m venv backend\.venv
+.\backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+cd frontend
+npm install
+cd ..
+.\start.ps1
+```
+
+静态打包产物位于 `frontend\dist\`（后端 FastAPI 启动后自动托管）：
+
+```powershell
+.\build_all.ps1 -Web
+```
+
+### Windows 桌面端
+
+初始化依赖并编译前端后，可双击或执行 `.\启动桌面端.bat` 直启 PyWebView 独立窗口：
+
+```powershell
+python -m venv backend\.venv
+.\backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+cd frontend
+npm install
+npm run build
+cd ..
+.\启动桌面端.bat
+```
+
+打包分发产物：免安装便携版位于 `backend\dist\墨枢作家助手\墨枢作家助手.exe`，单文件 GUI 安装程序位于 `backend\dist\墨枢作家助手_安装程序.exe`。
+
+```powershell
+.\build_all.ps1 -Desktop
+```
+
+### Android 端（手机原生 / 平板大屏离线版）
+
+`< 840dp` 手机为 Flutter 原生界面（本地 SQLite）；`>= 840dp` 平板自动通过内置 `LocalDesktopBridgeServer` 离线加载桌面同款界面。
+
+```powershell
+cd frontend
+npm install
+cd ..\mobile_app
+flutter pub get
+flutter run
+```
+
+打包 Release APK（自动编译并同步 `frontend\dist\` 到 `mobile_app\assets\web_dist\`），产物位于 `mobile_app\build\app\outputs\flutter-apk\app-release.apk`：
+
+```powershell
+.\build_all.ps1 -Android
+```
+
+## 核心能力
 
 | 模块 | 核心功能 | 关键实现位置 |
 | :--- | :--- | :--- |
@@ -16,9 +93,28 @@
 | **模型与同步** | T1/T2/T3 三档模型路由 + E1 向量模式、LLM 用量观测、S3/自定义对象存储双向同步、可选远程 PostgreSQL 建表同步（`init_pg.sql`）、本地整库 `.gz` 备份、慢请求与解析异常日志采集/脱敏导出 | `frontend/src/components/SettingsView.tsx`、`SystemLogsPanel.tsx`、`backend/app/services/cloud_sync_service.py`、`pg_sync_service.py`、`system_log_service.py` |
 | **多端与打包** | FastAPI + PyWebView Windows 桌面版、C# `.NET` 单文件 GUI 安装向导、Flutter Android 手机原生界面 + 平板大屏 `LocalDesktopBridgeServer` 离线桥接 | `backend/desktop_app.py`、`installer/MoshuInstaller.cs`、`mobile_app/lib/services/local_desktop_bridge_server.dart`、`build_all.ps1` |
 
----
+[完整使用教程](使用教程.md) · [数据排除规则](.gitignore)
 
-## 系统架构与仓库目录
+## 构建与测试
+
+通过根目录 `build_all.ps1` 统一执行测试门禁、三端打包、归档与缓存清理：
+
+```powershell
+# 全端离线测试门禁（后端 69 项 unittest + eval_benchmark.py + 前端 tsc + 移动端 flutter analyze & test）
+# 后端单测自动通过 MOSHU_DATA_DIR 隔离至临时目录，不写入工作区 backend/data/
+.\build_all.ps1 -Test
+
+# 全量打包三端（Web + Windows 桌面端 + Android Release APK）
+.\build_all.ps1
+
+# 归档产物至 releases\<时间戳>\（可与 -Web / -Desktop / -Android 组合）
+.\build_all.ps1 -Archive
+
+# 清理构建缓存后重编
+.\build_all.ps1 -Clean
+```
+
+## 仓库目录
 
 ```text
 moshu-writer-assistant/
@@ -35,6 +131,7 @@ moshu-writer-assistant/
 │   ├── requirements.txt         # 后端运行与桌面打包完整依赖清单
 │   └── 墨枢作家助手.spec         # PyInstaller 打包配置
 ├── frontend/                    # React 19 + TypeScript + Vite 6 + Tailwind CSS 4 Web 前端
+│   ├── public/favicon.svg       # 应用图标
 │   └── src/
 │       ├── components/          # 四大主视图与模态工坊组件
 │       └── utils/               # 字符级 Diff、报告解析、下载与 Toast
@@ -53,105 +150,6 @@ moshu-writer-assistant/
 └── 使用教程.md                  # 完整功能与日常创作工作流指南
 ```
 
----
-
-## 多端启动与打包
-
-以下各端均独立列出所需环境、初始化命令与启动脚本/产物位置（命令均在项目根目录 **Windows PowerShell** 中执行）。
-
-### 1. Web 网页端
-
-- **环境**：Python 3.13、Node.js（含 npm）
-- **初始化命令**：
-  ```powershell
-  python -m venv backend\.venv
-  .\backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
-  cd frontend
-  npm install
-  cd ..
-  ```
-- **启动脚本与产物**：
-  - 开发模式（前后端热更新）：
-    ```powershell
-    .\start.ps1
-    ```
-    - 前端页面：`http://localhost:5173`
-    - 后端 API：`http://127.0.0.1:8000`（Swagger 文档：`http://127.0.0.1:8000/docs`）
-  - 静态打包（可选）：
-    ```powershell
-    .\build_all.ps1 -Web
-    ```
-    - **产物位置**：`frontend\dist\`（后端 FastAPI 启动后自动托管该目录）
-
-### 2. Windows 桌面端
-
-- **环境**：Python 3.13（`backend\requirements.txt` 已包含 `pywebview`、`pyinstaller`）、Node.js（含 npm）；如需同时生成单文件 GUI 安装向导，依赖系统自带 `.NET Framework 4.x` `csc.exe`（由 `build_all.ps1` 自动探测）
-- **初始化命令**：
-  ```powershell
-  python -m venv backend\.venv
-  .\backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
-  cd frontend
-  npm install
-  npm run build
-  cd ..
-  ```
-- **启动脚本与产物**：
-  - 源码直启（PyWebView 独立窗口）：双击或执行
-    ```powershell
-    .\启动桌面端.bat
-    ```
-  - 打包分发产物：
-    ```powershell
-    .\build_all.ps1 -Desktop
-    ```
-    - **免安装便携版产物**：`backend\dist\墨枢作家助手\墨枢作家助手.exe`
-    - **单文件 GUI 安装程序产物**：`backend\dist\墨枢作家助手_安装程序.exe`
-
-### 3. Android 端（手机原生 / 平板大屏离线版）
-
-- **环境**：Flutter SDK（Dart `^3.9.2`）、Android SDK + JDK 11+、Node.js（含 npm，用于编译平板大屏 `>= 840dp` 离线加载的前端包）；Windows 下首次解析 Flutter 插件需开启**开发者模式**（Win + R 运行 `start ms-settings:developers`）或使用**管理员终端**
-- **初始化命令**：
-  ```powershell
-  cd frontend
-  npm install
-  cd ..\mobile_app
-  flutter pub get
-  cd ..
-  ```
-- **启动脚本与产物**：
-  - 连接真机 / 模拟器调试启动：
-    ```powershell
-    cd mobile_app
-    flutter run
-    ```
-  - 打包 Release APK（自动编译并同步 `frontend\dist\` 到 `mobile_app\assets\web_dist\`）：
-    ```powershell
-    .\build_all.ps1 -Android
-    ```
-    - **产物位置**：`mobile_app\build\app\outputs\flutter-apk\app-release.apk`
-    - 说明：`< 840dp` 手机为 Flutter 原生界面（本地 SQLite）；`>= 840dp` 平板自动通过内置 `LocalDesktopBridgeServer` 离线加载桌面同款界面。
-
----
-
-## 全端构建与质量门禁（`build_all.ps1`）
-
-```powershell
-# 全端离线测试门禁（后端 69 项 unittest + eval_benchmark.py + 前端 tsc + 移动端 flutter analyze & test）
-# 后端单测自动通过 MOSHU_DATA_DIR 隔离至临时目录，不写入工作区 backend/data/
-.\build_all.ps1 -Test
-
-# 全量打包三端（Web + Windows 桌面端 + Android Release APK）
-.\build_all.ps1
-
-# 归档产物至 releases\<时间戳>\（可与 -Web / -Desktop / -Android 组合）
-.\build_all.ps1 -Archive
-
-# 清理构建缓存后重编
-.\build_all.ps1 -Clean
-```
-
----
-
 ## 数据安全与隐私边界
 
-- 个人创作数据库（`*.db` / `*.sqlite*` / `backend/data/`）、环境变量与密钥（`.env*`、`credentials*.json`、`*.pem`、`*.key`）、依赖缓存（`.venv/`、`node_modules/`、`.dart_tool/`）及构建输出（`dist/`、`build/`、`releases/`、`installer/*.exe`）均已在 [.gitignore](.gitignore) 中排除。
+个人创作数据库（`*.db` / `*.sqlite*` / `backend/data/`）、环境变量与密钥（`.env*`、`credentials*.json`、`*.pem`、`*.key`）、依赖缓存（`.venv/`、`node_modules/`、`.dart_tool/`）及构建输出（`dist/`、`build/`、`releases/`、`installer/*.exe`）均已在 [.gitignore](.gitignore) 中排除。
