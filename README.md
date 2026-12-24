@@ -55,80 +55,100 @@ moshu-writer-assistant/
 
 ---
 
-## 环境准备与快速运行
+## 多端启动与打包
 
-### 1. 基础环境
-- **Python**：3.13（创建 `backend\.venv`）
-- **Node.js / npm**：用于构建 React 前端
-- **Flutter SDK + Android SDK**（可选，仅移动端测试及 APK 构建需要）
-- **Windows GUI 安装器编译**（可选）：系统自带 `.NET Framework 4.x` `csc.exe`（由 `build_all.ps1` 自动探测）
+以下各端均独立列出所需环境、初始化命令与启动脚本/产物位置（命令均在项目根目录 **Windows PowerShell** 中执行）。
 
-### 2. 初始化依赖
+### 1. Web 网页端
 
-```powershell
-# 1. 创建后端虚拟环境并安装核心 + 桌面运行时与打包依赖
-python -m venv backend\.venv
-.\backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
-
-# 2. 安装前端依赖
-cd frontend
-npm install
-cd ..
-```
-
-### 3. 启动应用
-
-- **Web 开发模式**（后端 `http://127.0.0.1:8000` + 前端热更新 `http://localhost:5173`）：
+- **环境**：Python 3.13、Node.js（含 npm）
+- **初始化命令**：
   ```powershell
-  .\start.ps1
+  python -m venv backend\.venv
+  .\backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+  cd frontend
+  npm install
+  cd ..
   ```
-- **Windows 桌面端开发启动**（先确保已有 `frontend\dist`）：
+- **启动脚本与产物**：
+  - 开发模式（前后端热更新）：
+    ```powershell
+    .\start.ps1
+    ```
+    - 前端页面：`http://localhost:5173`
+    - 后端 API：`http://127.0.0.1:8000`（Swagger 文档：`http://127.0.0.1:8000/docs`）
+  - 静态打包（可选）：
+    ```powershell
+    .\build_all.ps1 -Web
+    ```
+    - **产物位置**：`frontend\dist\`（后端 FastAPI 启动后自动托管该目录）
+
+### 2. Windows 桌面端
+
+- **环境**：Python 3.13（`backend\requirements.txt` 已包含 `pywebview`、`pyinstaller`）、Node.js（含 npm）；如需同时生成单文件 GUI 安装向导，依赖系统自带 `.NET Framework 4.x` `csc.exe`（由 `build_all.ps1` 自动探测）
+- **初始化命令**：
   ```powershell
-  cd frontend && npm run build && cd ..
-  .\启动桌面端.bat
+  python -m venv backend\.venv
+  .\backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+  cd frontend
+  npm install
+  npm run build
+  cd ..
   ```
+- **启动脚本与产物**：
+  - 源码直启（PyWebView 独立窗口）：双击或执行
+    ```powershell
+    .\启动桌面端.bat
+    ```
+  - 打包分发产物：
+    ```powershell
+    .\build_all.ps1 -Desktop
+    ```
+    - **免安装便携版产物**：`backend\dist\墨枢作家助手\墨枢作家助手.exe`
+    - **单文件 GUI 安装程序产物**：`backend\dist\墨枢作家助手_安装程序.exe`
+
+### 3. Android 端（手机原生 / 平板大屏离线版）
+
+- **环境**：Flutter SDK（Dart `^3.9.2`）、Android SDK + JDK 11+、Node.js（含 npm，用于编译平板大屏 `>= 840dp` 离线加载的前端包）；Windows 下首次解析 Flutter 插件需开启**开发者模式**（Win + R 运行 `start ms-settings:developers`）或使用**管理员终端**
+- **初始化命令**：
+  ```powershell
+  cd frontend
+  npm install
+  cd ..\mobile_app
+  flutter pub get
+  cd ..
+  ```
+- **启动脚本与产物**：
+  - 连接真机 / 模拟器调试启动：
+    ```powershell
+    cd mobile_app
+    flutter run
+    ```
+  - 打包 Release APK（自动编译并同步 `frontend\dist\` 到 `mobile_app\assets\web_dist\`）：
+    ```powershell
+    .\build_all.ps1 -Android
+    ```
+    - **产物位置**：`mobile_app\build\app\outputs\flutter-apk\app-release.apk`
+    - 说明：`< 840dp` 手机为 Flutter 原生界面（本地 SQLite）；`>= 840dp` 平板自动通过内置 `LocalDesktopBridgeServer` 离线加载桌面同款界面。
 
 ---
 
-## 质量门禁与多端打包（`build_all.ps1`）
-
-### 运行全端测试门禁
+## 全端构建与质量门禁（`build_all.ps1`）
 
 ```powershell
+# 全端离线测试门禁（后端 69 项 unittest + eval_benchmark.py + 前端 tsc + 移动端 flutter analyze & test）
+# 后端单测自动通过 MOSHU_DATA_DIR 隔离至临时目录，不写入工作区 backend/data/
 .\build_all.ps1 -Test
-```
 
-依次执行 4 项离线校验（后端单测通过 `MOSHU_DATA_DIR` 隔离至临时目录，不写入工作区 `backend/data/`）：
-1. `[Test 1/4]` 后端 `unittest` 离线单测（`backend/tests/`，69 项）
-2. `[Test 2/4]` 演化质量基准评测（`backend/tests/eval_benchmark.py`）
-3. `[Test 3/4]` 前端 TypeScript 类型检查（`npx tsc -b --noEmit`）
-4. `[Test 4/4]` 移动端 `flutter analyze` 与 `flutter test --no-pub`（12 项）
-
-### 构建打包产物
-
-```powershell
-# 全量打包 Web + Windows 桌面端（目录版 + GUI 安装向导）+ Android Release APK
+# 全量打包三端（Web + Windows 桌面端 + Android Release APK）
 .\build_all.ps1
 
-# 按需单端打包 / 归档产物至 releases/<timestamp>/
-.\build_all.ps1 -Web
-.\build_all.ps1 -Desktop
-.\build_all.ps1 -Android
+# 归档产物至 releases\<时间戳>\（可与 -Web / -Desktop / -Android 组合）
 .\build_all.ps1 -Archive
+
+# 清理构建缓存后重编
+.\build_all.ps1 -Clean
 ```
-
-输出位置：
-- **Web 静态包**：`frontend\dist\`
-- **Windows 桌面端**：`backend\dist\墨枢作家助手\墨枢作家助手.exe`
-- **Windows GUI 安装程序**：`backend\dist\墨枢作家助手_安装程序.exe`
-- **Android Release APK**：`mobile_app\build\app\outputs\flutter-apk\app-release.apk`
-
----
-
-## 常见问题排查
-
-1. **Windows 下 `flutter analyze` / `flutter pub get` 提示 `Building with plugins requires symlink support`**：因为 `mobile_app` 含 `windows/` 桌面插件目录，在刚清理 `.dart_tool` / `.flutter-plugins-dependencies` 或执行 `.\build_all.ps1 -Clean` 后首次解析插件时，Flutter SDK 需要创建插件符号链接。请开启 Windows **开发者模式**（Win + R 运行 `start ms-settings:developers`），或以**管理员身份终端**运行构建脚本。
-2. **桌面端打包提示找不到 `pyinstaller.exe` 或运行 `desktop_app.py` 缺少 `webview`**：请确认已使用最新的 [backend/requirements.txt](backend/requirements.txt) 安装依赖；新版 [build_all.ps1](build_all.ps1) 在缺少 `pywebview` / `pyinstaller` 等依赖时也会自动触发 `pip install -r requirements.txt` 补齐。
 
 ---
 
