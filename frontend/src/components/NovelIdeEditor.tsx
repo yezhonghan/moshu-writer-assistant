@@ -26,6 +26,8 @@ interface Props {
   styleScene: string;
   editorFont: 'serif' | 'sans';
   editorFontSize: number;
+  editorMaxWidth: number; // px, 0 means full width (100%)
+  onChangeEditorMaxWidth?: (next: number) => void;
   generating: boolean;
   entities: LorebookEntity[];
   deAiReport: DeAiReport | null;
@@ -52,6 +54,8 @@ export function NovelIdeEditor({
   styleScene,
   editorFont,
   editorFontSize,
+  editorMaxWidth,
+  onChangeEditorMaxWidth,
   generating,
   entities,
   deAiReport,
@@ -88,6 +92,34 @@ export function NovelIdeEditor({
   const [copiedPlatform, setCopiedPlatform] = useState<string | null>(null);
 
   const backdropRef = useRef<HTMLDivElement | null>(null);
+  const sheetRef = useRef<HTMLDivElement | null>(null);
+
+  const startDragSheetWidth = (side: 'left' | 'right', e: React.MouseEvent) => {
+    if (!onChangeEditorMaxWidth || !sheetRef.current) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = sheetRef.current.getBoundingClientRect().width;
+    const parentW = sheetRef.current.parentElement?.getBoundingClientRect().width ?? window.innerWidth;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    const onMove = (ev: MouseEvent) => {
+      const delta = (ev.clientX - startX) * (side === 'right' ? 2 : -2);
+      const raw = Math.round(startW + delta);
+      if (raw >= parentW - 24) {
+        onChangeEditorMaxWidth(0);
+      } else {
+        onChangeEditorMaxWidth(Math.max(520, Math.min(Math.max(1600, parentW), raw)));
+      }
+    };
+    const onUp = () => {
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
 
   // Reset history cleanly on chapter switch
   useEffect(() => {
@@ -354,7 +386,7 @@ export function NovelIdeEditor({
             type="button"
             onClick={handleUndo}
             disabled={undoStack.length === 0}
-            title="撤销 (Ctrl+Z · 跨 AI 改写与补丁生效)"
+            data-tip={"撤销 (Ctrl+Z)\n支持跨 AI 改写、导演精修补丁与排版操作的 60 步撤销。"}
             className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-2 py-0.5 text-slate-300 hover:border-slate-700 hover:text-slate-100 disabled:opacity-35 cursor-pointer"
           >
             <Undo2 className="w-3 h-3" />
@@ -364,7 +396,7 @@ export function NovelIdeEditor({
             type="button"
             onClick={handleRedo}
             disabled={redoStack.length === 0}
-            title="重做 (Ctrl+Y)"
+            data-tip={"重做 (Ctrl+Y)\n恢复刚撤销的正文修改。"}
             className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-2 py-0.5 text-slate-300 hover:border-slate-700 hover:text-slate-100 disabled:opacity-35 cursor-pointer"
           >
             <Redo2 className="w-3 h-3" />
@@ -372,7 +404,7 @@ export function NovelIdeEditor({
           <button
             type="button"
             onClick={() => setFindOpen((v) => !v)}
-            title="本章 / 全书查找替换 (Ctrl+F / Ctrl+H)"
+            data-tip={"查找替换 (Ctrl+F / Ctrl+H)\n支持本章替换或全书一键改名（同步改设定集与图谱实体，自动留快照）。"}
             className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 transition cursor-pointer ${
               findOpen
                 ? 'border-slate-100 bg-slate-100 text-slate-950 font-medium'
@@ -386,7 +418,7 @@ export function NovelIdeEditor({
             type="button"
             onClick={handleTriggerGhost}
             disabled={ghostLoading || generating}
-            title="触发 Copilot 灰字续写 (Alt+Space，按 Tab 采纳)"
+            data-tip={"灰字续写 (Alt+Space)\n用法：光标停在想续写处点击或按 Alt+Space，极速生成 1~2 句衔接建议；按 Tab 采纳，Esc 忽略。"}
             className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-2 py-0.5 text-slate-300 hover:border-slate-700 hover:text-slate-100 disabled:opacity-45 cursor-pointer"
           >
             {ghostLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3 opacity-80" />}
@@ -396,7 +428,7 @@ export function NovelIdeEditor({
             type="button"
             onClick={handlePinSelectionAsExemplar}
             disabled={pinningExemplar || !projectId}
-            title="将当前划选的满意手写段落存入个人文风标本库（Author Style Clone）"
+            data-tip={"收藏个人文风标本\n用法：先在正文划选至少 20 字自己最满意的段落，点击收藏；后续 AI 生成会优先模仿你的真实笔法。"}
             className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-2 py-0.5 text-slate-300 hover:border-slate-700 hover:text-slate-100 disabled:opacity-40 cursor-pointer"
           >
             <BookmarkPlus className="w-3 h-3 opacity-80" />
@@ -405,7 +437,10 @@ export function NovelIdeEditor({
         </div>
 
         <div className="flex items-center gap-1.5 flex-wrap">
-          <label className="inline-flex items-center gap-1 text-[10px] text-slate-400 cursor-pointer select-none mr-1">
+          <label
+            data-tip={"行内标错高亮\n开启后在正文内标出：查找命中(黄底)、AI套壳词/心理直述(黄波浪)、违禁/毒点词(红波浪)与已建档设定词(点划线)。"}
+            className="inline-flex items-center gap-1 text-[10px] text-slate-400 cursor-pointer select-none mr-1"
+          >
             <input
               type="checkbox"
               checked={showHighlights}
@@ -418,7 +453,7 @@ export function NovelIdeEditor({
             type="button"
             onClick={() => void handlePlatformCopy('qidian')}
             className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-300 hover:border-slate-700 hover:text-slate-100 cursor-pointer"
-            title="按起点规范清洗排版并复制"
+            data-tip={"起点复制\n按起点作家后台规范自动清理多余空行与段首空格后复制全文，直接粘贴发章。"}
           >
             {copiedPlatform === 'qidian' ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3 opacity-75" />}
             起点复制
@@ -427,7 +462,7 @@ export function NovelIdeEditor({
             type="button"
             onClick={() => void handlePlatformCopy('fanqie')}
             className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-300 hover:border-slate-700 hover:text-slate-100 cursor-pointer"
-            title="按番茄短段规范清洗排版并复制"
+            data-tip={"番茄复制\n按番茄手机端短段阅读规范清洗拆段并复制全文，适合直接粘贴投稿。"}
           >
             {copiedPlatform === 'fanqie' ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3 opacity-75" />}
             番茄复制
@@ -566,9 +601,31 @@ export function NovelIdeEditor({
         </div>
       )}
 
-      {/* Centered Editorial Manuscript Sheet with Synchronized Inline Highlight Layer */}
+      {/* Centered Editorial Manuscript Sheet with Single-Scroll Synchronized Inline Highlight Layer */}
       <div className="flex-1 overflow-y-auto">
-        <div className="max-w-[72ch] mx-auto w-full px-6 sm:px-10 pt-7 pb-20 min-h-full flex flex-col">
+        <div
+          ref={sheetRef}
+          style={editorMaxWidth > 0 ? { maxWidth: `${editorMaxWidth}px` } : undefined}
+          className="relative mx-auto w-full px-6 sm:px-10 pt-7 pb-24 min-h-full flex flex-col"
+        >
+          {/* Subtle edge drag handles for resizing manuscript column width directly */}
+          {onChangeEditorMaxWidth && (
+            <>
+              <div
+                onMouseDown={(e) => startDragSheetWidth('left', e)}
+                onDoubleClick={() => onChangeEditorMaxWidth(0)}
+                data-tip={"拖拽调整稿纸正文宽度（自动保存）\n双击切换为铺满可用宽度。"}
+                className="hidden md:block absolute left-1 top-6 bottom-6 w-2 cursor-col-resize rounded-full hover:bg-slate-600/30 transition-colors z-20"
+              />
+              <div
+                onMouseDown={(e) => startDragSheetWidth('right', e)}
+                onDoubleClick={() => onChangeEditorMaxWidth(0)}
+                data-tip={"拖拽调整稿纸正文宽度（自动保存）\n双击切换为铺满可用宽度。"}
+                className="hidden md:block absolute right-1 top-6 bottom-6 w-2 cursor-col-resize rounded-full hover:bg-slate-600/30 transition-colors z-20"
+              />
+            </>
+          )}
+
           <input
             type="text"
             value={chapterTitle}
@@ -577,28 +634,28 @@ export function NovelIdeEditor({
             className={`w-full bg-transparent border-b border-slate-800/80 pb-3 mb-5 text-xl sm:text-2xl font-bold tracking-tight text-slate-100 placeholder:text-slate-600 focus:outline-none ${fontCls}`}
           />
 
-          <div className="relative flex-1 min-h-[64vh]">
-            {highlightedNodes && (
-              <div
-                ref={backdropRef}
-                aria-hidden="true"
-                style={{ fontSize: `${editorFontSize}px` }}
-                className={`pointer-events-none absolute inset-0 overflow-hidden whitespace-pre-wrap break-words text-transparent leading-[1.95] ${fontCls}`}
-              >
-                {highlightedNodes}
-                {'\n'}
-              </div>
-            )}
+          {/* Single-scroll CSS Grid auto-grow stack: mirror and textarea share identical box width,
+              zero inner scrollbar, and pixel-identical typography so highlights never drift on scroll. */}
+          <div className="grid flex-1 min-h-[64vh] relative">
+            <div
+              ref={backdropRef}
+              aria-hidden="true"
+              style={{
+                fontSize: `${editorFontSize}px`,
+                lineHeight: 1.95,
+                letterSpacing: 'normal',
+                fontVariantLigatures: 'none',
+                tabSize: 4,
+              }}
+              className={`col-start-1 row-start-1 pointer-events-none select-none m-0 p-0 border-0 whitespace-pre-wrap break-words text-transparent ${fontCls}`}
+            >
+              {highlightedNodes ? highlightedNodes : value}
+              {'\n\u200b'}
+            </div>
             <textarea
               ref={editorRef}
               value={value}
               onChange={(e) => commitChange(e.target.value)}
-              onScroll={(e) => {
-                if (backdropRef.current) {
-                  backdropRef.current.scrollTop = e.currentTarget.scrollTop;
-                  backdropRef.current.scrollLeft = e.currentTarget.scrollLeft;
-                }
-              }}
               onMouseUp={onSelectChange}
               onKeyUp={onSelectChange}
               onKeyDown={(e) => {
@@ -650,9 +707,15 @@ export function NovelIdeEditor({
                   onGenerateShortcut();
                 }
               }}
-              style={{ fontSize: `${editorFontSize}px` }}
+              style={{
+                fontSize: `${editorFontSize}px`,
+                lineHeight: 1.95,
+                letterSpacing: 'normal',
+                fontVariantLigatures: 'none',
+                tabSize: 4,
+              }}
               placeholder="专注码字（Ctrl+S 保存 · Ctrl+Z 多步撤销 · Ctrl+F 查找替换 · Alt+Space 灰字续写 · Ctrl+Enter 流式生成 · Ctrl+/ 节拍插入）..."
-              className={`relative z-10 min-h-[64vh] h-full w-full bg-transparent text-slate-200 placeholder:text-slate-500 leading-[1.95] focus:outline-none resize-none ${fontCls}`}
+              className={`col-start-1 row-start-1 relative z-10 m-0 p-0 border-0 min-h-[64vh] w-full overflow-hidden whitespace-pre-wrap break-words bg-transparent text-slate-200 placeholder:text-slate-500 focus:outline-none resize-none ${fontCls}`}
             />
           </div>
         </div>

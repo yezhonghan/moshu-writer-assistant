@@ -31,16 +31,18 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { api, proApi, sceneApi, streamSSE, v4Api } from '../api';
+import { aiHistoryApi, api, proApi, sceneApi, streamSSE, v4Api } from '../api';
 import { DialogueTheaterModal } from './DialogueTheaterModal';
 import { DirectorBeatPlannerPanel } from './DirectorBeatPlannerPanel';
 import { DirectorReportModal } from './DirectorReportModal';
 import { NovelIdeEditor } from './NovelIdeEditor';
 import { ResizableThreeColumns } from './ResizableColumns';
+import { AiHistoryBar } from './ui/AiHistoryBar';
 import { ModalShell } from './ui/ModalShell';
 import { computeCharDiff, formatWebnovelProse } from '../utils/diff';
 import { toast as globalToast } from '../utils/toast';
 import type {
+  AiGenerationHistoryItem,
   BeatVariant,
   Chapter,
   ChapterScene,
@@ -156,6 +158,13 @@ export function WriterWorkbench({
   const [closingLoop, setClosingLoop] = useState(false);
   const [versions, setVersions] = useState<ChapterVersion[] | null>(null);
   const [directorReport, setDirectorReport] = useState<DirectorReport | null>(null);
+  const [directorReportHistory, setDirectorReportHistory] = useState<AiGenerationHistoryItem[]>([]);
+  const [activeDirectorRepHistId, setActiveDirectorRepHistId] = useState<number | null>(null);
+  const [closeLoopHistory, setCloseLoopHistory] = useState<AiGenerationHistoryItem[]>([]);
+  const [activeCloseLoopHistId, setActiveCloseLoopHistId] = useState<number | null>(null);
+  const [directorBeatsHistory, setDirectorBeatsHistory] = useState<AiGenerationHistoryItem[]>([]);
+  const [activeBeatsHistId, setActiveBeatsHistId] = useState<number | null>(null);
+  const historyReqSeqRef = useRef<number>(0);
   const [directorLoading, setDirectorLoading] = useState(false);
   const [directorBeats, setDirectorBeats] = useState<DirectorBeat[]>([]);
   const [directorHookGoal, setDirectorHookGoal] = useState('');
@@ -211,6 +220,54 @@ export function WriterWorkbench({
     } catch {}
     return 16;
   });
+  const [editorMaxWidth, setEditorMaxWidth] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem('moshu:editorMaxWidth');
+      if (saved !== null) {
+        const n = Number(saved);
+        if (!Number.isNaN(n) && (n === 0 || (n >= 520 && n <= 2400))) return n;
+      }
+    } catch {}
+    return 960;
+  });
+  const [bottomPanelHeight, setBottomPanelHeight] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('moshu:bottomPanelHeight'));
+      if (!Number.isNaN(saved) && saved >= 140 && saved <= 560) return saved;
+    } catch {}
+    return 240;
+  });
+
+  const handleChangeEditorMaxWidth = (next: number) => {
+    setEditorMaxWidth(next);
+    try {
+      localStorage.setItem('moshu:editorMaxWidth', String(next));
+    } catch {}
+  };
+
+  const startDragBottomPanelHeight = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = bottomPanelHeight;
+    let latest = startH;
+    document.body.style.cursor = 'row-resize';
+    document.body.style.userSelect = 'none';
+    const onMove = (ev: MouseEvent) => {
+      latest = Math.max(140, Math.min(Math.floor(window.innerHeight * 0.65), startH + (startY - ev.clientY)));
+      setBottomPanelHeight(latest);
+    };
+    const onUp = () => {
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      try {
+        localStorage.setItem('moshu:bottomPanelHeight', String(Math.round(latest)));
+      } catch {}
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
   const [savedSnapshot, setSavedSnapshot] = useState<{ title: string; outline: string; content: string }>({
     title: '',
     outline: '',
@@ -393,6 +450,16 @@ export function WriterWorkbench({
       setDeAiReport(null);
       setCloseLoopReport(null);
       setDirectorReport(null);
+      setDirectorBeats([]);
+      setDirectorHookGoal('');
+      setBeatTexts({});
+      setBeatScores({});
+      setBeatStyleMetrics({});
+      setSceneState(null);
+      setBeatSceneStates({});
+      setActiveBeatsHistId(null);
+      setActiveDirectorRepHistId(null);
+      setActiveCloseLoopHistId(null);
       setSelectionRange(null);
       if (project) {
         sceneApi.listScenes(project.id, chId).then(setScenes).catch(() => {});
@@ -424,6 +491,16 @@ export function WriterWorkbench({
     setDeAiReport(null);
     setCloseLoopReport(null);
     setDirectorReport(null);
+    setDirectorBeats([]);
+    setDirectorHookGoal('');
+    setBeatTexts({});
+    setBeatScores({});
+    setBeatStyleMetrics({});
+    setSceneState(null);
+    setBeatSceneStates({});
+    setActiveBeatsHistId(null);
+    setActiveDirectorRepHistId(null);
+    setActiveCloseLoopHistId(null);
     setSelectionRange(null);
     setScenes([]);
     showToast(`已新建第 ${nextNum} 章`);
@@ -475,6 +552,77 @@ export function WriterWorkbench({
     }
   }, [project?.id, activeChapterId]);
 
+  const loadChapterAiHistories = async (
+    pid: number | null,
+    cid: number | null,
+    hydrateBeats = false,
+    selectLatest?: 'director_report' | 'close_loop' | 'director_beats'
+  ) => {
+    const seq = ++historyReqSeqRef.current;
+    if (!pid || !cid) {
+      setDirectorReportHistory([]);
+      setCloseLoopHistory([]);
+      setDirectorBeatsHistory([]);
+      if (hydrateBeats) {
+        setDirectorBeats([]);
+        setDirectorHookGoal('');
+        setActiveBeatsHistId(null);
+      }
+      return;
+    }
+    try {
+      const [drRes, clRes, btRes] = await Promise.all([
+        aiHistoryApi.list({ kind: 'director_report', project_id: pid, chapter_id: cid, limit: 15 }).catch(() => ({ items: [] })),
+        aiHistoryApi.list({ kind: 'close_loop', project_id: pid, chapter_id: cid, limit: 15 }).catch(() => ({ items: [] })),
+        aiHistoryApi.list({ kind: 'director_beats', project_id: pid, chapter_id: cid, limit: 15 }).catch(() => ({ items: [] })),
+      ]);
+      if (historyReqSeqRef.current !== seq) return;
+      const drItems = drRes.items || [];
+      const clItems = clRes.items || [];
+      const btItems = btRes.items || [];
+      setDirectorReportHistory(drItems);
+      setCloseLoopHistory(clItems);
+      setDirectorBeatsHistory(btItems);
+      if (selectLatest === 'director_report' && drItems.length > 0) {
+        setActiveDirectorRepHistId(drItems[0].id);
+      }
+      if (selectLatest === 'close_loop' && clItems.length > 0) {
+        setActiveCloseLoopHistId(clItems[0].id);
+      }
+      if (selectLatest === 'director_beats' && btItems.length > 0) {
+        setActiveBeatsHistId(btItems[0].id);
+      }
+      if (hydrateBeats) {
+        if (btItems.length > 0) {
+          try {
+            const parsed = JSON.parse(btItems[0].content);
+            if (parsed && Array.isArray(parsed.beats) && parsed.beats.length > 0) {
+              setDirectorBeats(parsed.beats);
+              setDirectorHookGoal(String(parsed.chapter_hook_goal || ''));
+              setActiveBeatsHistId(btItems[0].id);
+            } else {
+              setDirectorBeats([]);
+              setDirectorHookGoal('');
+              setActiveBeatsHistId(null);
+            }
+          } catch {
+            setDirectorBeats([]);
+            setDirectorHookGoal('');
+            setActiveBeatsHistId(null);
+          }
+        } else {
+          setDirectorBeats([]);
+          setDirectorHookGoal('');
+          setActiveBeatsHistId(null);
+        }
+      }
+    } catch {}
+  };
+
+  useEffect(() => {
+    void loadChapterAiHistories(project?.id ?? null, activeChapterId ?? null, true);
+  }, [project?.id, activeChapterId]);
+
   const handleRunDirector = async () => {
     if (!draftText.trim() || draftText.trim().length < 50) {
       showToast('正文至少 50 字才可执行导演级多智能体精修');
@@ -489,6 +637,7 @@ export function WriterWorkbench({
         auto_patch: true,
       });
       setDirectorReport(rep);
+      void loadChapterAiHistories(project?.id ?? null, activeChapterId ?? null, false, 'director_report');
     } catch (err) {
       showToast(`导演精修失败：${(err as Error).message}`);
     } finally {
@@ -738,6 +887,7 @@ export function WriterWorkbench({
       setCloseLoopReport(report);
       setDeAiReport(null);
       api.listEntities(project.id).then(setProjectEntities).catch(() => {});
+      void loadChapterAiHistories(project.id, saved.id, false, 'close_loop');
       showToast('写后闭环审计完成！已自动更新剧情记忆与版本快照');
     } catch (err) {
       showToast(`闭环审计失败：${(err as Error).message}`);
@@ -785,6 +935,7 @@ export function WriterWorkbench({
       if (Array.isArray(res.triggered_entities)) {
         setTriggeredEntities(res.triggered_entities);
       }
+      void loadChapterAiHistories(project?.id ?? null, activeChapterId ?? null, false, 'director_beats');
       showToast(`已生成 ${res.beats.length} 拍认知隔离分镜，可展开微调后再精写`);
     } catch (err) {
       showToast(`分镜规划失败：${(err as Error).message}`);
@@ -1388,6 +1539,7 @@ export function WriterWorkbench({
               <button
                 type="button"
                 onClick={() => setLeftSearchMode('rag')}
+                data-tip={"外库参考检索\n从已导入的参考小说书库中搜动作、打斗、对话等高质感切片，勾选后加入右侧素材篮供 AI 借鉴节奏。"}
                 className={`rounded-md px-2 py-0.5 transition cursor-pointer ${
                   leftSearchMode === 'rag' ? 'bg-slate-100 text-slate-950 font-semibold' : 'text-slate-400 hover:text-slate-100'
                 }`}
@@ -1400,7 +1552,7 @@ export function WriterWorkbench({
                 className={`rounded-md px-2 py-0.5 transition cursor-pointer ${
                   leftSearchMode === 'self' ? 'bg-slate-100 text-slate-950 font-semibold' : 'text-slate-400 hover:text-slate-100'
                 }`}
-                title="Self-Book RAG：检索本书已写前文，呼应早章伏笔与细节"
+                data-tip={"本书前文检索 (Self-Book RAG)\n仅在本书当前章之前的已写正文中检索人名、道具、伏笔原文，防止写着写着忘设定。"}
               >
                 本书前文
               </button>
@@ -1412,6 +1564,7 @@ export function WriterWorkbench({
                   leftSearchMode === 'self' ? handleSearchSelfBook(chapterOutline) : handleSearchRag(chapterOutline)
                 }
                 disabled={!chapterOutline.trim() || (leftSearchMode === 'self' && !project)}
+                data-tip={"按当前章纲一键检索\n用上方「本章细纲」作为查询词，自动匹配最相关的参考切片或前文伏笔。"}
                 className="text-[11px] text-slate-400 hover:text-slate-100 disabled:opacity-35 transition cursor-pointer"
               >
                 按章纲
@@ -1425,6 +1578,7 @@ export function WriterWorkbench({
                     : handleSearchRag(draftText.slice(-300))
                 }
                 disabled={!draftText.trim() || (leftSearchMode === 'self' && !project)}
+                data-tip={"按正文末尾一键检索\n取当前草稿最后 300 字作为查询词，快速找衔接下一段可用的参考写法或前文细节。"}
                 className="text-[11px] text-slate-400 hover:text-slate-100 disabled:opacity-35 transition cursor-pointer"
               >
                 按末尾
@@ -1732,7 +1886,7 @@ export function WriterWorkbench({
               <button
                 type="button"
                 onClick={() => setTypographyOpen((v) => !v)}
-                title="字体与字号排版偏好"
+                data-tip={"稿纸版式设置\n调整正文字体、字号及稿纸编辑区宽度（也可直接拖动稿纸左右边缘调宽）。"}
                 className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-xs transition cursor-pointer ${
                   typographyOpen
                     ? 'border-slate-600 bg-slate-800 text-slate-100'
@@ -1743,9 +1897,9 @@ export function WriterWorkbench({
                 <span className="hidden md:inline">版式</span>
               </button>
               {typographyOpen && (
-                <div className="absolute right-0 mt-1.5 w-56 rounded-xl border border-slate-800 bg-slate-900 p-3 shadow-2xl z-30 space-y-3">
+                <div className="absolute right-0 mt-1.5 w-64 rounded-xl border border-slate-800 bg-slate-900 p-3 shadow-2xl z-30 space-y-3">
                   <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-semibold text-slate-300">稿纸字体与字号</span>
+                    <span className="text-[11px] font-semibold text-slate-300">稿纸字体、字号与栏宽</span>
                     <button
                       type="button"
                       onClick={() => setTypographyOpen(false)}
@@ -1806,6 +1960,49 @@ export function WriterWorkbench({
                       ))}
                     </div>
                   </div>
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="text-slate-500">稿纸正文宽度</span>
+                      <span className="text-slate-300 tabular-nums">
+                        {editorMaxWidth === 0 ? '铺满 100%' : `${editorMaxWidth}px`}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1">
+                      {(
+                        [
+                          [720, '紧凑'],
+                          [960, '舒适'],
+                          [1240, '宽屏'],
+                          [0, '铺满'],
+                        ] as const
+                      ).map(([w, label]) => (
+                        <button
+                          key={w}
+                          type="button"
+                          onClick={() => handleChangeEditorMaxWidth(w)}
+                          className={`rounded-lg border py-1 text-[11px] transition cursor-pointer ${
+                            editorMaxWidth === w
+                              ? 'border-slate-100 bg-slate-100 text-slate-950 font-semibold'
+                              : 'border-slate-800 bg-slate-950 text-slate-400 hover:text-slate-100'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      type="range"
+                      min={560}
+                      max={1600}
+                      step={40}
+                      value={editorMaxWidth === 0 ? 1600 : editorMaxWidth}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        handleChangeEditorMaxWidth(v >= 1600 ? 0 : v);
+                      }}
+                      className="w-full accent-slate-100 cursor-pointer"
+                    />
+                  </div>
                 </div>
               )}
             </div>
@@ -1814,7 +2011,7 @@ export function WriterWorkbench({
               type="button"
               onClick={() => setShowDialogueTheater(true)}
               className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-300 hover:border-slate-700 hover:text-slate-100 transition cursor-pointer"
-              title="小黑屋对话飙戏沙盒（按角色声纹卡与信息差多轮飙戏）"
+              data-tip={"小黑屋对话飙戏沙盒\n用法：选择 2~4 个角色并设定冲突与信息差，AI 按各角色口癖演练多轮对手戏，满意后一键插入正文。"}
             >
               <MessageSquareText className="w-3.5 h-3.5 opacity-80" />
               <span className="hidden lg:inline">飙戏</span>
@@ -1828,7 +2025,7 @@ export function WriterWorkbench({
                   ? 'border-slate-600 bg-slate-800 text-slate-100'
                   : 'border-slate-800 bg-slate-950 text-slate-300 hover:border-slate-700 hover:text-slate-100'
               }`}
-              title="光标处插入 / 节拍 (Ctrl+/)"
+              data-tip={"光标处插入节拍 (Ctrl+/)\n用法：把光标放在正文任意位置，输入一句话动作/冲突指令，回车即在光标处无缝插入 150~350 字片段。"}
             >
               <Slash className="w-3.5 h-3.5 opacity-80" />
               <span>节拍</span>
@@ -1838,7 +2035,7 @@ export function WriterWorkbench({
               <button
                 type="button"
                 onClick={handleDeAiCheck}
-                title={`已启用 ${activePoisonRules.length} 条市场读者毒点避坑红线（正文生成与审稿自动拦截，点击立即预检当前章节）：\n${activePoisonRules.map((r, i) => `${i + 1}. ${r}`).join('\n')}`}
+                data-tip={`市场读者毒点红线 (${activePoisonRules.length} 条)\n已注入世界观，生成与体检时自动避坑；点击立即扫描当前章节：\n${activePoisonRules.map((r, i) => `${i + 1}. ${r}`).join('\n')}`}
                 className="hidden xl:inline-flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-1.5 text-[11px] font-medium text-amber-400 hover:bg-amber-500/15 transition cursor-pointer"
               >
                 <ShieldCheck className="w-3.5 h-3.5" />
@@ -1849,7 +2046,7 @@ export function WriterWorkbench({
             <button
               type="button"
               onClick={handleDeAiCheck}
-              title="运行去 AI 味黑名单、违禁词与市场毒点红线体检"
+              data-tip={"本地零成本体检\n瞬间检测 AI 套壳词、心理直述、超长段、复读词、平台违禁词与毒点红线，并同步行内标错高亮。"}
               className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-300 hover:border-slate-700 hover:text-slate-100 transition cursor-pointer"
             >
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
@@ -1860,7 +2057,7 @@ export function WriterWorkbench({
               type="button"
               onClick={handleSaveChapter}
               disabled={saving}
-              title="保存章节并同步本地 Markdown (Ctrl+S)"
+              data-tip={"保存章节 (Ctrl+S)\n落盘至本地数据库并同步导出 Markdown；若开启「保存自动闭环」，还会后台更新摘要与记忆。"}
               className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs transition cursor-pointer ${
                 isDirty
                   ? 'border-slate-600 bg-slate-900 text-slate-100 font-medium hover:border-slate-500'
@@ -1875,7 +2072,7 @@ export function WriterWorkbench({
               type="button"
               onClick={handleCloseLoop}
               disabled={closingLoop}
-              title="保存并运行：去AI味体检 + 吃书一致性审计 + 自动更新记忆摘要与实体状态"
+              data-tip={"写后闭环审计（推荐每章写完点一次）\n自动完成：保存本章 + 去AI体检 + 吃书/战力一致性审计 + 提炼本章记忆摘要 + 自动更新世界书实体、人物关系与主角硬账本。"}
               className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-3 py-1.5 text-xs font-medium text-slate-950 hover:opacity-90 disabled:opacity-50 transition cursor-pointer"
             >
               {closingLoop ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
@@ -1887,7 +2084,7 @@ export function WriterWorkbench({
                 type="button"
                 onClick={() => setMoreToolsOpen((v) => !v)}
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950 px-2 py-1.5 text-xs text-slate-300 hover:border-slate-700 hover:text-slate-100 transition cursor-pointer"
-                title="更多写作工具"
+                data-tip={"更多写作工具\n包含原子场景拆解、导演多智能体审稿精修、一键排版、历史版本快照与风控开关。"}
               >
                 <MoreHorizontal className="w-3.5 h-3.5" />
                 <span className="hidden lg:inline">更多</span>
@@ -1903,6 +2100,7 @@ export function WriterWorkbench({
                       setShowScenes((v) => !v);
                       setMoreToolsOpen(false);
                     }}
+                    data-tip={"原子场景卡片\n把章纲拆成多个独立场景幕，支持逐幕生成后再一键拼合入主编辑器。"}
                     className="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800 cursor-pointer"
                   >
                     <span className="inline-flex items-center gap-2">
@@ -1918,6 +2116,7 @@ export function WriterWorkbench({
                       handleRunDirector();
                     }}
                     disabled={directorLoading}
+                    data-tip={"导演多智能体审稿精修\n并发派出逻辑官、三人试读读者团与声纹官审计本章，自动给出局部 Diff 精修补丁供你逐条采纳。"}
                     className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
                   >
                     {directorLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Bot className="w-3.5 h-3.5 text-slate-400" />}
@@ -1930,6 +2129,7 @@ export function WriterWorkbench({
                       showToast('已完成网文标准排版（段首缩进 + 空行清理）');
                       setMoreToolsOpen(false);
                     }}
+                    data-tip={"一键网文标准排版\n统一清洗多余空行并整理段落结构，支持 Ctrl+Z 撤销。"}
                     className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800 cursor-pointer"
                   >
                     <AlignLeft className="w-3.5 h-3.5 text-slate-400" />
@@ -1941,6 +2141,7 @@ export function WriterWorkbench({
                       setAutoSaveEnabled((v) => !v);
                       setMoreToolsOpen(false);
                     }}
+                    data-tip={"静默自动保存\n开启后停笔数秒自动保存至本地数据库，防止意外关闭丢稿。"}
                     className="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800 cursor-pointer"
                   >
                     <span className="inline-flex items-center gap-2">
@@ -1957,6 +2158,7 @@ export function WriterWorkbench({
                       setComplianceEnabled((v) => !v);
                       setMoreToolsOpen(false);
                     }}
+                    data-tip={"平台敏感词与毒点风控\n开启后体检与闭环审计将附带起点/番茄违禁词与读者避坑红线扫描。"}
                     className="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800 cursor-pointer"
                   >
                     <span className="inline-flex items-center gap-2">
@@ -1975,10 +2177,45 @@ export function WriterWorkbench({
                         const list = await api.listChapterVersions(project.id, activeChapterId);
                         setVersions(list);
                       }}
+                      data-tip={"历史版本快照\n查看本章历次保存、AI 精修或云同步冲突前自动备份的历史版本，支持随时一键回滚。"}
                       className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800 cursor-pointer"
                     >
                       <History className="w-3.5 h-3.5 text-slate-400" />
                       历史版本快照
+                    </button>
+                  )}
+                  {directorReportHistory.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreToolsOpen(false);
+                        try {
+                          setActiveDirectorRepHistId(directorReportHistory[0].id);
+                          setDirectorReport(JSON.parse(directorReportHistory[0].content) as DirectorReport);
+                        } catch {}
+                      }}
+                      data-tip="打开本章已存档的历次导演多智能体审稿报告"
+                      className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800 cursor-pointer"
+                    >
+                      <Bot className="w-3.5 h-3.5 text-slate-400" />
+                      审稿历史 ({directorReportHistory.length})
+                    </button>
+                  )}
+                  {closeLoopHistory.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreToolsOpen(false);
+                        try {
+                          setActiveCloseLoopHistId(closeLoopHistory[0].id);
+                          setCloseLoopReport(JSON.parse(closeLoopHistory[0].content) as CloseLoopReport);
+                        } catch {}
+                      }}
+                      data-tip="查看本章已存档的历次写后闭环审计报告"
+                      className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800 cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5 text-slate-400" />
+                      闭环历史 ({closeLoopHistory.length})
                     </button>
                   )}
                 </div>
@@ -1993,7 +2230,7 @@ export function WriterWorkbench({
                   ? 'border-slate-100 bg-slate-100 text-slate-950 font-medium'
                   : 'border-slate-800 bg-slate-950 text-slate-300 hover:border-slate-700 hover:text-slate-100'
               }`}
-              title="开启/关闭 禅模式 (Alt+Z)"
+              data-tip={"专注禅模式 (Alt+Z)\n隐藏左右辅助栏进入沉浸式码字界面，按 Esc 或 Alt+Z 随时退出。"}
             >
               {zenMode ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
               <span className="hidden sm:inline">{zenMode ? '退出禅模式' : '禅模式'}</span>
@@ -2137,18 +2374,19 @@ export function WriterWorkbench({
             <div className="flex flex-wrap items-center gap-1.5">
               {(
                 [
-                  ['expand_detail', '扩写物理细节'],
-                  ['add_reaction', '加配角反应'],
-                  ['shorten_pace', '缩短提速'],
-                  ['rewrite_variants', '生成双版对比'],
-                  ['check_conflict', '查设定冲突'],
+                  ['expand_detail', '扩写物理细节', '把抽象概括扩写为具体动作、感官、呼吸与物件反馈，提升画面感。'],
+                  ['add_reaction', '加配角反应', '在选中段落后补充旁观者/对手的错愕、误判与微动作反应链，放大爽点。'],
+                  ['shorten_pace', '缩短提速', '删去冗余铺垫与水分，压缩为更紧凑利落的短句快节奏表达。'],
+                  ['rewrite_variants', '生成双版对比', '同时输出两种不同风格改写版本，弹窗并排 Diff 对比后择优替换。'],
+                  ['check_conflict', '查设定冲突', '对照本书世界观、人物卡与硬账本，排查选中片段是否存在吃书或 OOC。'],
                 ] as const
-              ).map(([act, label]) => (
+              ).map(([act, label, tip]) => (
                 <button
                   key={act}
                   type="button"
                   onClick={() => handleInlineAction(act)}
                   disabled={inlineLoading}
+                  data-tip={tip}
                   className="rounded-md bg-slate-950 border border-slate-800 px-2.5 py-1 text-[11px] text-slate-200 hover:border-slate-600 hover:text-slate-100 transition disabled:opacity-50 cursor-pointer"
                 >
                   {inlineLoading ? '处理中...' : label}
@@ -2207,6 +2445,8 @@ export function WriterWorkbench({
           styleScene={styleScene}
           editorFont={editorFont}
           editorFontSize={editorFontSize}
+          editorMaxWidth={editorMaxWidth}
+          onChangeEditorMaxWidth={handleChangeEditorMaxWidth}
           generating={generating}
           entities={projectEntities}
           deAiReport={deAiReport}
@@ -2306,7 +2546,15 @@ export function WriterWorkbench({
 
         {/* De-AI Report Panel */}
         {deAiReport && (
-          <div className="max-h-56 overflow-y-auto border-t border-slate-800 bg-slate-900/90 p-4 space-y-2.5">
+          <div style={{ height: bottomPanelHeight }} className="border-t border-slate-800 bg-slate-900/90 flex flex-col shrink-0">
+            <div
+              onMouseDown={startDragBottomPanelHeight}
+              data-tip="上下拖拽调整体检报告面板高度"
+              className="h-2 w-full cursor-row-resize flex items-center justify-center group shrink-0 border-b border-slate-800/50"
+            >
+              <div className="w-10 h-0.5 rounded-full bg-slate-700 group-hover:bg-slate-400 transition" />
+            </div>
+            <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-3">
                 <span className="text-xs font-semibold text-slate-100">
@@ -2391,19 +2639,60 @@ export function WriterWorkbench({
                 ))}
               </div>
             )}
+            </div>
           </div>
         )}
 
         {/* Closed-Loop Audit Panel */}
         {closeLoopReport && (
-          <div className="max-h-64 overflow-y-auto border-t border-emerald-500/40 bg-slate-900/95 p-4 space-y-3">
-            <div className="flex items-center justify-between">
+          <div style={{ height: bottomPanelHeight }} className="border-t border-emerald-500/40 bg-slate-900/95 flex flex-col shrink-0">
+            <div
+              onMouseDown={startDragBottomPanelHeight}
+              data-tip="上下拖拽调整闭环审计面板高度"
+              className="h-2 w-full cursor-row-resize flex items-center justify-center group shrink-0 border-b border-slate-800/50"
+            >
+              <div className="w-10 h-0.5 rounded-full bg-slate-700 group-hover:bg-slate-400 transition" />
+            </div>
+            <div className="flex-1 overflow-y-auto p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-semibold text-emerald-400">
                 写后闭环审计报告（去AI得分：{closeLoopReport.de_ai_report.score} 分）
               </span>
-              <button onClick={() => setCloseLoopReport(null)} className="text-xs text-slate-400 hover:text-slate-100 cursor-pointer">
-                关闭
-              </button>
+              <div className="flex items-center gap-2">
+                {closeLoopHistory.length > 0 && (
+                  <AiHistoryBar
+                    compact
+                    label="历史"
+                    items={closeLoopHistory}
+                    activeId={activeCloseLoopHistId}
+                    onSelect={(item) => {
+                      try {
+                        setActiveCloseLoopHistId(item.id);
+                        setCloseLoopReport(JSON.parse(item.content) as CloseLoopReport);
+                      } catch {}
+                    }}
+                    onDelete={async (item) => {
+                      try {
+                        await aiHistoryApi.remove(item.id);
+                        const next = closeLoopHistory.filter((x) => x.id !== item.id);
+                        setCloseLoopHistory(next);
+                        if (activeCloseLoopHistId === item.id) {
+                          if (next.length > 0) {
+                            setActiveCloseLoopHistId(next[0].id);
+                            setCloseLoopReport(JSON.parse(next[0].content) as CloseLoopReport);
+                          } else {
+                            setActiveCloseLoopHistId(null);
+                            setCloseLoopReport(null);
+                          }
+                        }
+                      } catch {}
+                    }}
+                  />
+                )}
+                <button onClick={() => setCloseLoopReport(null)} className="text-xs text-slate-400 hover:text-slate-100 cursor-pointer">
+                  收起
+                </button>
+              </div>
             </div>
             <div className="rounded-lg bg-slate-950/70 border border-slate-800 p-2.5 text-xs text-slate-300">
               <span className="text-sky-400 font-semibold">已存本章记忆卡：</span>
@@ -2478,6 +2767,7 @@ export function WriterWorkbench({
                 </div>
               </div>
             )}
+            </div>
           </div>
         )}
       </div>
@@ -2587,6 +2877,7 @@ export function WriterWorkbench({
               <select
                 value={platformStyle}
                 onChange={(e) => setPlatformStyle(e.target.value as PlatformStyle)}
+                data-tip={"平台流派基调\n决定 AI 的段落长度上限、冲突节奏与钩子风格（如番茄强制极短段快节奏，起点偏铺垫与草蛇灰线）。"}
                 className="w-full rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200"
               >
                 <option value="qidian_classic">起点经典慢热（世界观扎实·伏笔逻辑）</option>
@@ -2602,18 +2893,43 @@ export function WriterWorkbench({
               <div className="grid grid-cols-2 gap-1.5">
                 {(
                   [
-                    ['director_craft', '导演分拍精写'],
-                    ['expand_outline', '按章纲扩写'],
-                    ['continue', '接续草稿'],
-                    ['imitate_style', '仿写桥段'],
-                    ['beat_sheet', '先出节拍骨架'],
-                    ['partial_rewrite', '局部选中改写'],
+                    [
+                      'director_craft',
+                      '导演分拍精写',
+                      '工业化两段精写（最推荐写高潮章）\n先由 T1 拆成 4~6 个脱敏分镜拍，再由 T2 在信息隔离下逐拍精写并自动去AI。\n用法：填好章纲，点底部「先规划分镜」审核微调，或直接「一键精写」。',
+                    ],
+                    [
+                      'expand_outline',
+                      '按章纲扩写',
+                      '标准一气呵成扩写\n直接根据左侧「本章细纲」与设定一次流式写出整章正文，速度最快、成本最低。\n用法：在左侧写好本章细纲后点「开始流式生成」。',
+                    ],
+                    [
+                      'continue',
+                      '接续草稿',
+                      '顺着当前正文末尾无缝续写\n紧接你已写出的最后一段往下推剧情，不重复前文。\n用法：手写开篇或卡文时直接点「开始流式生成」。',
+                    ],
+                    [
+                      'imitate_style',
+                      '仿写桥段',
+                      '深度借鉴参考片段节奏与结构\n把参考素材篮中切片的句长、动作密度与情绪节奏套用到本书人物中（绝不抄原著人名）。\n用法：先在左侧搜参考片段加入素材篮再生成。',
+                    ],
+                    [
+                      'beat_sheet',
+                      '先出节拍骨架',
+                      '只出细纲不写正文\n先生成 6~9 拍干净的动作与冲突节拍表，确认剧情走向满意后再切回「按章纲扩写」。\n用法：选此模式生成后，细纲会自动填入左侧章纲框。',
+                    ],
+                    [
+                      'partial_rewrite',
+                      '局部选中改写',
+                      '只重写划选中的段落\n保留其余正文不动，仅按补充指令重写或扩写你选中的文字。\n用法：先在中间稿纸鼠标划选一段文字，再点「开始流式生成」。',
+                    ],
                   ] as const
-                ).map(([k, label]) => (
+                ).map(([k, label, tip]) => (
                   <button
                     key={k}
                     type="button"
                     onClick={() => setMode(k)}
+                    data-tip={tip}
                     className={`rounded-lg border py-1.5 px-2 text-xs transition cursor-pointer ${
                       mode === k
                         ? 'border-slate-100 bg-slate-100 text-slate-950 font-semibold'
@@ -2671,16 +2987,52 @@ export function WriterWorkbench({
             </div>
             <div className="grid grid-cols-2 gap-1.5">
               {[
-                { label: '动态世界书', checked: includeLorebook, toggle: () => setIncludeLorebook((v) => !v) },
-                { label: '前 3 章记忆', checked: includePrevMemory, toggle: () => setIncludePrevMemory((v) => !v) },
-                { label: '文风指纹', checked: includeStyleFingerprint, toggle: () => setIncludeStyleFingerprint((v) => !v) },
-                { label: '世界观设定', checked: includeWorldBible, toggle: () => setIncludeWorldBible((v) => !v) },
-                { label: '人物卡口癖', checked: includeCharacters, toggle: () => setIncludeCharacters((v) => !v) },
-                { label: '追加至末尾', checked: appendMode, toggle: () => setAppendMode((v) => !v) },
-                { label: '保存自动闭环', checked: autoCloseLoop, toggle: () => setAutoCloseLoop((v) => !v) },
+                {
+                  label: '动态世界书',
+                  checked: includeLorebook,
+                  tip: '动态世界书（L4 图谱与硬账本）\n按当前章号与正文关键词，自动注入出场角色状态、势力关系与主角资产底牌，防止吃书或提前剧透未出场设定。',
+                  toggle: () => setIncludeLorebook((v) => !v),
+                },
+                {
+                  label: '前 3 章记忆',
+                  checked: includePrevMemory,
+                  tip: '前文连续记忆（L1 + L2 + 自书召回）\n自动注入近 3 章摘要、上一章结尾 800 字、卷级总记忆及更早章节的关键伏笔原文，保证剧情无缝衔接。',
+                  toggle: () => setIncludePrevMemory((v) => !v),
+                },
+                {
+                  label: '文风指纹',
+                  checked: includeStyleFingerprint,
+                  tip: '专属文风指纹\n注入在「项目资产库 → 文风指纹」提取的句长节奏、个人禁忌与场景写法规则；开启后下方可指定具体场景。',
+                  toggle: () => setIncludeStyleFingerprint((v) => !v),
+                },
+                {
+                  label: '世界观设定',
+                  checked: includeWorldBible,
+                  tip: '世界观核心设定\n自动注入金手指规则、力量刻度尺与市场毒点避坑红线，并按当前章节智能匹配关联设定片段。',
+                  toggle: () => setIncludeWorldBible((v) => !v),
+                },
+                {
+                  label: '人物卡口癖',
+                  checked: includeCharacters,
+                  tip: '人物卡与声纹口癖\n注入核心人物设定、称呼规则与标志性口癖，防止群像对话千人一面或人物 OOC。',
+                  toggle: () => setIncludeCharacters((v) => !v),
+                },
+                {
+                  label: '追加至末尾',
+                  checked: appendMode,
+                  tip: '追加至正文末尾\n开启：新生成内容接在现有正文后面（适合续写/分拍）；\n关闭：直接覆盖替换当前整章草稿（可 Ctrl+Z 撤销）。',
+                  toggle: () => setAppendMode((v) => !v),
+                },
+                {
+                  label: '保存自动闭环',
+                  checked: autoCloseLoop,
+                  tip: '保存时自动执行写后闭环\n开启后每次点击「保存」或 Ctrl+S，后台自动提炼本章摘要并同步更新实体状态与主角账本（会额外调用一次快速模型）。',
+                  toggle: () => setAutoCloseLoop((v) => !v),
+                },
                 {
                   label: '拍间去AI闸门',
                   checked: autoDeAiGate,
+                  tip: '生成后自动去AI微手术闸门\n每拍或整章生成结束瞬间先做零成本体检，若命中 AI 套壳词/心理直述/升华尾巴，自动做局部微手术替换，分数只升不降。',
                   toggle: () =>
                     setAutoDeAiGate((v) => {
                       const next = !v;
@@ -2695,6 +3047,7 @@ export function WriterWorkbench({
                   key={item.label}
                   type="button"
                   onClick={item.toggle}
+                  data-tip={item.tip}
                   className={`flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-[11px] transition cursor-pointer ${
                     item.checked
                       ? 'border-slate-700 bg-slate-900 text-slate-100 font-medium'
@@ -2715,6 +3068,7 @@ export function WriterWorkbench({
               <select
                 value={styleScene}
                 onChange={(e) => setStyleScene(e.target.value)}
+                data-tip={"文风场景路由\n选择本次写作所属场景（战斗/对话/打脸/悬疑等），自动匹配对应分场景文风指纹与采样参数；默认「自动匹配」会按章纲关键词识别。"}
                 className="w-full rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-[11px] text-slate-300"
               >
                 <option value="auto">文风场景：自动匹配（按章纲/片段）</option>
@@ -2763,6 +3117,33 @@ export function WriterWorkbench({
             <div className="rounded-lg bg-slate-950 border border-slate-800 p-2.5 text-[11px] text-slate-300">
               <span className="text-slate-500">已激活词条：</span>
               {triggeredEntities.join('、')}
+            </div>
+          )}
+
+          {directorBeatsHistory.length > 0 && (
+            <div className="rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-1.5">
+              <AiHistoryBar
+                compact
+                label="分镜历史"
+                items={directorBeatsHistory}
+                activeId={activeBeatsHistId}
+                onSelect={(item) => {
+                  try {
+                    const parsed = JSON.parse(item.content);
+                    if (parsed && Array.isArray(parsed.beats)) {
+                      setActiveBeatsHistId(item.id);
+                      setDirectorBeats(parsed.beats);
+                      setDirectorHookGoal(String(parsed.chapter_hook_goal || ''));
+                    }
+                  } catch {}
+                }}
+                onDelete={async (item) => {
+                  try {
+                    await aiHistoryApi.remove(item.id);
+                    setDirectorBeatsHistory((prev) => prev.filter((x) => x.id !== item.id));
+                  } catch {}
+                }}
+              />
             </div>
           )}
 
@@ -2824,6 +3205,7 @@ export function WriterWorkbench({
                 type="button"
                 disabled={planningBeats || rerollingBeatIdx !== null}
                 onClick={handlePlanDirectorBeats}
+                data-tip={"先规划分镜（推荐第一步）\n由 T1 架构模型先拆出可编辑的 4~6 拍分镜计划（含认知盲区与止步线），你改满意后再点右侧「按分镜开写」。"}
                 className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950 px-3 py-2.5 text-xs font-medium text-slate-200 hover:border-slate-700 hover:text-slate-100 disabled:opacity-50 transition cursor-pointer"
               >
                 {planningBeats ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Film className="w-3.5 h-3.5" />}
@@ -2833,6 +3215,11 @@ export function WriterWorkbench({
                 type="button"
                 disabled={planningBeats || rerollingBeatIdx !== null}
                 onClick={() => handleGenerate(directorBeats.length > 0)}
+                data-tip={
+                  directorBeats.length > 0
+                    ? '按上方已确认的分镜逐拍流式生成正文（快捷键 Ctrl+Enter）。'
+                    : '自动完成「T1 分镜规划 → T2 逐拍精写 → 拍间去AI闸门」全流程（快捷键 Ctrl+Enter）。'
+                }
                 className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-100 px-3 py-2.5 text-xs font-semibold text-slate-950 hover:opacity-90 disabled:opacity-50 transition cursor-pointer"
               >
                 <Sparkles className="w-3.5 h-3.5" />
@@ -2917,6 +3304,30 @@ export function WriterWorkbench({
         <DirectorReportModal
           report={directorReport}
           draftText={draftText}
+          historyItems={directorReportHistory}
+          activeHistoryId={activeDirectorRepHistId}
+          onSelectHistory={(item) => {
+            try {
+              setActiveDirectorRepHistId(item.id);
+              setDirectorReport(JSON.parse(item.content) as DirectorReport);
+            } catch {}
+          }}
+          onDeleteHistory={async (item) => {
+            try {
+              await aiHistoryApi.remove(item.id);
+              const next = directorReportHistory.filter((x) => x.id !== item.id);
+              setDirectorReportHistory(next);
+              if (activeDirectorRepHistId === item.id) {
+                if (next.length > 0) {
+                  setActiveDirectorRepHistId(next[0].id);
+                  setDirectorReport(JSON.parse(next[0].content) as DirectorReport);
+                } else {
+                  setActiveDirectorRepHistId(null);
+                  setDirectorReport(null);
+                }
+              }
+            } catch {}
+          }}
           onApplyFullText={(text, toastMsg) => {
             setDraftText(text);
             setDirectorReport(null);

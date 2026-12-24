@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Loader2, MessageSquareText, Sparkles } from 'lucide-react';
-import { v4Api } from '../api';
+import { aiHistoryApi, v4Api } from '../api';
+import { AiHistoryBar } from './ui/AiHistoryBar';
 import { ModalShell } from './ui/ModalShell';
-import type { LorebookEntity } from '../types';
+import type { AiGenerationHistoryItem, LorebookEntity } from '../types';
 
 interface Props {
   projectId: number | null;
@@ -30,6 +31,60 @@ export function DialogueTheaterModal({
   const [resultText, setResultText] = useState('');
   const [score, setScore] = useState<number | null>(null);
   const [errMsg, setErrMsg] = useState('');
+  const [historyItems, setHistoryItems] = useState<AiGenerationHistoryItem[]>([]);
+  const [activeHistoryId, setActiveHistoryId] = useState<number | null>(null);
+
+  const applyHistoryItem = (item: AiGenerationHistoryItem) => {
+    setActiveHistoryId(item.id);
+    try {
+      const parsed = JSON.parse(item.content);
+      if (parsed && typeof parsed === 'object') {
+        setResultText(String(parsed.dialogue_text || ''));
+        setScore(typeof parsed.de_ai_score === 'number' ? parsed.de_ai_score : null);
+        if (Array.isArray(parsed.characters) && parsed.characters.length >= 2) {
+          setSelectedChars(parsed.characters.map((x: unknown) => String(x)));
+        }
+        if (typeof parsed.conflict_setup === 'string' && parsed.conflict_setup) {
+          setConflictSetup(parsed.conflict_setup);
+        }
+        if (typeof parsed.hidden_info_gap === 'string') {
+          setHiddenInfoGap(parsed.hidden_info_gap);
+        }
+        if (typeof parsed.tone === 'string' && parsed.tone) setTone(parsed.tone);
+        if (typeof parsed.turns === 'number') setTurns(parsed.turns);
+        return;
+      }
+    } catch {
+      // plain text fallback
+    }
+    setResultText(item.content || '');
+  };
+
+  const loadHistory = useCallback(
+    async (autoHydrate = false, selectLatestIdOnly = false) => {
+      try {
+        const res = await aiHistoryApi.list({
+          kind: 'dialogue_theater',
+          project_id: projectId ?? 0,
+          limit: 20,
+        });
+        const items = res.items || [];
+        setHistoryItems(items);
+        if (autoHydrate && items.length > 0) {
+          applyHistoryItem(items[0]);
+        } else if (selectLatestIdOnly && items.length > 0) {
+          setActiveHistoryId(items[0].id);
+        }
+      } catch {
+        // non-fatal
+      }
+    },
+    [projectId]
+  );
+
+  useEffect(() => {
+    void loadHistory(true);
+  }, [loadHistory]);
 
   const toggleChar = (name: string) => {
     setSelectedChars((prev) =>
@@ -67,6 +122,7 @@ export function DialogueTheaterModal({
       });
       setResultText(res.dialogue_text);
       setScore(res.de_ai_score);
+      void loadHistory(false, true);
     } catch (e) {
       setErrMsg((e as Error).message);
     } finally {
@@ -88,6 +144,33 @@ export function DialogueTheaterModal({
       subtitle="拉 2~4 个角色进场飙戏，自动注入结构化角色声纹卡与信息差，一键插入正文光标处"
       bodyClassName="flex-1 overflow-y-auto p-5 space-y-4 text-xs"
     >
+      {historyItems.length > 0 && (
+        <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 flex items-center justify-between gap-2">
+          <AiHistoryBar
+            items={historyItems}
+            activeId={activeHistoryId}
+            label="飙戏历史"
+            onSelect={applyHistoryItem}
+            onDelete={async (item) => {
+              try {
+                await aiHistoryApi.remove(item.id);
+                const next = historyItems.filter((x) => x.id !== item.id);
+                setHistoryItems(next);
+                if (activeHistoryId === item.id) {
+                  if (next.length > 0) applyHistoryItem(next[0]);
+                  else {
+                    setActiveHistoryId(null);
+                    setResultText('');
+                    setScore(null);
+                  }
+                }
+              } catch {
+                // ignore
+              }
+            }}
+          />
+        </div>
+      )}
       <div className="space-y-2">
         <div className="font-semibold text-slate-200">1. 选择参演角色（2~4 人）：</div>
         <div className="flex flex-wrap gap-1.5">

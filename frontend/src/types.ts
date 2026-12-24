@@ -1688,3 +1688,19 @@ export interface UnreadLogAlerts {
   latest_id: number;
 }
 
+export interface AiGenerationHistoryItem {
+  id: number;
+  record_uid: string;
+  project_id: number;
+  project_title: string;
+  chapter_id: number;
+  chapter_num: number;
+  kind: string;
+  title: string;
+  content: string;
+  meta_json: string;
+  meta?: Record<string, unknown>;
+  created_at: string;
+}
+
+

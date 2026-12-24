@@ -285,6 +285,24 @@ class LocalDbService {
     batch.execute(
       'CREATE INDEX IF NOT EXISTS idx_sync_tombstones_deleted ON sync_tombstones(deleted_at DESC)',
     );
+    batch.execute('''
+      CREATE TABLE IF NOT EXISTS ai_generation_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        record_uid TEXT UNIQUE NOT NULL,
+        project_id INTEGER DEFAULT 0,
+        project_title TEXT DEFAULT '',
+        chapter_id INTEGER DEFAULT 0,
+        chapter_num INTEGER DEFAULT 0,
+        kind TEXT NOT NULL,
+        title TEXT DEFAULT '',
+        content TEXT NOT NULL,
+        meta_json TEXT DEFAULT '{}',
+        created_at TEXT NOT NULL
+      )
+    ''');
+    batch.execute(
+      'CREATE INDEX IF NOT EXISTS idx_ai_gen_hist_lookup ON ai_generation_history(kind, project_id, chapter_id, id DESC)',
+    );
     await batch.commit(noResult: true);
     for (final ddl in const [
       "ALTER TABLE book_deconstruct_reports ADD COLUMN cover_url TEXT DEFAULT ''",
@@ -580,6 +598,16 @@ class LocalDbService {
           for (final r in rows) {
             if (isSyncTsNewerOrEqual(delTs, r['updated_at'])) {
               await database.delete('competitor_watchlist', where: 'id = ?', whereArgs: [r['id']]);
+              deleted++;
+            }
+          }
+        } catch (_) {}
+      } else if (et == 'ai_history') {
+        try {
+          final rows = await database.query('ai_generation_history', columns: ['id', 'created_at'], where: 'record_uid = ?', whereArgs: [ek]);
+          for (final r in rows) {
+            if (isSyncTsNewerOrEqual(delTs, r['created_at'])) {
+              await database.delete('ai_generation_history', where: 'id = ?', whereArgs: [r['id']]);
               deleted++;
             }
           }
@@ -1134,6 +1162,7 @@ class LocalDbService {
         ragEntries.add(await exportRagBookJson(b.id!));
       }
     }
+    final aiHistory = await listAiHistory(limit: 500);
 
     return {
       'app': 'moshu_writer_full_data',
@@ -1141,6 +1170,7 @@ class LocalDbService {
       'exported_at': DateTime.now().toIso8601String(),
       'projects': projectEntries,
       'rag_books': ragEntries,
+      'ai_generation_history': aiHistory,
     };
   }
 
@@ -1308,12 +1338,24 @@ class LocalDbService {
       }
     }
 
+    int aiHistoryCount = 0;
+    if (bundle['ai_generation_history'] is List && (bundle['ai_generation_history'] as List).isNotEmpty) {
+      final rawAiHist = bundle['ai_generation_history'] as List;
+      aiHistoryCount = await upsertAiHistoryFromCloud(rawAiHist, tombMap: const {});
+      for (final rawAh in rawAiHist) {
+        if (rawAh is! Map) continue;
+        final ruid = (rawAh['record_uid'] ?? '').toString().trim();
+        if (ruid.isNotEmpty) await clearSyncTombstone('ai_history', ruid);
+      }
+    }
+
     return {
       'projects_count': projectsCount,
       'chapters_count': chaptersCount,
       'rag_books_count': ragBooksCount,
       'book_reports_count': reportsCount,
       'wind_reports_count': windCount,
+      'ai_history_count': aiHistoryCount,
     };
   }
 
@@ -1336,6 +1378,29 @@ class LocalDbService {
     }
   }
 
+  /// Protect completed / deeper deconstruction reports from being regressed by older or shallower copies.
+  static bool shouldReplaceBookReport({
+    required Object? inStatus,
+    required Object? inChapters,
+    required Object? inUpdated,
+    required Object? inReportJson,
+    required Object? exStatus,
+    required Object? exChapters,
+    required Object? exUpdated,
+    required Object? exReportJson,
+  }) {
+    final inSt = (inStatus ?? 'done').toString().trim().toLowerCase();
+    final exSt = (exStatus ?? 'done').toString().trim().toLowerCase();
+    final inDone = inSt == 'done' && (inReportJson ?? '').toString().trim().isNotEmpty;
+    final exDone = exSt == 'done' && (exReportJson ?? '').toString().trim().isNotEmpty;
+    if (exDone && !inDone) return false;
+    if (inDone && !exDone) return true;
+    final inCh = inChapters is num ? inChapters.toInt() : (int.tryParse('${inChapters ?? 0}') ?? 0);
+    final exCh = exChapters is num ? exChapters.toInt() : (int.tryParse('${exChapters ?? 0}') ?? 0);
+    if (inCh != exCh) return inCh > exCh;
+    return isSyncTsNewerOrEqual(inUpdated, exUpdated);
+  }
+
   Future<int> upsertBookReportsFromCloud(List rawReports) async {
     final database = await db;
     await _ensureDiscoveryTablesOnce(database);
@@ -1353,29 +1418,78 @@ class LocalDbService {
       final tagsJson = rawTags is List ? jsonEncode(rawTags) : (rawTags ?? '[]').toString();
       final reportJsonRaw = raw['report_json'];
       final reportJson = reportJsonRaw is Map ? jsonEncode(reportJsonRaw) : (reportJsonRaw ?? '').toString();
+      final inChapters = (raw['chapters_analyzed'] as num?)?.toInt() ?? 0;
+      final inStatus = (raw['status'] ?? 'done').toString();
+      final inUpdated = (raw['updated_at'] ?? now).toString();
 
-      await database.insert(
+      final existingRows = await database.query(
         'book_deconstruct_reports',
-        {
-          'book_key': bookKey,
-          'platform': platform,
-          'book_id': bookId,
-          'book_url': (raw['book_url'] ?? '').toString(),
-          'title': title,
-          'author': (raw['author'] ?? '').toString(),
-          'category': (raw['category'] ?? '').toString(),
-          'cover_url': (raw['cover_url'] ?? '').toString(),
-          'synopsis': (raw['synopsis'] ?? '').toString(),
-          'stats_text': (raw['stats_text'] ?? '').toString(),
-          'tags_json': tagsJson,
-          'chapters_analyzed': (raw['chapters_analyzed'] as num?)?.toInt() ?? 0,
-          'source_mode': (raw['source_mode'] ?? '').toString(),
-          'report_json': reportJson,
-          'status': (raw['status'] ?? 'done').toString(),
-          'updated_at': (raw['updated_at'] ?? now).toString(),
-        },
-        conflictAlgorithm: ConflictAlgorithm.replace,
+        columns: ['id', 'status', 'chapters_analyzed', 'updated_at', 'report_json'],
+        where: 'book_key = ?',
+        whereArgs: [bookKey],
+        limit: 1,
       );
+      if (existingRows.isNotEmpty) {
+        final ex = existingRows.first;
+        if (!shouldReplaceBookReport(
+          inStatus: inStatus,
+          inChapters: inChapters,
+          inUpdated: inUpdated,
+          inReportJson: reportJson,
+          exStatus: ex['status'],
+          exChapters: ex['chapters_analyzed'],
+          exUpdated: ex['updated_at'],
+          exReportJson: ex['report_json'],
+        )) {
+          continue;
+        }
+        await database.update(
+          'book_deconstruct_reports',
+          {
+            'platform': platform,
+            'book_id': bookId,
+            'book_url': (raw['book_url'] ?? '').toString(),
+            'title': title,
+            'author': (raw['author'] ?? '').toString(),
+            'category': (raw['category'] ?? '').toString(),
+            'cover_url': (raw['cover_url'] ?? '').toString(),
+            'synopsis': (raw['synopsis'] ?? '').toString(),
+            'stats_text': (raw['stats_text'] ?? '').toString(),
+            'tags_json': tagsJson,
+            'chapters_analyzed': inChapters,
+            'source_mode': (raw['source_mode'] ?? '').toString(),
+            'report_json': reportJson,
+            'status': inStatus,
+            'updated_at': inUpdated,
+          },
+          where: 'id = ?',
+          whereArgs: [ex['id']],
+        );
+      } else {
+        await database.insert(
+          'book_deconstruct_reports',
+          {
+            'book_key': bookKey,
+            'platform': platform,
+            'book_id': bookId,
+            'book_url': (raw['book_url'] ?? '').toString(),
+            'title': title,
+            'author': (raw['author'] ?? '').toString(),
+            'category': (raw['category'] ?? '').toString(),
+            'cover_url': (raw['cover_url'] ?? '').toString(),
+            'synopsis': (raw['synopsis'] ?? '').toString(),
+            'stats_text': (raw['stats_text'] ?? '').toString(),
+            'tags_json': tagsJson,
+            'chapters_analyzed': inChapters,
+            'source_mode': (raw['source_mode'] ?? '').toString(),
+            'report_json': reportJson,
+            'status': inStatus,
+            'updated_at': inUpdated,
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      await clearSyncTombstone('book_report', bookKey);
       count++;
     }
     return count;
@@ -1478,12 +1592,20 @@ class LocalDbService {
       if (existing.isEmpty) {
         await database.insert('trend_wind_reports', data);
       } else {
+        if (!isSyncTsNewerOrEqual(data['updated_at'], existing.first['updated_at'] ?? existing.first['created_at'])) {
+          continue;
+        }
         await database.update(
           'trend_wind_reports',
           data,
           where: 'id = ?',
           whereArgs: [existing.first['id']],
         );
+      }
+      await clearSyncTombstone('wind_report', title);
+      final cAt = (data['created_at'] ?? '').toString().trim();
+      if (cAt.isNotEmpty) {
+        await clearSyncTombstone('wind_report', '$title||$cAt');
       }
       count++;
     }
@@ -1576,10 +1698,14 @@ class LocalDbService {
       });
     }
     await batch.commit(noResult: true);
+    await clearSyncTombstone('rank_list', '$platform||$sourceName');
+    await clearSyncTombstone('rank_list', sourceName);
     return listId;
   }
 
   Future<int> upsertRankListsFromCloud(List rawLists) async {
+    final database = await db;
+    await _ensureDiscoveryTablesOnce(database);
     int count = 0;
     for (final raw in rawLists) {
       if (raw is! Map) continue;
@@ -1587,11 +1713,21 @@ class LocalDbService {
       final sourceName = (listMeta['source_name'] ?? '').toString().trim();
       if (sourceName.isEmpty) continue;
       final platform = (listMeta['platform'] ?? 'custom').toString();
-      final sourceUrl = (listMeta['source_url'] ?? '').toString();
+      final sourceUrl = (listMeta['source_url'] ?? listMeta['url'] ?? '').toString();
       final createdAt = (listMeta['created_at'] ?? '').toString();
       final rawItems = (raw['items'] as List?) ?? const [];
       final mappedItems = rawItems.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
       if (mappedItems.isEmpty) continue;
+      final ex = await database.query(
+        'rank_lists',
+        columns: ['id', 'created_at'],
+        where: 'source_name = ? AND platform = ?',
+        whereArgs: [sourceName, platform],
+        limit: 1,
+      );
+      if (ex.isNotEmpty && createdAt.trim().isNotEmpty && !isSyncTsNewerOrEqual(createdAt, ex.first['created_at'])) {
+        continue;
+      }
       await saveRankListWithItems(
         sourceName: sourceName,
         sourceUrl: sourceUrl,
@@ -1735,5 +1871,233 @@ class LocalDbService {
     if (writes > 0) {
       await batch.commit(noResult: true);
     }
+  }
+
+  // ---------------- Durable AI Generation History ----------------
+  Future<Map<String, dynamic>> saveAiHistory({
+    required String kind,
+    required Object content,
+    String title = '',
+    int projectId = 0,
+    int chapterId = 0,
+    Map<String, dynamic>? meta,
+    String? recordUid,
+    int maxPerScope = 30,
+  }) async {
+    final database = await db;
+    await _ensureDiscoveryTablesOnce(database);
+    final cleanKind = kind.trim();
+    final contentStr = content is String ? content : jsonEncode(content);
+    if (cleanKind.isEmpty || contentStr.trim().isEmpty) return const {};
+
+    var pid = projectId;
+    final cid = chapterId;
+    var pTitle = '';
+    var cNum = 0;
+    if (pid > 0) {
+      final pRows = await database.query('projects', columns: ['title'], where: 'id = ?', whereArgs: [pid], limit: 1);
+      if (pRows.isNotEmpty) pTitle = (pRows.first['title'] ?? '').toString();
+    }
+    if (cid > 0) {
+      final cRows = await database.query(
+        'chapters',
+        columns: ['chapter_num', 'project_id'],
+        where: 'id = ?',
+        whereArgs: [cid],
+        limit: 1,
+      );
+      if (cRows.isNotEmpty) {
+        cNum = (cRows.first['chapter_num'] as num?)?.toInt() ?? 0;
+        if (pid <= 0) {
+          pid = (cRows.first['project_id'] as num?)?.toInt() ?? 0;
+          if (pid > 0) {
+            final pRows = await database.query('projects', columns: ['title'], where: 'id = ?', whereArgs: [pid], limit: 1);
+            if (pRows.isNotEmpty) pTitle = (pRows.first['title'] ?? '').toString();
+          }
+        }
+      }
+    }
+    final now = DateTime.now().toIso8601String().substring(0, 19);
+    final uid = (recordUid ?? '').trim().isNotEmpty
+        ? recordUid!.trim()
+        : '${DateTime.now().microsecondsSinceEpoch}_${cleanKind.hashCode.abs()}';
+    final metaStr = jsonEncode(meta ?? const <String, dynamic>{});
+    await database.rawInsert(
+      '''
+      INSERT INTO ai_generation_history (
+        record_uid, project_id, project_title, chapter_id, chapter_num,
+        kind, title, content, meta_json, created_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(record_uid) DO UPDATE SET
+        title = excluded.title,
+        content = excluded.content,
+        meta_json = excluded.meta_json,
+        created_at = excluded.created_at
+      ''',
+      [uid, pid, pTitle, cid, cNum, cleanKind, title.length > 160 ? title.substring(0, 160) : title, contentStr, metaStr, now],
+    );
+    await clearSyncTombstone('ai_history', uid);
+    if (maxPerScope > 0) {
+      await database.rawDelete(
+        '''
+        DELETE FROM ai_generation_history
+        WHERE kind = ? AND project_id = ? AND chapter_id = ?
+          AND id NOT IN (
+            SELECT id FROM ai_generation_history
+            WHERE kind = ? AND project_id = ? AND chapter_id = ?
+            ORDER BY created_at DESC, id DESC
+            LIMIT ?
+          )
+        ''',
+        [cleanKind, pid, cid, cleanKind, pid, cid, maxPerScope],
+      );
+    }
+    final rows = await database.query('ai_generation_history', where: 'record_uid = ?', whereArgs: [uid], limit: 1);
+    return rows.isNotEmpty ? Map<String, dynamic>.from(rows.first) : const {};
+  }
+
+  Future<List<Map<String, dynamic>>> listAiHistory({
+    String kind = '',
+    int? projectId,
+    int? chapterId,
+    int limit = 30,
+  }) async {
+    final database = await db;
+    await _ensureDiscoveryTablesOnce(database);
+    final clauses = <String>[];
+    final args = <Object?>[];
+    if (kind.trim().isNotEmpty) {
+      clauses.add('kind = ?');
+      args.add(kind.trim());
+    }
+    if (projectId != null) {
+      clauses.add('project_id = ?');
+      args.add(projectId);
+    }
+    if (chapterId != null) {
+      clauses.add('chapter_id = ?');
+      args.add(chapterId);
+    }
+    final rows = await database.query(
+      'ai_generation_history',
+      where: clauses.isEmpty ? null : clauses.join(' AND '),
+      whereArgs: args.isEmpty ? null : args,
+      orderBy: 'created_at DESC, id DESC',
+      limit: limit.clamp(1, 200),
+    );
+    return rows.map((r) {
+      final m = Map<String, dynamic>.from(r);
+      try {
+        m['meta'] = jsonDecode((m['meta_json'] ?? '{}').toString());
+      } catch (_) {
+        m['meta'] = const <String, dynamic>{};
+      }
+      return m;
+    }).toList();
+  }
+
+  Future<bool> deleteAiHistory(int id) async {
+    final database = await db;
+    await _ensureDiscoveryTablesOnce(database);
+    final rows = await database.query('ai_generation_history', columns: ['record_uid'], where: 'id = ?', whereArgs: [id], limit: 1);
+    if (rows.isEmpty) return false;
+    final uid = (rows.first['record_uid'] ?? '').toString().trim();
+    final removed = await database.delete('ai_generation_history', where: 'id = ?', whereArgs: [id]);
+    if (uid.isNotEmpty) {
+      await recordSyncTombstone('ai_history', uid);
+    }
+    return removed > 0;
+  }
+
+  Future<int> upsertAiHistoryFromCloud(
+    List rawItems, {
+    Map<(String, String), String> tombMap = const {},
+  }) async {
+    final database = await db;
+    await _ensureDiscoveryTablesOnce(database);
+    final now = DateTime.now().toIso8601String().substring(0, 19);
+    final projs = await listProjects();
+    final pidByTitle = <String, int>{for (final p in projs) if (p.id != null) p.title: p.id!};
+    int count = 0;
+    for (final raw in rawItems) {
+      if (raw is! Map) continue;
+      final ruid = (raw['record_uid'] ?? '').toString().trim();
+      final kind = (raw['kind'] ?? '').toString().trim();
+      final content = (raw['content'] ?? '').toString();
+      if (ruid.isEmpty || kind.isEmpty || content.trim().isEmpty) continue;
+      final createdAt = (raw['created_at'] ?? now).toString();
+      if (isTombstoned(tombMap, 'ai_history', ruid, createdAt)) continue;
+      final pTitle = (raw['project_title'] ?? '').toString().trim();
+      final cNum = (raw['chapter_num'] as num?)?.toInt() ?? 0;
+      final resolvedPid = pTitle.isNotEmpty ? (pidByTitle[pTitle] ?? 0) : 0;
+      int resolvedCid = 0;
+      if (resolvedPid > 0 && cNum > 0) {
+        final chs = await database.query(
+          'chapters',
+          columns: ['id'],
+          where: 'project_id = ? AND chapter_num = ?',
+          whereArgs: [resolvedPid, cNum],
+          limit: 1,
+        );
+        if (chs.isNotEmpty) resolvedCid = (chs.first['id'] as num?)?.toInt() ?? 0;
+      }
+      final ex = await database.query(
+        'ai_generation_history',
+        columns: ['id', 'created_at'],
+        where: 'record_uid = ?',
+        whereArgs: [ruid],
+        limit: 1,
+      );
+      if (ex.isEmpty) {
+        await database.insert('ai_generation_history', {
+          'record_uid': ruid,
+          'project_id': resolvedPid,
+          'project_title': pTitle,
+          'chapter_id': resolvedCid,
+          'chapter_num': cNum,
+          'kind': kind,
+          'title': (raw['title'] ?? '').toString(),
+          'content': content,
+          'meta_json': (raw['meta_json'] ?? '{}').toString(),
+          'created_at': createdAt,
+        });
+        count++;
+      } else if (isSyncTsNewerOrEqual(createdAt, ex.first['created_at'])) {
+        await database.update(
+          'ai_generation_history',
+          {
+            if (resolvedPid > 0) 'project_id': resolvedPid,
+            if (pTitle.isNotEmpty) 'project_title': pTitle,
+            if (resolvedCid > 0) 'chapter_id': resolvedCid,
+            if (cNum > 0) 'chapter_num': cNum,
+            'title': (raw['title'] ?? '').toString(),
+            'content': content,
+            'meta_json': (raw['meta_json'] ?? '{}').toString(),
+            'created_at': createdAt,
+          },
+          where: 'id = ?',
+          whereArgs: [ex.first['id']],
+        );
+        count++;
+      }
+    }
+    // Prune local ai_generation_history rows deleted via newer cloud tombstones
+    for (final entry in tombMap.entries) {
+      if (entry.key.$1 != 'ai_history') continue;
+      final ruid = entry.key.$2;
+      final delTs = entry.value;
+      final ex = await database.query(
+        'ai_generation_history',
+        columns: ['id', 'created_at'],
+        where: 'record_uid = ?',
+        whereArgs: [ruid],
+        limit: 1,
+      );
+      if (ex.isNotEmpty && isSyncTsNewerOrEqual(delTs, ex.first['created_at'])) {
+        await database.delete('ai_generation_history', where: 'id = ?', whereArgs: [ex.first['id']]);
+      }
+    }
+    return count;
   }
 }

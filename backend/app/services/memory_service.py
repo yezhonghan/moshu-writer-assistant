@@ -132,6 +132,100 @@ def select_relevant_markdown_sections(
     return "\n\n".join(body for _, body in chosen)
 
 
+def split_markdown_static_and_dynamic(
+    md: str,
+    query_blob: str,
+    *,
+    static_max_chars: int = 2200,
+    dynamic_max_chars: int = 1600,
+    always_include_hints: Tuple[str, ...] = (),
+) -> Tuple[str, str]:
+    """Split a Markdown asset into (static_anchor_part, dynamic_recalled_part) with strict section dedup.
+
+    - `static_anchor_part` depends ONLY on `md` and `always_include_hints` (never on `query_blob`),
+      so it remains byte-identical across continuations/re-rolls for Prompt Prefix Caching.
+    - `dynamic_recalled_part` contains ONLY non-anchor sections relevant to `query_blob` (zero heading overlap).
+    """
+    text = (md or "").strip()
+    if not text:
+        return "", ""
+    if len(text) <= static_max_chars:
+        return text, ""
+
+    sections = _split_markdown_sections(text)
+    if len(sections) <= 1:
+        return text[:static_max_chars], ""
+
+    static_chosen: List[Tuple[int, str]] = []
+    static_indices: set[int] = set()
+    static_headings: set[str] = set()
+    used_static = 0
+    for idx, (heading, body) in enumerate(sections):
+        if not (idx == 0 or any(h in heading for h in always_include_hints)):
+            continue
+        remaining = static_max_chars - used_static
+        if remaining < 80:
+            break
+        piece = body if len(body) <= remaining else body[:remaining]
+        if not piece.strip():
+            continue
+        static_chosen.append((idx, piece))
+        static_indices.add(idx)
+        if heading:
+            static_headings.add(heading)
+        used_static += len(piece) + 2
+        if static_max_chars - used_static < 40:
+            break
+
+    static_part = "\n\n".join(body for _, body in static_chosen)
+
+    if dynamic_max_chars <= 0 or not (query_blob or "").strip():
+        return static_part, ""
+
+    keywords = _extract_keywords(query_blob)
+    if not keywords:
+        return static_part, ""
+
+    scored: List[Tuple[float, int, str]] = []
+    for idx, (heading, body) in enumerate(sections):
+        if idx in static_indices or (heading and heading in static_headings):
+            continue
+        score = 0.0
+        for kw in keywords:
+            if kw in heading:
+                score += 7.5
+            elif kw in body:
+                tf = min(3, body.count(kw))
+                score += 1.5 + 0.5 * (tf - 1)
+        if score <= 0.0:
+            continue
+        if len(body) < 1200:
+            score += 0.5
+        scored.append((score, idx, body))
+
+    if not scored:
+        return static_part, ""
+
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    dyn_chosen: List[Tuple[int, str]] = []
+    used_dyn = 0
+    for _score, idx, body in scored:
+        remaining = dynamic_max_chars - used_dyn
+        if remaining < 80:
+            break
+        piece = body if len(body) <= remaining else body[:remaining]
+        if not piece.strip():
+            continue
+        dyn_chosen.append((idx, piece))
+        used_dyn += len(piece) + 2
+        if dynamic_max_chars - used_dyn < 40:
+            break
+
+    dyn_chosen.sort(key=lambda x: x[0])
+    dynamic_part = "\n\n".join(body for _, body in dyn_chosen)
+    return static_part, dynamic_part
+
+
 def load_benchmark_scene_dna(benchmark_report_id: int, scene_type: str = "") -> str:
     """Load only the scene-specific DNA slice from a bound benchmark report (for dynamic per-beat suffix without breaking Prefix Cache)."""
     sc_key = (scene_type or "").strip().lower()
@@ -373,7 +467,11 @@ def assemble_writer_memory(
 ) -> Dict[str, Any]:
     """Assemble 4-layer lossless writing context for a project & chapter."""
     world_bible = ""
+    world_bible_static = ""
+    world_bible_dynamic = ""
     character_matrix = ""
+    character_matrix_static = ""
+    character_matrix_dynamic = ""
     style_fingerprint = ""
     prev_memory = ""
     prev_chapter_content = ""
@@ -413,19 +511,23 @@ def assemble_writer_memory(
         if proj:
             project_genre = str(proj["genre"] or "").strip()
             if include_world_bible and proj["world_bible"]:
-                world_bible = select_relevant_markdown_sections(
+                world_bible_static, world_bible_dynamic = split_markdown_static_and_dynamic(
                     proj["world_bible"],
                     query_blob,
-                    max_chars=3800,
+                    static_max_chars=2200,
+                    dynamic_max_chars=1600,
                     always_include_hints=("核心梗", "金手指", "力量体系", "刻度尺", "毒点避坑", "避坑红线"),
                 )
+                world_bible = "\n\n".join(x for x in (world_bible_static, world_bible_dynamic) if x)
             if include_characters and proj["character_matrix"]:
-                character_matrix = select_relevant_markdown_sections(
+                character_matrix_static, character_matrix_dynamic = split_markdown_static_and_dynamic(
                     proj["character_matrix"],
                     query_blob,
-                    max_chars=3400,
+                    static_max_chars=1900,
+                    dynamic_max_chars=1500,
                     always_include_hints=("主角", "核心角色", "男主"),
                 )
+                character_matrix = "\n\n".join(x for x in (character_matrix_static, character_matrix_dynamic) if x)
             if include_style_fingerprint and proj["style_fingerprint"]:
                 style_fingerprint = proj["style_fingerprint"]
             if proj["benchmark_report_id"]:
@@ -510,7 +612,11 @@ def assemble_writer_memory(
     return {
         "project_genre": project_genre,
         "world_bible": world_bible,
+        "world_bible_static": world_bible_static,
+        "world_bible_dynamic": world_bible_dynamic,
         "character_matrix": character_matrix,
+        "character_matrix_static": character_matrix_static,
+        "character_matrix_dynamic": character_matrix_dynamic,
         "style_fingerprint": style_fingerprint,
         "prev_memory": prev_memory,
         "prev_chapter_content": prev_chapter_content,

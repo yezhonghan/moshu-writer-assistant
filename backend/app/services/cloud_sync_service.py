@@ -33,6 +33,8 @@ from .self_rag_service import compute_content_hash
 
 CORE_OBJECT_KEY = "sync/moshu_cloud_sync.json"
 RAG_OBJECT_KEY = "sync/moshu_rag_sync.json.gz"
+DECONSTRUCT_CACHE_OBJECT_KEY = "sync/moshu_deconstruct_cache.json.gz"
+USAGE_OBJECT_KEY = "sync/moshu_usage_sync.json.gz"
 _TOMBSTONE_RETENTION_DAYS = 90
 _CLOUD_SYNC_LOCKS: "WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = WeakKeyDictionary()
 
@@ -276,6 +278,17 @@ def _apply_core_tombstones_to_local_db(
                     deleted += 1
             except Exception:
                 pass
+        elif et == "ai_history":
+            try:
+                row = conn.execute(
+                    "SELECT id, created_at FROM ai_generation_history WHERE record_uid = ?",
+                    (ek,),
+                ).fetchone()
+                if row and _is_incoming_newer_or_equal(del_ts, row["created_at"]):
+                    conn.execute("DELETE FROM ai_generation_history WHERE id = ?", (row["id"],))
+                    deleted += 1
+            except Exception:
+                pass
     return deleted
 
 
@@ -341,6 +354,15 @@ def build_core_sync_payload() -> Dict[str, Any]:
             daily_briefings = [dict(r) for r in conn.execute("SELECT * FROM daily_market_briefings ORDER BY brief_date DESC LIMIT 60").fetchall()]
         except Exception:
             daily_briefings = []
+        try:
+            ai_gen_history = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM ai_generation_history ORDER BY created_at DESC, id DESC LIMIT 1000"
+                ).fetchall()
+            ]
+        except Exception:
+            ai_gen_history = []
         tombstones = load_sync_tombstones(conn)
 
     ent_name_by_id = {e["id"]: e["name"] for e in entities}
@@ -416,6 +438,7 @@ def build_core_sync_payload() -> Dict[str, Any]:
         "fusion_history": fusion_hist,
         "competitor_watchlist": comp_watchlist,
         "daily_market_briefings": daily_briefings,
+        "ai_generation_history": ai_gen_history,
         "drought_square": _build_drought_sync_bundle(),
         "tombstones": tombstones,
     }
@@ -475,6 +498,39 @@ def _norm_ts(raw: Any) -> str:
     if len(s) >= 19 and s[4:5] == "-" and s[7:8] == "-":
         return s[:19].replace(" ", "T")
     return s
+
+
+def _should_replace_book_report(
+    *,
+    in_status: Any,
+    in_chapters: Any,
+    in_updated: Any,
+    in_report_json: Any,
+    ex_status: Any,
+    ex_chapters: Any,
+    ex_updated: Any,
+    ex_report_json: Any,
+) -> bool:
+    """Protect completed / deeper deconstruction reports from being regressed by older or shallower copies."""
+    in_st = str(in_status or "done").strip().lower()
+    ex_st = str(ex_status or "done").strip().lower()
+    in_done = in_st == "done" and bool(str(in_report_json or "").strip())
+    ex_done = ex_st == "done" and bool(str(ex_report_json or "").strip())
+    if ex_done and not in_done:
+        return False
+    if in_done and not ex_done:
+        return True
+    try:
+        in_ch = int(in_chapters or 0)
+    except Exception:
+        in_ch = 0
+    try:
+        ex_ch = int(ex_chapters or 0)
+    except Exception:
+        ex_ch = 0
+    if in_ch != ex_ch:
+        return in_ch > ex_ch
+    return _is_incoming_newer_or_equal(in_updated, ex_updated)
 
 
 def _is_incoming_newer_or_equal(incoming_ts: Any, local_ts: Any) -> bool:
@@ -540,6 +596,7 @@ def apply_core_sync_payload(
         "conflicts_preserved_count": 0,
         "watchlist_count": 0,
         "briefings_count": 0,
+        "ai_history_count": 0,
         "tombstones_deleted_count": 0,
     }
 
@@ -1240,7 +1297,7 @@ def apply_core_sync_payload(
             if not isinstance(rl, dict) or not rl.get("source_name"):
                 continue
             r_name = str(rl["source_name"])
-            r_url = str(rl.get("url", ""))
+            r_url = str(rl.get("url") or rl.get("source_url") or "")
             r_plat = str(rl.get("platform", "custom"))
             r_created = str(rl.get("created_at", now))
             if _is_tombstoned(tomb_map, "rank_list", f"{r_plat}||{r_name}", r_created) or _is_tombstoned(
@@ -1340,9 +1397,10 @@ def apply_core_sync_payload(
             if (not respect_local_tombstones) or (("book_report", bkey) in tomb_map):
                 clear_sync_tombstone(conn, "book_report", bkey)
             ex_rep = conn.execute(
-                "SELECT id FROM book_deconstruct_reports WHERE book_key=?",
+                "SELECT id, status, chapters_analyzed, updated_at, report_json FROM book_deconstruct_reports WHERE book_key=?",
                 (bkey,),
             ).fetchone()
+            should_replace_exemplars = False
             if ex_rep is None:
                 rep_cur = conn.execute(
                     """
@@ -1378,40 +1436,61 @@ def apply_core_sync_payload(
                     ),
                 )
                 rep_id = rep_cur.lastrowid
+                should_replace_exemplars = True
+                counts["reports_count"] += 1
             else:
                 rep_id = ex_rep["id"]
-                conn.execute(
-                    """
-                    UPDATE book_deconstruct_reports
-                    SET platform=?, book_id=?, book_url=?, title=?, author=?,
-                        category=?, cover_url=?, synopsis=?, stats_text=?, rag_book_id=?,
-                        status=?, progress=?, progress_detail=?, chapters_analyzed=?,
-                        source_mode=?, report_json=?, error_msg=?, updated_at=?
-                    WHERE id=?
-                    """,
-                    (
-                        str(rep.get("platform", "custom")),
-                        str(rep.get("book_id", "")),
-                        str(rep.get("book_url", "")),
-                        str(rep["title"]),
-                        str(rep.get("author", "")),
-                        str(rep.get("category", "")),
-                        str(rep.get("cover_url", "")),
-                        str(rep.get("synopsis", "")),
-                        str(rep.get("stats_text", "")),
-                        int(rep.get("rag_book_id") or 0),
-                        str(rep.get("status", "done")),
-                        int(rep.get("progress") or 0),
-                        str(rep.get("progress_detail", "")),
-                        int(rep.get("chapters_analyzed") or 0),
-                        str(rep.get("source_mode", "")),
-                        str(rep.get("report_json", "")),
-                        str(rep.get("error_msg", "")),
-                        str(rep.get("updated_at", now)),
-                        rep_id,
-                    ),
-                )
-            if isinstance(rep.get("exemplars"), list) and rep["exemplars"]:
+                if _should_replace_book_report(
+                    in_status=rep.get("status", "done"),
+                    in_chapters=rep.get("chapters_analyzed", 0),
+                    in_updated=rep.get("updated_at") or rep.get("created_at") or now,
+                    in_report_json=rep.get("report_json", ""),
+                    ex_status=ex_rep["status"],
+                    ex_chapters=ex_rep["chapters_analyzed"],
+                    ex_updated=ex_rep["updated_at"],
+                    ex_report_json=ex_rep["report_json"],
+                ):
+                    conn.execute(
+                        """
+                        UPDATE book_deconstruct_reports
+                        SET platform=?, book_id=?, book_url=?, title=?, author=?,
+                            category=?, cover_url=?, synopsis=?, stats_text=?, rag_book_id=?,
+                            status=?, progress=?, progress_detail=?, chapters_analyzed=?,
+                            source_mode=?, report_json=?, error_msg=?, updated_at=?
+                        WHERE id=?
+                        """,
+                        (
+                            str(rep.get("platform", "custom")),
+                            str(rep.get("book_id", "")),
+                            str(rep.get("book_url", "")),
+                            str(rep["title"]),
+                            str(rep.get("author", "")),
+                            str(rep.get("category", "")),
+                            str(rep.get("cover_url", "")),
+                            str(rep.get("synopsis", "")),
+                            str(rep.get("stats_text", "")),
+                            int(rep.get("rag_book_id") or 0),
+                            str(rep.get("status", "done")),
+                            int(rep.get("progress") or 0),
+                            str(rep.get("progress_detail", "")),
+                            int(rep.get("chapters_analyzed") or 0),
+                            str(rep.get("source_mode", "")),
+                            str(rep.get("report_json", "")),
+                            str(rep.get("error_msg", "")),
+                            str(rep.get("updated_at", now)),
+                            rep_id,
+                        ),
+                    )
+                    should_replace_exemplars = True
+                    counts["reports_count"] += 1
+                else:
+                    ex_ex_cnt = conn.execute(
+                        "SELECT COUNT(*) FROM deconstruct_exemplars WHERE report_id=?",
+                        (rep_id,),
+                    ).fetchone()[0]
+                    if ex_ex_cnt == 0:
+                        should_replace_exemplars = True
+            if should_replace_exemplars and isinstance(rep.get("exemplars"), list) and rep["exemplars"]:
                 conn.execute("DELETE FROM deconstruct_exemplars WHERE report_id=?", (rep_id,))
                 for ex in rep["exemplars"]:
                     if not isinstance(ex, dict) or not str(ex.get("excerpt", "")).strip():
@@ -1436,7 +1515,6 @@ def apply_core_sync_payload(
                         ),
                     )
                     counts["exemplars_count"] += 1
-            counts["reports_count"] += 1
 
         # Saved board trend wind reports (deduplicated by title + created_at)
         for wr in payload.get("trend_wind_reports", []):
@@ -1457,7 +1535,7 @@ def apply_core_sync_payload(
                 clear_sync_tombstone(conn, "wind_report", f"{w_title}||{w_created}")
                 clear_sync_tombstone(conn, "wind_report", w_title)
             ex_wr = conn.execute(
-                "SELECT id FROM trend_wind_reports WHERE title=? AND created_at=?",
+                "SELECT id, updated_at, created_at FROM trend_wind_reports WHERE title=? AND created_at=?",
                 (w_title, w_created),
             ).fetchone()
             if ex_wr is None:
@@ -1481,7 +1559,7 @@ def apply_core_sync_payload(
                         str(wr.get("updated_at", now)),
                     ),
                 )
-            else:
+            elif _is_incoming_newer_or_equal(w_ts, ex_wr["updated_at"] or ex_wr["created_at"]):
                 conn.execute(
                     """
                     UPDATE trend_wind_reports
@@ -1691,6 +1769,106 @@ def apply_core_sync_payload(
                     )
             counts["briefings_count"] += 1
 
+        # Durable AI generation history (world_audit, golden_3, packaging, director_report, close_loop, beats, etc.)
+        raw_ai_hist = payload.get("ai_generation_history", [])
+        if isinstance(raw_ai_hist, list) and raw_ai_hist:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ai_generation_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    record_uid TEXT UNIQUE NOT NULL,
+                    project_id INTEGER DEFAULT 0,
+                    project_title TEXT DEFAULT '',
+                    chapter_id INTEGER DEFAULT 0,
+                    chapter_num INTEGER DEFAULT 0,
+                    kind TEXT NOT NULL,
+                    title TEXT DEFAULT '',
+                    content TEXT NOT NULL,
+                    meta_json TEXT DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            proj_id_by_title = {
+                str(r["title"]): int(r["id"])
+                for r in conn.execute("SELECT id, title FROM projects").fetchall()
+            }
+            ch_id_by_key = {
+                (int(r["project_id"]), int(r["chapter_num"])): int(r["id"])
+                for r in conn.execute("SELECT id, project_id, chapter_num FROM chapters").fetchall()
+            }
+            for ah in raw_ai_hist:
+                if not isinstance(ah, dict):
+                    continue
+                ruid = str(ah.get("record_uid") or "").strip()
+                kind = str(ah.get("kind") or "").strip()
+                content = str(ah.get("content") or "")
+                if not ruid or not kind or not content.strip():
+                    continue
+                created_at = str(ah.get("created_at") or now)
+                if _is_tombstoned(tomb_map, "ai_history", ruid, created_at):
+                    continue
+                if (not respect_local_tombstones) or (("ai_history", ruid) in tomb_map):
+                    clear_sync_tombstone(conn, "ai_history", ruid)
+                p_title = str(ah.get("project_title") or "").strip()
+                c_num = int(ah.get("chapter_num") or 0)
+                resolved_pid = proj_id_by_title.get(p_title, 0) if p_title else 0
+                resolved_cid = ch_id_by_key.get((resolved_pid, c_num), 0) if (resolved_pid and c_num > 0) else 0
+                ex_ah = conn.execute(
+                    "SELECT id, created_at FROM ai_generation_history WHERE record_uid = ?",
+                    (ruid,),
+                ).fetchone()
+                if ex_ah is None:
+                    conn.execute(
+                        """
+                        INSERT INTO ai_generation_history (
+                            record_uid, project_id, project_title, chapter_id, chapter_num,
+                            kind, title, content, meta_json, created_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            ruid,
+                            resolved_pid,
+                            p_title,
+                            resolved_cid,
+                            c_num,
+                            kind,
+                            str(ah.get("title") or "")[:160],
+                            content,
+                            str(ah.get("meta_json") or "{}"),
+                            created_at,
+                        ),
+                    )
+                    counts["ai_history_count"] += 1
+                elif _is_incoming_newer_or_equal(created_at, ex_ah["created_at"]):
+                    conn.execute(
+                        """
+                        UPDATE ai_generation_history
+                        SET project_id = CASE WHEN ? > 0 THEN ? ELSE project_id END,
+                            project_title = COALESCE(NULLIF(?, ''), project_title),
+                            chapter_id = CASE WHEN ? > 0 THEN ? ELSE chapter_id END,
+                            chapter_num = CASE WHEN ? > 0 THEN ? ELSE chapter_num END,
+                            title = ?, content = ?, meta_json = ?, created_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            resolved_pid,
+                            resolved_pid,
+                            p_title,
+                            resolved_cid,
+                            resolved_cid,
+                            c_num,
+                            c_num,
+                            str(ah.get("title") or "")[:160],
+                            content,
+                            str(ah.get("meta_json") or "{}"),
+                            created_at,
+                            ex_ah["id"],
+                        ),
+                    )
+                    counts["ai_history_count"] += 1
+
     drought_bundle = payload.get("drought_square")
     if isinstance(drought_bundle, dict) and (drought_bundle.get("topics") or drought_bundle.get("history")):
         try:
@@ -1841,16 +2019,365 @@ def apply_rag_sync_payload(
     }
 
 
+def build_deconstruct_cache_sync_payload() -> Dict[str, Any]:
+    """Build compressed sync bundle for scraped deconstruction chapters, book reviews & paragraph comments."""
+    with db_session() as conn:
+        try:
+            chapters = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT book_key, chapter_num, chapter_id, title, content, char_count, source_mode, created_at
+                    FROM deconstruct_chapters
+                    ORDER BY book_key ASC, chapter_num ASC
+                    """
+                ).fetchall()
+            ]
+        except Exception:
+            chapters = []
+        try:
+            reviews = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT book_key, platform, review_id, author, rating, likes, sentiment, title, content, created_at
+                    FROM book_reviews
+                    ORDER BY book_key ASC, likes DESC
+                    """
+                ).fetchall()
+            ]
+        except Exception:
+            reviews = []
+        try:
+            para_comments = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT book_key, chapter_num, chapter_id, para_index, segment_id,
+                           comment_count, top_comments_json, sentiment, updated_at
+                    FROM chapter_paragraph_comments
+                    ORDER BY book_key ASC, chapter_num ASC, para_index ASC
+                    """
+                ).fetchall()
+            ]
+        except Exception:
+            para_comments = []
+    return {
+        "schema_version": 1,
+        "synced_at": datetime.now().isoformat(timespec="seconds"),
+        "deconstruct_chapters": chapters,
+        "book_reviews": reviews,
+        "chapter_paragraph_comments": para_comments,
+    }
+
+
+def apply_deconstruct_cache_sync_payload(payload: Dict[str, Any]) -> Dict[str, int]:
+    """Merge scraped deconstruction chapters, book reviews & paragraph comments into SQLite."""
+    now = datetime.now().isoformat(timespec="seconds")
+    counts = {
+        "deconstruct_chapters_count": 0,
+        "book_reviews_count": 0,
+        "para_comments_count": 0,
+    }
+    if not isinstance(payload, dict):
+        return counts
+
+    with db_session() as conn:
+        rep_id_by_key = {
+            str(r["book_key"]): int(r["id"])
+            for r in conn.execute("SELECT id, book_key FROM book_deconstruct_reports").fetchall()
+        }
+        for ch in payload.get("deconstruct_chapters", []) or []:
+            if not isinstance(ch, dict):
+                continue
+            bkey = str(ch.get("book_key") or "").strip()
+            content = str(ch.get("content") or "")
+            if not bkey or not content.strip():
+                continue
+            ch_num = int(ch.get("chapter_num") or 1)
+            rep_id = rep_id_by_key.get(bkey, 0)
+            ex = conn.execute(
+                "SELECT id, char_count, created_at FROM deconstruct_chapters WHERE book_key = ? AND chapter_num = ?",
+                (bkey, ch_num),
+            ).fetchone()
+            in_cc = int(ch.get("char_count") or len(content))
+            if ex is None:
+                conn.execute(
+                    """
+                    INSERT INTO deconstruct_chapters (
+                        book_key, report_id, chapter_num, chapter_id, title, content, char_count, source_mode, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        bkey,
+                        rep_id,
+                        ch_num,
+                        str(ch.get("chapter_id") or ""),
+                        str(ch.get("title") or ""),
+                        content,
+                        in_cc,
+                        str(ch.get("source_mode") or ""),
+                        str(ch.get("created_at") or now),
+                    ),
+                )
+                counts["deconstruct_chapters_count"] += 1
+            elif in_cc > int(ex["char_count"] or 0) or _is_incoming_newer_or_equal(ch.get("created_at"), ex["created_at"]):
+                conn.execute(
+                    """
+                    UPDATE deconstruct_chapters
+                    SET report_id = CASE WHEN ? > 0 THEN ? ELSE report_id END,
+                        chapter_id = COALESCE(NULLIF(?, ''), chapter_id),
+                        title = COALESCE(NULLIF(?, ''), title),
+                        content = ?, char_count = ?,
+                        source_mode = COALESCE(NULLIF(?, ''), source_mode),
+                        created_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        rep_id,
+                        rep_id,
+                        str(ch.get("chapter_id") or ""),
+                        str(ch.get("title") or ""),
+                        content,
+                        in_cc,
+                        str(ch.get("source_mode") or ""),
+                        str(ch.get("created_at") or now),
+                        ex["id"],
+                    ),
+                )
+                counts["deconstruct_chapters_count"] += 1
+
+        for rv in payload.get("book_reviews", []) or []:
+            if not isinstance(rv, dict):
+                continue
+            bkey = str(rv.get("book_key") or "").strip()
+            rid = str(rv.get("review_id") or "").strip()
+            content = str(rv.get("content") or "")
+            if not bkey or not rid or not content.strip():
+                continue
+            ex = conn.execute(
+                "SELECT id, likes FROM book_reviews WHERE book_key = ? AND review_id = ?",
+                (bkey, rid),
+            ).fetchone()
+            in_likes = int(rv.get("likes") or 0)
+            if ex is None:
+                conn.execute(
+                    """
+                    INSERT INTO book_reviews (
+                        book_key, platform, review_id, author, rating, likes, sentiment, title, content, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        bkey,
+                        str(rv.get("platform") or "custom"),
+                        rid,
+                        str(rv.get("author") or ""),
+                        float(rv.get("rating") or 0.0),
+                        in_likes,
+                        str(rv.get("sentiment") or "neutral"),
+                        str(rv.get("title") or ""),
+                        content,
+                        str(rv.get("created_at") or now),
+                    ),
+                )
+                counts["book_reviews_count"] += 1
+            elif in_likes >= int(ex["likes"] or 0):
+                conn.execute(
+                    """
+                    UPDATE book_reviews
+                    SET likes = ?, sentiment = ?, title = COALESCE(NULLIF(?, ''), title), content = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        in_likes,
+                        str(rv.get("sentiment") or "neutral"),
+                        str(rv.get("title") or ""),
+                        content,
+                        ex["id"],
+                    ),
+                )
+                counts["book_reviews_count"] += 1
+
+        for pc in payload.get("chapter_paragraph_comments", []) or []:
+            if not isinstance(pc, dict):
+                continue
+            bkey = str(pc.get("book_key") or "").strip()
+            if not bkey:
+                continue
+            ch_num = int(pc.get("chapter_num") or 1)
+            p_idx = int(pc.get("para_index") or 0)
+            in_upd = str(pc.get("updated_at") or now)
+            in_cnt = int(pc.get("comment_count") or 0)
+            ex = conn.execute(
+                "SELECT id, comment_count, updated_at FROM chapter_paragraph_comments WHERE book_key = ? AND chapter_num = ? AND para_index = ?",
+                (bkey, ch_num, p_idx),
+            ).fetchone()
+            if ex is None:
+                conn.execute(
+                    """
+                    INSERT INTO chapter_paragraph_comments (
+                        book_key, chapter_num, chapter_id, para_index, segment_id,
+                        comment_count, top_comments_json, sentiment, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        bkey,
+                        ch_num,
+                        str(pc.get("chapter_id") or ""),
+                        p_idx,
+                        int(pc.get("segment_id") or 0),
+                        in_cnt,
+                        str(pc.get("top_comments_json") or "[]"),
+                        str(pc.get("sentiment") or "neutral"),
+                        in_upd,
+                    ),
+                )
+                counts["para_comments_count"] += 1
+            elif in_cnt > int(ex["comment_count"] or 0) or _is_incoming_newer_or_equal(in_upd, ex["updated_at"]):
+                conn.execute(
+                    """
+                    UPDATE chapter_paragraph_comments
+                    SET chapter_id = COALESCE(NULLIF(?, ''), chapter_id),
+                        segment_id = CASE WHEN ? > 0 THEN ? ELSE segment_id END,
+                        comment_count = ?, top_comments_json = ?, sentiment = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        str(pc.get("chapter_id") or ""),
+                        int(pc.get("segment_id") or 0),
+                        int(pc.get("segment_id") or 0),
+                        in_cnt,
+                        str(pc.get("top_comments_json") or "[]"),
+                        str(pc.get("sentiment") or "neutral"),
+                        in_upd,
+                        ex["id"],
+                    ),
+                )
+                counts["para_comments_count"] += 1
+
+    return counts
+
+
+def build_llm_usage_sync_payload(limit: int = 20000) -> Dict[str, Any]:
+    """Build lightweight gzip sync bundle for AI usage & cost logs (`llm_usage_logs`)."""
+    with db_session() as conn:
+        try:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT tier, model, call_type, scene, scene_label, scene_category, scene_detail,
+                           latency_ms, prompt_tokens, completion_tokens, cached_tokens,
+                           cache_creation_tokens, reasoning_tokens, total_tokens,
+                           usage_estimated, raw_usage_json, ok, error_msg, created_at
+                    FROM llm_usage_logs
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (max(100, min(50000, int(limit))),),
+                ).fetchall()
+            ]
+        except Exception:
+            rows = []
+    return {
+        "schema_version": 1,
+        "synced_at": datetime.now().isoformat(timespec="seconds"),
+        "llm_usage_logs": rows,
+    }
+
+
+def apply_llm_usage_sync_payload(payload: Dict[str, Any]) -> Dict[str, int]:
+    """Merge AI usage logs from cloud without duplicating existing local entries."""
+    logs = payload.get("llm_usage_logs", []) if isinstance(payload, dict) else []
+    if not isinstance(logs, list) or not logs:
+        return {"usage_logs_added": 0}
+    added = 0
+    with db_session() as conn:
+        existing_sigs = {
+            (
+                str(r["created_at"] or ""),
+                str(r["scene"] or ""),
+                str(r["model"] or ""),
+                int(r["prompt_tokens"] or 0),
+                int(r["completion_tokens"] or 0),
+                int(r["latency_ms"] or 0),
+            )
+            for r in conn.execute(
+                "SELECT created_at, scene, model, prompt_tokens, completion_tokens, latency_ms FROM llm_usage_logs"
+            ).fetchall()
+        }
+        for item in logs:
+            if not isinstance(item, dict):
+                continue
+            created_at = str(item.get("created_at") or "").strip()
+            if not created_at:
+                continue
+            sig = (
+                created_at,
+                str(item.get("scene") or ""),
+                str(item.get("model") or ""),
+                int(item.get("prompt_tokens") or 0),
+                int(item.get("completion_tokens") or 0),
+                int(item.get("latency_ms") or 0),
+            )
+            if sig in existing_sigs:
+                continue
+            existing_sigs.add(sig)
+            conn.execute(
+                """
+                INSERT INTO llm_usage_logs (
+                    tier, model, call_type, scene, scene_label, scene_category, scene_detail,
+                    latency_ms, prompt_tokens, completion_tokens, cached_tokens,
+                    cache_creation_tokens, reasoning_tokens, total_tokens,
+                    usage_estimated, raw_usage_json, ok, error_msg, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(item.get("tier") or "writer"),
+                    str(item.get("model") or ""),
+                    str(item.get("call_type") or "chat"),
+                    str(item.get("scene") or ""),
+                    str(item.get("scene_label") or ""),
+                    str(item.get("scene_category") or ""),
+                    str(item.get("scene_detail") or ""),
+                    int(item.get("latency_ms") or 0),
+                    int(item.get("prompt_tokens") or 0),
+                    int(item.get("completion_tokens") or 0),
+                    int(item.get("cached_tokens") or 0),
+                    int(item.get("cache_creation_tokens") or 0),
+                    int(item.get("reasoning_tokens") or 0),
+                    int(item.get("total_tokens") or 0),
+                    int(item.get("usage_estimated") or 0),
+                    str(item.get("raw_usage_json") or ""),
+                    int(item.get("ok") if item.get("ok") is not None else 1),
+                    str(item.get("error_msg") or ""),
+                    created_at,
+                ),
+            )
+            added += 1
+    return {"usage_logs_added": added}
+
+
 def export_local_full_backup_gz() -> bytes:
-    """Export all 13 business data tables (excluding settings) into a single gzip JSON backup."""
+    """Export all business data tables (excluding settings) into a single gzip JSON backup."""
     core = build_core_sync_payload()
     rag = build_rag_sync_payload()
+    dec_cache = build_deconstruct_cache_sync_payload()
+    usage = build_llm_usage_sync_payload()
     bundle = {
         "app": "moshu_writer_full_data",
-        "schema_version": 2,
+        "schema_version": 4,
         "exported_at": datetime.now().isoformat(timespec="seconds"),
         **core,
         "rag_books": rag["rag_books"],
+        "deconstruct_chapters": dec_cache["deconstruct_chapters"],
+        "book_reviews": dec_cache["book_reviews"],
+        "chapter_paragraph_comments": dec_cache["chapter_paragraph_comments"],
+        "llm_usage_logs": usage["llm_usage_logs"],
     }
     raw = json.dumps(bundle, ensure_ascii=False).encode("utf-8")
     return gzip.compress(raw, compresslevel=6)
@@ -1874,37 +2401,40 @@ def import_local_full_backup(raw_bytes: bytes) -> Dict[str, Any]:
 
     core_counts = apply_core_sync_payload(bundle, respect_local_tombstones=False)
     rag_counts = apply_rag_sync_payload(bundle, respect_local_tombstones=False)
-    return {"ok": True, **core_counts, **rag_counts}
+    cache_counts = apply_deconstruct_cache_sync_payload(bundle)
+    usage_counts = apply_llm_usage_sync_payload(bundle)
+    return {"ok": True, **core_counts, **rag_counts, **cache_counts, **usage_counts}
 
 
 async def _push_all_unlocked(cfg: Dict[str, str]) -> Dict[str, Any]:
     core = build_core_sync_payload()
     rag = build_rag_sync_payload()
+    dec_cache = build_deconstruct_cache_sync_payload()
+    usage = build_llm_usage_sync_payload()
 
     core_bytes = json.dumps(core, ensure_ascii=False, indent=2).encode("utf-8")
     rag_bytes = gzip.compress(json.dumps(rag, ensure_ascii=False).encode("utf-8"), compresslevel=6)
+    dec_bytes = gzip.compress(json.dumps(dec_cache, ensure_ascii=False).encode("utf-8"), compresslevel=6)
+    usage_bytes = gzip.compress(json.dumps(usage, ensure_ascii=False).encode("utf-8"), compresslevel=6)
 
-    core_res = await upload_object(
-        provider=cfg["obj_provider"],
-        endpoint=cfg["obj_endpoint"],
-        bucket=cfg["obj_bucket"],
-        region=cfg["obj_region"],
-        access_key=cfg["obj_access_key"],
-        secret_key=cfg["obj_secret_key"],
-        object_key=CORE_OBJECT_KEY,
-        data=core_bytes,
-        content_type="application/json; charset=utf-8",
-    )
-    rag_res = await upload_object(
-        provider=cfg["obj_provider"],
-        endpoint=cfg["obj_endpoint"],
-        bucket=cfg["obj_bucket"],
-        region=cfg["obj_region"],
-        access_key=cfg["obj_access_key"],
-        secret_key=cfg["obj_secret_key"],
-        object_key=RAG_OBJECT_KEY,
-        data=rag_bytes,
-        content_type="application/gzip",
+    async def _up(key: str, data: bytes, ctype: str) -> Dict[str, Any]:
+        return await upload_object(
+            provider=cfg["obj_provider"],
+            endpoint=cfg["obj_endpoint"],
+            bucket=cfg["obj_bucket"],
+            region=cfg["obj_region"],
+            access_key=cfg["obj_access_key"],
+            secret_key=cfg["obj_secret_key"],
+            object_key=key,
+            data=data,
+            content_type=ctype,
+        )
+
+    core_res, rag_res, dec_res, usage_res = await asyncio.gather(
+        _up(CORE_OBJECT_KEY, core_bytes, "application/json; charset=utf-8"),
+        _up(RAG_OBJECT_KEY, rag_bytes, "application/gzip"),
+        _up(DECONSTRUCT_CACHE_OBJECT_KEY, dec_bytes, "application/gzip"),
+        _up(USAGE_OBJECT_KEY, usage_bytes, "application/gzip"),
     )
 
     total_chapters = sum(len(e["chapters"]) for e in core["projects"])
@@ -1913,15 +2443,24 @@ async def _push_all_unlocked(cfg: Dict[str, str]) -> Dict[str, Any]:
         "ok": True,
         "url": core_res["url"],
         "rag_url": rag_res["url"],
+        "deconstruct_cache_url": dec_res["url"],
+        "usage_url": usage_res["url"],
         "core_size": len(core_bytes),
         "rag_size": len(rag_bytes),
+        "deconstruct_cache_size": len(dec_bytes),
+        "usage_size": len(usage_bytes),
         "projects_count": len(core["projects"]),
         "chapters_count": total_chapters,
         "formulas_count": len(core["trope_formulas"]),
         "rank_lists_count": len(core["rank_lists"]),
         "reports_count": len(core["book_deconstruct_reports"]),
+        "ai_history_count": len(core.get("ai_generation_history") or []),
         "rag_books_count": len(rag["rag_books"]),
         "rag_chunks_count": total_chunks,
+        "deconstruct_chapters_count": len(dec_cache["deconstruct_chapters"]),
+        "book_reviews_count": len(dec_cache["book_reviews"]),
+        "para_comments_count": len(dec_cache["chapter_paragraph_comments"]),
+        "usage_logs_count": len(usage["llm_usage_logs"]),
         "tombstones_count": len(core.get("tombstones") or []),
     }
 
@@ -1948,17 +2487,43 @@ async def _pull_all_unlocked(cfg: Dict[str, str]) -> Dict[str, Any]:
     core_payload = json.loads(core_raw.decode("utf-8"))
     core_counts = apply_core_sync_payload(core_payload)
 
-    rag_counts = {"rag_books_count": 0, "rag_chunks_count": 0, "rag_deleted_count": 0}
-    try:
-        rag_raw = await _download_sync_object(cfg, RAG_OBJECT_KEY)
-        rag_text = gzip.decompress(rag_raw).decode("utf-8") if rag_raw[:2] == b"\x1f\x8b" else rag_raw.decode("utf-8")
-        rag_payload = json.loads(rag_text)
-        rag_counts = apply_rag_sync_payload(rag_payload)
-    except Exception:
-        # Backward-compatible with older cloud backups that don't have RAG gzip bundle yet
-        pass
+    def _decode_gz_json(raw: bytes) -> Dict[str, Any]:
+        txt = gzip.decompress(raw).decode("utf-8") if raw[:2] == b"\x1f\x8b" else raw.decode("utf-8")
+        obj = json.loads(txt)
+        return obj if isinstance(obj, dict) else {}
 
-    return {"ok": True, **core_counts, **rag_counts}
+    rag_counts = {"rag_books_count": 0, "rag_chunks_count": 0, "rag_deleted_count": 0}
+    cache_counts = {"deconstruct_chapters_count": 0, "book_reviews_count": 0, "para_comments_count": 0}
+    usage_counts = {"usage_logs_added": 0}
+
+    async def _opt_download(key: str) -> Optional[bytes]:
+        try:
+            return await _download_sync_object(cfg, key)
+        except Exception:
+            return None
+
+    rag_raw, dec_raw, usage_raw = await asyncio.gather(
+        _opt_download(RAG_OBJECT_KEY),
+        _opt_download(DECONSTRUCT_CACHE_OBJECT_KEY),
+        _opt_download(USAGE_OBJECT_KEY),
+    )
+    if rag_raw:
+        try:
+            rag_counts = apply_rag_sync_payload(_decode_gz_json(rag_raw))
+        except Exception:
+            pass
+    if dec_raw:
+        try:
+            cache_counts = apply_deconstruct_cache_sync_payload(_decode_gz_json(dec_raw))
+        except Exception:
+            pass
+    if usage_raw:
+        try:
+            usage_counts = apply_llm_usage_sync_payload(_decode_gz_json(usage_raw))
+        except Exception:
+            pass
+
+    return {"ok": True, **core_counts, **rag_counts, **cache_counts, **usage_counts}
 
 
 async def pull_all_from_object_storage(cfg: Dict[str, str]) -> Dict[str, Any]:

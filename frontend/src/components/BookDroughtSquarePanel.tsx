@@ -19,10 +19,12 @@ import {
   TrendingUp,
   Users,
 } from 'lucide-react';
-import { api, trendsApi } from '../api';
+import { aiHistoryApi, api, trendsApi } from '../api';
 import { MarkdownViewer } from './MarkdownViewer';
+import { AiHistoryBar } from './ui/AiHistoryBar';
 import { ModalShell } from './ui/ModalShell';
 import type {
+  AiGenerationHistoryItem,
   DroughtSquareResponse,
   DroughtTopic,
   DroughtTopicHistoryPoint,
@@ -201,6 +203,8 @@ export function BookDroughtSquarePanel({ onJumpToSearch, onToast }: BookDroughtS
   const [togglingAuto, setTogglingAuto] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
   const [analysisReport, setAnalysisReport] = useState<string>('');
+  const [analysisHistory, setAnalysisHistory] = useState<AiGenerationHistoryItem[]>([]);
+  const [activeAnalysisHistId, setActiveAnalysisHistId] = useState<number | null>(null);
   const [analysisOpen, setAnalysisOpen] = useState(true);
   const [copiedAnalysis, setCopiedAnalysis] = useState(false);
   const [error, setError] = useState('');
@@ -238,9 +242,52 @@ export function BookDroughtSquarePanel({ onJumpToSearch, onToast }: BookDroughtS
     [sortBy, query, genderFilter]
   );
 
+  const loadDroughtAiHistories = useCallback(async (selectLatestInsight = false) => {
+    try {
+      const [insRes, pitchRes] = await Promise.all([
+        aiHistoryApi.list({ kind: 'drought_insight', limit: 15 }).catch(() => ({ items: [] })),
+        aiHistoryApi.list({ kind: 'market_pitch', limit: 30 }).catch(() => ({ items: [] })),
+      ]);
+      const insItems = insRes.items || [];
+      setAnalysisHistory(insItems);
+      if (insItems.length > 0) {
+        if (selectLatestInsight) {
+          setActiveAnalysisHistId(insItems[0].id);
+        } else {
+          setActiveAnalysisHistId((prev) => prev ?? insItems[0].id);
+          setAnalysisReport((prev) => {
+            if (prev) return prev;
+            try {
+              const p = JSON.parse(insItems[0].content);
+              return String(p?.report || insItems[0].content || '');
+            } catch {
+              return insItems[0].content || '';
+            }
+          });
+        }
+      }
+      const pitchItems = pitchRes.items || [];
+      if (pitchItems.length > 0) {
+        setPitchMap((prev) => {
+          const next = { ...prev };
+          for (const it of pitchItems) {
+            try {
+              const parsed = JSON.parse(it.content) as DroughtTopicPitchResult;
+              if (parsed?.topic_id && !next[parsed.topic_id]) {
+                next[parsed.topic_id] = parsed;
+              }
+            } catch {}
+          }
+          return next;
+        });
+      }
+    } catch {}
+  }, []);
+
   useEffect(() => {
     void loadTopics(false);
-  }, [loadTopics]);
+    void loadDroughtAiHistories(false);
+  }, [loadTopics, loadDroughtAiHistories]);
 
   // Auto-refresh view every 25s so live 1-minute background polling results appear automatically
   useEffect(() => {
@@ -325,6 +372,7 @@ export function BookDroughtSquarePanel({ onJumpToSearch, onToast }: BookDroughtS
       const res = await trendsApi.analyzeDroughtSquare(30);
       setAnalysisReport(res.report);
       setAnalysisOpen(true);
+      void loadDroughtAiHistories(true);
       onToast(`已基于 Top ${res.topics_analyzed} 热门书荒话题生成需求分析报告`);
     } catch (err) {
       setError((err as Error).message);
@@ -571,9 +619,48 @@ export function BookDroughtSquarePanel({ onJumpToSearch, onToast }: BookDroughtS
       {/* Optional AI Analysis Report */}
       {analysisReport && (
         <div className="rounded-xl border border-slate-800 bg-slate-950/60 overflow-hidden">
-          <div className="px-4 py-2.5 flex items-center justify-between border-b border-slate-800">
+          <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800">
             <span className="text-xs font-semibold text-slate-100">番茄书荒广场 · 读者高热需求与开书选题报告</span>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {analysisHistory.length > 0 && (
+                <AiHistoryBar
+                  compact
+                  label="历史"
+                  items={analysisHistory}
+                  activeId={activeAnalysisHistId}
+                  onSelect={(item) => {
+                    setActiveAnalysisHistId(item.id);
+                    try {
+                      const p = JSON.parse(item.content);
+                      setAnalysisReport(String(p?.report || item.content || ''));
+                    } catch {
+                      setAnalysisReport(item.content || '');
+                    }
+                    setAnalysisOpen(true);
+                  }}
+                  onDelete={async (item) => {
+                    try {
+                      await aiHistoryApi.remove(item.id);
+                      const next = analysisHistory.filter((x) => x.id !== item.id);
+                      setAnalysisHistory(next);
+                      if (activeAnalysisHistId === item.id) {
+                        if (next.length > 0) {
+                          setActiveAnalysisHistId(next[0].id);
+                          try {
+                            const p = JSON.parse(next[0].content);
+                            setAnalysisReport(String(p?.report || next[0].content || ''));
+                          } catch {
+                            setAnalysisReport(next[0].content || '');
+                          }
+                        } else {
+                          setActiveAnalysisHistId(null);
+                          setAnalysisReport('');
+                        }
+                      }
+                    } catch {}
+                  }}
+                />
+              )}
               <button
                 type="button"
                 onClick={() => {

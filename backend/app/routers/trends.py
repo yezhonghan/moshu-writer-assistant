@@ -2038,21 +2038,55 @@ async def sync_drought_cloud(payload: DroughtCloudSyncRequest):
 
 @router.post("/drought/analyze")
 async def analyze_drought_square(payload: Optional[DroughtAnalyzeRequest] = None):
+    from ..services.ai_history_service import save_ai_history
     from ..services.book_drought_service import analyze_drought_topics_report
+    from ..services.task_manager import tracked_task_context
 
     req = payload or DroughtAnalyzeRequest()
     try:
-        return await analyze_drought_topics_report(limit=req.limit)
+        async with tracked_task_context(
+            task_type="drought_insight",
+            title=f"书荒广场洞察报告 (Top {req.limit})",
+            detail="正在聚合书荒广场高频痛点生成蓝海洞察...",
+            done_detail="书荒洞察报告已生成并存档",
+        ):
+            res = await analyze_drought_topics_report(limit=req.limit)
+        try:
+            save_ai_history(
+                kind="drought_insight",
+                content=res,
+                title=f"书荒广场洞察 (Top {req.limit})",
+            )
+        except Exception:
+            pass
+        return res
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.post("/drought/topics/{topic_id}/pitch")
 async def generate_drought_topic_pitch(topic_id: str):
+    from ..services.ai_history_service import save_ai_history
     from ..services.market_intel_service import generate_pitch_from_drought_topic
+    from ..services.task_manager import tracked_task_context
 
     try:
-        return await generate_pitch_from_drought_topic(topic_id)
+        async with tracked_task_context(
+            task_type="market_pitch",
+            title=f"书荒定向立项切口 ({topic_id[:16]})",
+            detail="正在根据读者求书痛点生成高留存开书切口...",
+            done_detail="定向开书切口已生成并存档",
+        ):
+            res = await generate_pitch_from_drought_topic(topic_id)
+        try:
+            save_ai_history(
+                kind="market_pitch",
+                content=res,
+                title=f"书荒定向切口 · {str(res.get('topic_title') or topic_id)[:40]}",
+            )
+        except Exception:
+            pass
+        return res
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
@@ -2154,17 +2188,34 @@ def inject_drought_poison_rules(payload: PoisonRuleInjectRequest):
 
 @router.post("/intel/benchmark-score")
 async def benchmark_score_draft(payload: BenchmarkScoreRequest):
+    from ..services.ai_history_service import save_ai_history
     from ..services.market_intel_service import score_draft_against_market
+    from ..services.task_manager import tracked_task_context
 
     try:
-        return await score_draft_against_market(
-            title=payload.title,
-            synopsis=payload.synopsis,
-            opening_text=payload.opening_text,
-            platform=payload.platform,
-            genre=payload.genre,
-            use_llm=payload.use_llm,
-        )
+        async with tracked_task_context(
+            task_type="draft_benchmark",
+            title=f"草稿市场对标诊断：{payload.title.strip() or '未命名草稿'}",
+            detail="正在对标全站榜单头部作品与书荒痛点打分...",
+            done_detail="市场对标诊断已完成并存档",
+        ):
+            res = await score_draft_against_market(
+                title=payload.title,
+                synopsis=payload.synopsis,
+                opening_text=payload.opening_text,
+                platform=payload.platform,
+                genre=payload.genre,
+                use_llm=payload.use_llm,
+            )
+        try:
+            save_ai_history(
+                kind="draft_benchmark",
+                content=res,
+                title=f"市场对标 · {payload.title.strip() or '未命名草稿'} ({res.get('total_score', 0)}分)",
+            )
+        except Exception:
+            pass
+        return res
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
@@ -2319,9 +2370,16 @@ async def deconstruct_competitor_watch_item(
 @router.post("/intel/drought-fusion")
 async def run_drought_targeted_fusion(payload: DroughtFusionRequest):
     from ..services.market_intel_service import fuse_drought_with_top_books
+    from ..services.task_manager import tracked_task_context
 
     try:
-        return await fuse_drought_with_top_books(payload.topic_id, extra_focus=payload.extra_focus)
+        async with tracked_task_context(
+            task_type="drought_fusion",
+            title=f"书荒定向融书选题 ({payload.topic_id[:16]})",
+            detail="正在融合书荒痛点与在榜爆款生成选题方案...",
+            done_detail="书荒定向融书方案已生成",
+        ):
+            return await fuse_drought_with_top_books(payload.topic_id, extra_focus=payload.extra_focus)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
@@ -2346,9 +2404,16 @@ async def get_daily_briefings(limit: int = 14):
 @router.post("/intel/briefings/generate")
 async def trigger_daily_briefing(payload: Optional[DailyBriefingGenerateRequest] = None):
     from ..services.market_intel_service import generate_daily_briefing
+    from ..services.task_manager import tracked_task_context
 
     req = payload or DailyBriefingGenerateRequest()
     try:
-        return await generate_daily_briefing(use_llm=req.use_llm, force_refresh=req.force_refresh)
+        async with tracked_task_context(
+            task_type="morning_briefing",
+            title="生成每日主编晨报",
+            detail="正在汇总今日榜单风向、书荒异动与竞品动态...",
+            done_detail="每日主编晨报已生成并存档",
+        ):
+            return await generate_daily_briefing(use_llm=req.use_llm, force_refresh=req.force_refresh)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"生成编辑晨报失败: {exc}")

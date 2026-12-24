@@ -2376,4 +2376,476 @@ class TestEvolution40Suite(IsolatedDbTestCase):
         self.assertIn(("chapter", "墓碑测试主书::1"), rename_tombs)
         self.assertIsNotNone(c1["id"])
 
+        # 8. book_deconstruct_reports merge protects deeper/completed/newer reports from regression
+        with db_session() as conn:
+            rep20_id = conn.execute(
+                """
+                INSERT INTO book_deconstruct_reports (
+                    book_key, platform, book_id, book_url, title, author, category,
+                    status, progress, chapters_analyzed, source_mode, report_json,
+                    created_at, updated_at
+                )
+                VALUES (?, 'qidian', '999001', '', '防回退拆书测试', '作者', '玄幻',
+                        'done', 100, 20, 'online_free_chapters', '{"ver":"20ch"}',
+                        '2026-12-23T10:00:00', '2026-12-23T12:00:00')
+                """,
+                ("qidian:protect20",),
+            ).lastrowid
+            conn.execute(
+                """
+                INSERT INTO deconstruct_exemplars (
+                    report_id, book_title, chapter_num, scene_type, pattern_tag, technique_note, excerpt, created_at
+                )
+                VALUES (?, '防回退拆书测试', 15, 'battle', '高光', '笔记', '第15章保留高光原文。', '2026-12-23T12:00:00')
+                """,
+                (rep20_id,),
+            )
+
+        # Shallower 10-chapter report (even with newer timestamp) MUST NOT overwrite 20-chapter report or exemplars
+        apply_core_sync_payload(
+            {
+                "projects": [],
+                "book_deconstruct_reports": [
+                    {
+                        "book_key": "qidian:protect20",
+                        "title": "防回退拆书测试",
+                        "status": "done",
+                        "chapters_analyzed": 10,
+                        "report_json": '{"ver":"10ch_stale"}',
+                        "updated_at": "2026-12-24T12:00:00",
+                        "exemplars": [{"chapter_num": 1, "excerpt": "不应覆盖的旧范本。"}],
+                    }
+                ],
+            }
+        )
+        # Error status report MUST NOT overwrite done report
+        apply_core_sync_payload(
+            {
+                "projects": [],
+                "book_deconstruct_reports": [
+                    {
+                        "book_key": "qidian:protect20",
+                        "title": "防回退拆书测试",
+                        "status": "error",
+                        "chapters_analyzed": 25,
+                        "report_json": "",
+                        "updated_at": "2026-12-25T12:00:00",
+                    }
+                ],
+            }
+        )
+        # Older 20-chapter report MUST NOT overwrite newer 20-chapter report
+        apply_core_sync_payload(
+            {
+                "projects": [],
+                "book_deconstruct_reports": [
+                    {
+                        "book_key": "qidian:protect20",
+                        "title": "防回退拆书测试",
+                        "status": "done",
+                        "chapters_analyzed": 20,
+                        "report_json": '{"ver":"20ch_older"}',
+                        "updated_at": "2026-12-22T12:00:00",
+                    }
+                ],
+            }
+        )
+        with db_session() as conn:
+            cur_rep = conn.execute(
+                "SELECT status, chapters_analyzed, report_json FROM book_deconstruct_reports WHERE book_key=?",
+                ("qidian:protect20",),
+            ).fetchone()
+            self.assertEqual(cur_rep["status"], "done")
+            self.assertEqual(cur_rep["chapters_analyzed"], 20)
+            self.assertEqual(cur_rep["report_json"], '{"ver":"20ch"}')
+            cur_ex = conn.execute(
+                "SELECT excerpt FROM deconstruct_exemplars WHERE report_id=?",
+                (rep20_id,),
+            ).fetchall()
+            self.assertEqual([r["excerpt"] for r in cur_ex], ["第15章保留高光原文。"])
+
+        # Deeper 25-chapter done report DOES upgrade cleanly
+        apply_core_sync_payload(
+            {
+                "projects": [],
+                "book_deconstruct_reports": [
+                    {
+                        "book_key": "qidian:protect20",
+                        "title": "防回退拆书测试",
+                        "status": "done",
+                        "chapters_analyzed": 25,
+                        "report_json": '{"ver":"25ch_upgraded"}',
+                        "updated_at": "2026-12-24T15:00:00",
+                    }
+                ],
+            }
+        )
+        with db_session() as conn:
+            up_rep = conn.execute(
+                "SELECT chapters_analyzed, report_json FROM book_deconstruct_reports WHERE book_key=?",
+                ("qidian:protect20",),
+            ).fetchone()
+            self.assertEqual(up_rep["chapters_analyzed"], 25)
+            self.assertEqual(up_rep["report_json"], '{"ver":"25ch_upgraded"}')
+
+        # 9. trend_wind_reports merge rejects older payload overwriting newer local report
+        with db_session() as conn:
+            conn.execute(
+                """
+                INSERT INTO trend_wind_reports (
+                    title, platform, category_name, book_count, deconstructed_count,
+                    report_md, created_at, updated_at
+                )
+                VALUES ('防回退风向测试', 'fanqie', '都市', 10, 5, '# 新版风向',
+                        '2026-12-23T10:00:00', '2026-12-24T12:00:00')
+                """
+            )
+        apply_core_sync_payload(
+            {
+                "projects": [],
+                "trend_wind_reports": [
+                    {
+                        "title": "防回退风向测试",
+                        "platform": "fanqie",
+                        "report_md": "# 旧版风向",
+                        "created_at": "2026-12-23T10:00:00",
+                        "updated_at": "2026-12-23T12:00:00",
+                    }
+                ],
+            }
+        )
+        with db_session() as conn:
+            cur_wr = conn.execute(
+                "SELECT report_md FROM trend_wind_reports WHERE title=?",
+                ("防回退风向测试",),
+            ).fetchone()
+            self.assertEqual(cur_wr["report_md"], "# 新版风向")
+
+    def test_prompt_prefix_cache_stability_and_block_aligned_window(self):
+        import asyncio
+        from unittest.mock import patch
+        from app.services import agent_pipeline as ap
+        from app.services.memory_service import split_markdown_static_and_dynamic
+        from app.services.moshu_service import (
+            build_director_beat_plan_messages,
+            build_writer_messages,
+            slice_block_aligned_tail,
+        )
+
+        # 1. split_markdown_static_and_dynamic: strict heading dedup & query-invariant static prefix
+        long_wb = (
+            "## 1. 核心梗与金手指\n斩妖加点面板，每次斩杀可获取寿元。\n\n"
+            f"## 2. 冗余地理志\n{'大离王朝疆域辽阔山河壮美。' * 160}\n\n"
+            "## 3. 黑市拍卖行\n入场必须验血灵玉牌，违规者当场处决。\n\n"
+            "## 4. 东海幽冥船\n每月十五子时浮出水面，需持青铜罗盘登船。"
+        )
+        st1, dy1 = split_markdown_static_and_dynamic(
+            long_wb,
+            "主角今夜潜入黑市拍卖行竞拍血灵玉牌",
+            static_max_chars=400,
+            dynamic_max_chars=400,
+            always_include_hints=("核心梗", "金手指"),
+        )
+        st2, dy2 = split_markdown_static_and_dynamic(
+            long_wb,
+            "主角持青铜罗盘登上东海幽冥船",
+            static_max_chars=400,
+            dynamic_max_chars=400,
+            always_include_hints=("核心梗", "金手指"),
+        )
+        self.assertEqual(st1, st2)
+        self.assertIn("核心梗与金手指", st1)
+        self.assertIn("黑市拍卖行", dy1)
+        self.assertNotIn("核心梗与金手指", dy1)
+        self.assertIn("东海幽冥船", dy2)
+        self.assertNotIn("核心梗与金手指", dy2)
+
+        # 2. build_writer_messages: system byte-identical across target_words & modes; user static prefix invariant
+        style_fp = json.dumps(
+            {"global": "短句冷峻，动作落到物件反馈", "battle": "打斗以5~12字短句爆破", "dialogue": "对话留白带潜台词"},
+            ensure_ascii=False,
+        )
+        common_writer = dict(
+            platform_style="qidian_classic",
+            reference_focus="rhythm_action",
+            selected_text="",
+            reference_snippets=[{"book_title": "标杆书", "chapter_title": "第1章", "content": "杯沿磕在案几上。"}],
+            world_bible=long_wb,
+            world_bible_static=st1,
+            character_matrix="## 主角林寒\n冷静克制。",
+            character_matrix_static="## 主角林寒\n冷静克制。",
+            style_fingerprint=style_fp,
+            prev_memory="上一章结尾：林寒推开铁门。",
+            volume_memory="- 第1–5章：逃出青云宗。",
+            open_foreshadows="- [长线伏笔] 残缺铜镜来历",
+            genre="玄幻",
+            example_seed=3,
+        )
+        w1 = build_writer_messages(
+            mode="expand_outline",
+            target_words=1200,
+            instruction="推进拍卖会交锋",
+            draft_text="林寒踏入黑市大厅。",
+            chapter_outline="黑市拍卖行竞拍",
+            style_scene="dialogue",
+            world_bible_dynamic=dy1,
+            **common_writer,
+        )
+        w2 = build_writer_messages(
+            mode="continue",
+            target_words=2600,
+            instruction="引爆幽冥船恶战",
+            draft_text="林寒踏入黑市大厅。\n接着他纵身跃上东海幽冥船。",
+            chapter_outline="东海幽冥船遭遇战",
+            style_scene="battle",
+            world_bible_dynamic=dy2,
+            **common_writer,
+        )
+        # System prompt stays 100% identical across mode & target_words changes
+        self.assertEqual(w1[0]["content"], w2[0]["content"])
+        # Static prefix of user message (everything before dynamic world_bible_dynamic) stays 100% byte-identical
+        marker = "【世界观按需关联设定"
+        self.assertIn(marker, w1[1]["content"])
+        self.assertIn(marker, w2[1]["content"])
+        self.assertEqual(w1[1]["content"].split(marker, 1)[0], w2[1]["content"].split(marker, 1)[0])
+        self.assertIn("约 1200 字", w1[1]["content"])
+        self.assertIn("约 2600 字", w2[1]["content"])
+
+        # 3. build_director_beat_plan_messages: static lore precedes outline & instruction
+        p1 = build_director_beat_plan_messages(
+            chapter_outline="第1版细纲：黑市交易",
+            target_words=1800,
+            platform_style="fanqie_fast",
+            world_bible=long_wb,
+            world_bible_static=st1,
+            world_bible_dynamic=dy1,
+            character_matrix="## 主角林寒\n冷静",
+            character_matrix_static="## 主角林寒\n冷静",
+            prev_memory="上章结尾：门开了。",
+            volume_memory="第一卷：崛起。",
+            benchmark_guide="【对标指南】快节奏",
+            lorebook_text="- [角色] 执事",
+            ledger_text="- [货币] 灵石 100",
+            instruction="偏冷峻",
+            genre="玄幻",
+        )
+        p2 = build_director_beat_plan_messages(
+            chapter_outline="第2版细纲：海战反转",
+            target_words=2400,
+            platform_style="fanqie_fast",
+            world_bible=long_wb,
+            world_bible_static=st2,
+            world_bible_dynamic=dy2,
+            character_matrix="## 主角林寒\n冷静",
+            character_matrix_static="## 主角林寒\n冷静",
+            prev_memory="上章结尾：门开了。",
+            volume_memory="第一卷：崛起。",
+            benchmark_guide="【对标指南】快节奏",
+            lorebook_text="- [角色] 船长",
+            ledger_text="- [货币] 灵石 100",
+            instruction="偏燃爽",
+            genre="玄幻",
+        )
+        self.assertEqual(p1[0]["content"], p2[0]["content"])
+        p_split = "【世界观按需关联设定】"
+        self.assertEqual(p1[1]["content"].split(p_split, 1)[0], p2[1]["content"].split(p_split, 1)[0])
+        self.assertLess(p1[1]["content"].index("【世界观核心设定】"), p1[1]["content"].index("【本章细纲】"))
+
+        # 4. agent_pipeline multi-segment audit shares byte-identical prefix across segments
+        captured: dict = {}
+
+        async def _fake_chat(messages, **kwargs):
+            sc = kwargs.get("scene", "")
+            captured.setdefault(sc, []).append(messages)
+            if sc == "director.critic_audit":
+                return '{"logic_score": 88, "issues": []}'
+            if sc == "director.reader_audit":
+                return '{"thrill_score": 86, "craft_score": 87, "retention_score": 86, "reader_comments": []}'
+            return '{"voice_score": 90, "ooc_warnings": []}'
+
+        long_chapter = ("\n\n".join(f"第{i}段，林寒推开石门，木桌上的灯火微微晃动，脚步声在石阶下停住。" for i in range(1, 180)))
+        with patch.object(ap, "chat_completion", side_effect=_fake_chat):
+            asyncio.run(
+                ap.run_director_pipeline(
+                    long_chapter,
+                    graph_context="林寒与执事结怨",
+                    character_matrix="## 林寒\n冷静克制",
+                    world_bible="## 力量体系\n炼气->筑基",
+                    ledger_text="- 灵石 50",
+                    style_fingerprint="短句冷峻",
+                    auto_patch=False,
+                    genre="玄幻",
+                )
+            )
+        for sc_key in ("director.critic_audit", "director.reader_audit", "director.voice_audit"):
+            calls = captured.get(sc_key, [])
+            self.assertGreaterEqual(len(calls), 2, f"{sc_key} should audit >=2 segments")
+            self.assertEqual(calls[0][0]["content"], calls[1][0]["content"])
+            pre0 = calls[0][1]["content"].split("【待审正文", 1)[0]
+            pre1 = calls[1][1]["content"].split("【待审正文", 1)[0]
+            self.assertEqual(pre0, pre1, f"{sc_key} user static prefix must be byte-identical across segments")
+
+        # 5. slice_block_aligned_tail pins left anchor across appends within block window
+        base_para = "林寒伸手按住刀柄，雨水顺着屋檐滴落在青石板上。\n"
+        txt_short = base_para * 10
+        self.assertEqual(slice_block_aligned_tail(txt_short, min_keep=1200, max_keep=2000), txt_short)
+
+        txt_a = "".join(f"第{i:04d}句正文推进情节内容。\n" for i in range(200))  # ~2600 chars
+        txt_b = txt_a + "追加第一段新写正文内容。\n" * 8
+        txt_c = txt_b + "追加第二段新写正文内容。\n" * 8
+        sl_a = slice_block_aligned_tail(txt_a, min_keep=1200, max_keep=2000)
+        sl_b = slice_block_aligned_tail(txt_b, min_keep=1200, max_keep=2000)
+        sl_c = slice_block_aligned_tail(txt_c, min_keep=1200, max_keep=2000)
+        self.assertGreaterEqual(len(sl_a), 960)
+        self.assertLessEqual(len(sl_a), 2000)
+        self.assertTrue(sl_b.startswith(sl_a), "Appending within the same block must preserve exact leading prefix")
+        self.assertTrue(sl_c.startswith(sl_a), "Continued appends within block must preserve exact leading prefix")
+
+        txt_far = txt_a + ("后续大量新增正文内容推进主线剧情。\n" * 90)
+        sl_far = slice_block_aligned_tail(txt_far, min_keep=1200, max_keep=2000)
+        self.assertLessEqual(len(sl_far), 2000)
+        self.assertGreaterEqual(len(sl_far), 960)
+
+    def test_ai_history_full_cloud_sync_task_tracking_and_story_first_prompts(self):
+        import asyncio
+        from app.database import db_session
+        from app.models import ProjectCreate
+        from app.routers.projects import create_project
+        from app.services.ai_history_service import delete_ai_history, list_ai_history, save_ai_history
+        from app.services.cloud_sync_service import (
+            apply_core_sync_payload,
+            apply_deconstruct_cache_sync_payload,
+            apply_llm_usage_sync_payload,
+            build_core_sync_payload,
+            build_deconstruct_cache_sync_payload,
+            build_llm_usage_sync_payload,
+        )
+        from app.services.moshu_service import build_beat_expand_messages, build_writer_messages
+        from app.services.task_manager import get_task, tracked_task_context
+
+        # 1. Durable AI generation history + cloud sync + tombstone deletion
+        proj = create_project(ProjectCreate(title="历史同步测试书", genre="玄幻", logline="主线推进"))
+        h1 = save_ai_history(
+            kind="world_audit",
+            content="第一版排雷10问结果",
+            title="排雷10问 · v1",
+            project_id=proj["id"],
+        )
+        h2 = save_ai_history(
+            kind="world_audit",
+            content="第二版排雷10问结果",
+            title="排雷10问 · v2",
+            project_id=proj["id"],
+        )
+        listed = list_ai_history(kind="world_audit", project_id=proj["id"])
+        self.assertEqual(len(listed), 2)
+        self.assertEqual(listed[0]["content"], "第二版排雷10问结果")
+
+        core_payload = build_core_sync_payload()
+        self.assertGreaterEqual(len(core_payload.get("ai_generation_history") or []), 2)
+
+        # Delete h1 locally -> writes tombstone -> applying old core_payload must NOT resurrect h1
+        self.assertTrue(delete_ai_history(h1["id"]))
+        apply_core_sync_payload(core_payload)
+        after_del = list_ai_history(kind="world_audit", project_id=proj["id"])
+        self.assertEqual([x["record_uid"] for x in after_del], [h2["record_uid"]])
+
+        # 2. Deconstruct chapters / book reviews / paragraph comments cloud sync round-trip
+        with db_session() as conn:
+            conn.execute(
+                """
+                INSERT INTO deconstruct_chapters (book_key, report_id, chapter_num, title, content, char_count, source_mode, created_at)
+                VALUES ('qidian:sync_cache_1', 0, 1, '第一章', '正文缓存内容测试', 8, 'online', '2026-12-24T10:00:00')
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO book_reviews (book_key, platform, review_id, author, rating, likes, sentiment, title, content, created_at)
+                VALUES ('qidian:sync_cache_1', 'qidian', 'rv_101', '老白', 9.5, 88, 'positive', '节奏爽', '干脆利落不拖沓', '2026-12-24T10:00:00')
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO chapter_paragraph_comments (book_key, chapter_num, para_index, comment_count, top_comments_json, sentiment, updated_at)
+                VALUES ('qidian:sync_cache_1', 1, 3, 42, '["这里真燃"]', 'positive', '2026-12-24T10:00:00')
+                """
+            )
+        dec_bundle = build_deconstruct_cache_sync_payload()
+        with db_session() as conn:
+            conn.execute("DELETE FROM deconstruct_chapters WHERE book_key='qidian:sync_cache_1'")
+            conn.execute("DELETE FROM book_reviews WHERE book_key='qidian:sync_cache_1'")
+            conn.execute("DELETE FROM chapter_paragraph_comments WHERE book_key='qidian:sync_cache_1'")
+        dec_stats = apply_deconstruct_cache_sync_payload(dec_bundle)
+        self.assertGreaterEqual(dec_stats["deconstruct_chapters_count"], 1)
+        self.assertGreaterEqual(dec_stats["book_reviews_count"], 1)
+        self.assertGreaterEqual(dec_stats["para_comments_count"], 1)
+
+        # 3. LLM usage logs independent sync with deduplication
+        with db_session() as conn:
+            conn.execute(
+                """
+                INSERT INTO llm_usage_logs (
+                    tier, model, call_type, scene, scene_label, scene_category,
+                    latency_ms, prompt_tokens, completion_tokens, total_tokens, ok, created_at
+                )
+                VALUES ('writer', 'deepseek-flash', 'chat', 'writer.generate', '正文生成', '写作创作',
+                        800, 1500, 500, 2000, 1, '2026-12-24T11:22:33')
+                """
+            )
+        usage_bundle = build_llm_usage_sync_payload()
+        # Re-applying same bundle must add 0 duplicates
+        dup_res = apply_llm_usage_sync_payload(usage_bundle)
+        self.assertEqual(dup_res["usage_logs_added"], 0)
+        with db_session() as conn:
+            conn.execute("DELETE FROM llm_usage_logs WHERE created_at='2026-12-24T11:22:33'")
+        restored_res = apply_llm_usage_sync_payload(usage_bundle)
+        self.assertEqual(restored_res["usage_logs_added"], 1)
+
+        # 4. tracked_task_context records foreground/streaming tasks into Task Center
+        async def _run_tracked():
+            async with tracked_task_context(task_type="world_audit", title="测试排雷任务") as tid:
+                mid = get_task(tid)
+                self.assertIsNotNone(mid)
+                self.assertEqual(mid["status"], "running")
+            return tid
+
+        finished_tid = asyncio.run(_run_tracked())
+        done_rec = get_task(finished_tid)
+        self.assertIsNotNone(done_rec)
+        self.assertEqual(done_rec["status"], "done")
+
+        # 5. Story-first & anti-micro-detail / anti-hyper-precision rules enforced in writer & beat prompts
+        w_msgs = build_writer_messages(
+            mode="expand_outline",
+            platform_style="qidian_classic",
+            reference_focus="rhythm_action",
+            target_words=2000,
+            instruction="",
+            draft_text="",
+            selected_text="",
+            chapter_outline="直接切入矛盾",
+            reference_snippets=[],
+            world_bible="",
+            character_matrix="",
+            genre="玄幻",
+        )
+        self.assertIn("故事推进与行文流畅第一", w_msgs[0]["content"])
+        self.assertIn("详略得当", w_msgs[0]["content"])
+        b_msgs = build_beat_expand_messages(
+            beat={"beat_no": 1, "scene_type": "battle", "goal": "直入冲突", "target_words": 450},
+            beat_index=1,
+            total_beats=4,
+            written_so_far="",
+            platform_style="qidian_classic",
+            style_block="",
+            character_matrix="",
+            lorebook_text="",
+            ledger_text="",
+            benchmark_guide="",
+            genre="玄幻",
+        )
+        self.assertIn("故事推进与行文流畅第一", b_msgs[0]["content"])
+
+
+
 

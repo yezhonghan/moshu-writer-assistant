@@ -452,6 +452,8 @@ class LocalDesktopBridgeServer {
       final exp = await _intelLogs.exportLlmUsage(
         fmt: fmt == 'json' ? 'json' : 'csv',
         days: days,
+        startDate: qp['start_date'] ?? '',
+        endDate: qp['end_date'] ?? '',
         model: qp['model'] ?? '',
         scene: qp['scene'] ?? '',
         category: qp['category'] ?? '',
@@ -587,11 +589,24 @@ class LocalDesktopBridgeServer {
       try {
         rCnt = await _obj.pushRagLibraryToCloud(s, _db);
       } catch (_) {}
+      try {
+        await _obj.pushDeconstructCacheToCloud(s);
+      } catch (_) {}
+      int usageCnt = 0;
+      try {
+        usageCnt = await _obj.pushLlmUsageToCloud(s);
+      } catch (_) {}
       if (s.storageMode != 'object_storage') {
         s.storageMode = 'object_storage';
         await _db.saveSettings(s);
       }
-      await BridgeHttp.sendJson(res, {'ok': true, 'projects_count': pCnt, 'chapters_count': 0, 'rag_books_count': rCnt});
+      await BridgeHttp.sendJson(res, {
+        'ok': true,
+        'projects_count': pCnt,
+        'chapters_count': 0,
+        'rag_books_count': rCnt,
+        'usage_logs_count': usageCnt,
+      });
       return true;
     }
 
@@ -599,6 +614,13 @@ class LocalDesktopBridgeServer {
       final s = await _db.getSettings();
       final pCnt = await _obj.pullWorkspaceFromCloud(s, _db);
       final disc = await _obj.pullAllDiscoveryFromCloud(s, _db);
+      try {
+        await _obj.pullDeconstructCacheFromCloud(s);
+      } catch (_) {}
+      int usageAdded = 0;
+      try {
+        usageAdded = await _obj.pullLlmUsageFromCloud(s);
+      } catch (_) {}
       if (s.storageMode != 'object_storage') {
         s.storageMode = 'object_storage';
         await _db.saveSettings(s);
@@ -610,6 +632,7 @@ class LocalDesktopBridgeServer {
         'rag_books_count': disc['rag_books'] ?? 0,
         'reports_count': disc['book_reports'] ?? 0,
         'rank_lists_count': disc['rank_lists'] ?? 0,
+        'usage_logs_added': usageAdded,
       });
       return true;
     }

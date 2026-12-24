@@ -922,10 +922,9 @@ void main() {
     await tester.pumpAndSettle();
 
     // 2. Settings Hub -> 5-Theme picker + AI Model Routing pushes dedicated 2nd-level page
-    await tester.runAsync(() async {
-      await tester.tap(find.text('设置').last);
-      await Future.delayed(const Duration(milliseconds: 120));
-    });
+    await tester.tap(find.text('设置').last);
+    await tester.pump();
+    await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 250)));
     await tester.pumpAndSettle();
     expect(find.text('高定配色主题'), findsOneWidget);
     final routingTile = find.text('AI 模型路由（T2 / T1 / T3）');
@@ -941,24 +940,21 @@ void main() {
     await tester.pumpAndSettle();
 
     // 3. Discovery Hub -> Collapsible rank sidebar & RAG Library opens full-screen chunks browser page
-    await tester.runAsync(() async {
-      await tester.tap(find.text('拆书库').last);
-      await Future.delayed(const Duration(milliseconds: 150));
-    });
+    await tester.tap(find.text('拆书库').last);
+    await tester.pump();
+    await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 250)));
     await tester.pumpAndSettle();
     final ragTab = find.textContaining('书库(').first;
     await tester.ensureVisible(ragTab);
     await tester.pumpAndSettle();
-    await tester.runAsync(() async {
-      await tester.tap(ragTab);
-      await Future.delayed(const Duration(milliseconds: 120));
-    });
+    await tester.tap(ragTab);
+    await tester.pump();
+    await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 200)));
     await tester.pumpAndSettle();
     if (find.text('浏览切片').evaluate().isNotEmpty) {
-      await tester.runAsync(() async {
-        await tester.tap(find.text('浏览切片').first);
-        await Future.delayed(const Duration(milliseconds: 120));
-      });
+      await tester.tap(find.text('浏览切片').first);
+      await tester.pump();
+      await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 200)));
       await tester.pumpAndSettle();
       expect(find.byType(Dialog), findsNothing);
       expect(find.byType(AppBar), findsOneWidget);
@@ -966,6 +962,7 @@ void main() {
       await tester.pageBack();
       await tester.pumpAndSettle();
     }
+    await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 200)));
     await tester.pump(const Duration(seconds: 11));
   });
 
@@ -2240,5 +2237,517 @@ void main() {
     expect(recreated.id, isNotNull);
     final tombsAfterRecreate = await db.loadSyncTombstones();
     expect(tombsAfterRecreate.any((t) => t['entity_type'] == 'project' && t['entity_key'] == '移动端墓碑主书'), isFalse);
+
+    // 7. Book report anti-regression protection (chapters_analyzed + updated_at + done status)
+    await db.upsertBookReportsFromCloud([
+      {
+        'book_key': 'qidian:mobile_protect20',
+        'platform': 'qidian',
+        'book_id': '888001',
+        'title': '移动防回退拆书',
+        'chapters_analyzed': 20,
+        'status': 'done',
+        'report_json': '{"ver":"20ch"}',
+        'updated_at': '2026-12-23T12:00:00',
+      }
+    ]);
+    await db.upsertBookReportsFromCloud([
+      {
+        'book_key': 'qidian:mobile_protect20',
+        'platform': 'qidian',
+        'book_id': '888001',
+        'title': '移动防回退拆书',
+        'chapters_analyzed': 10,
+        'status': 'done',
+        'report_json': '{"ver":"10ch_stale"}',
+        'updated_at': '2026-12-24T12:00:00',
+      },
+      {
+        'book_key': 'qidian:mobile_protect20',
+        'platform': 'qidian',
+        'book_id': '888001',
+        'title': '移动防回退拆书',
+        'chapters_analyzed': 20,
+        'status': 'error',
+        'report_json': '',
+        'updated_at': '2026-12-25T12:00:00',
+      },
+    ]);
+    final afterProtected = (await db.listBookReports()).firstWhere((r) => r.bookKey == 'qidian:mobile_protect20');
+    expect(afterProtected.chaptersAnalyzed, 20);
+    expect(afterProtected.reportJson, '{"ver":"20ch"}');
+
+    await db.upsertBookReportsFromCloud([
+      {
+        'book_key': 'qidian:mobile_protect20',
+        'platform': 'qidian',
+        'book_id': '888001',
+        'title': '移动防回退拆书',
+        'chapters_analyzed': 25,
+        'status': 'done',
+        'report_json': '{"ver":"25ch"}',
+        'updated_at': '2026-12-24T15:00:00',
+      }
+    ]);
+    final afterUpgrade = (await db.listBookReports()).firstWhere((r) => r.bookKey == 'qidian:mobile_protect20');
+    expect(afterUpgrade.chaptersAnalyzed, 25);
+    expect(afterUpgrade.reportJson, '{"ver":"25ch"}');
+
+    // 8. Bidirectional discovery merge on mobile push (book reports, wind reports, rank lists)
+    final remoteDisc = <String, dynamic>{
+      'schema_version': 4,
+      'projects': [],
+      'book_deconstruct_reports': [
+        {
+          'book_key': 'qidian:shared1',
+          'title': '双向合并书',
+          'chapters_analyzed': 10,
+          'status': 'done',
+          'report_json': '{"ver":"10ch"}',
+          'exemplars': [{'excerpt': '桌面保留范本'}],
+          'updated_at': '2026-12-23T10:00:00',
+        },
+        {
+          'book_key': 'qidian:desktop_only',
+          'title': '仅桌面拆书',
+          'chapters_analyzed': 12,
+          'status': 'done',
+          'report_json': '{"ver":"desktop"}',
+          'updated_at': '2026-12-23T10:00:00',
+        },
+      ],
+      'trend_wind_reports': [
+        {
+          'title': '桌面风向',
+          'report_md': '# 桌面风向',
+          'created_at': '2026-12-23T10:00:00',
+          'updated_at': '2026-12-23T10:00:00',
+        },
+      ],
+      'rank_lists': [
+        {
+          'source_name': '起点月票榜',
+          'platform': 'qidian',
+          'url': 'https://qidian.com/rank',
+          'created_at': '2026-12-23T10:00:00',
+          'trend_report': '桌面趋势分析',
+          'items': [{'rank_num': 1, 'title': '旧榜一'}],
+        },
+      ],
+    };
+    final discMerged = ObjectStorageService.mergeWorkspacePayload(
+      remoteDisc,
+      const [],
+      localBookReports: [
+        {
+          'book_key': 'qidian:shared1',
+          'title': '双向合并书',
+          'chapters_analyzed': 18,
+          'status': 'done',
+          'report_json': '{"ver":"18ch_mobile"}',
+          'updated_at': '2026-12-24T10:00:00',
+        },
+        {
+          'book_key': 'fanqie:mobile_new',
+          'title': '手机新拆书',
+          'chapters_analyzed': 6,
+          'status': 'done',
+          'report_json': '{"ver":"mobile"}',
+          'updated_at': '2026-12-24T11:00:00',
+        },
+      ],
+      localWindReports: [
+        {
+          'title': '手机新风向',
+          'report_md': '# 手机风向',
+          'created_at': '2026-12-24T10:00:00',
+          'updated_at': '2026-12-24T10:00:00',
+        },
+      ],
+      localRankLists: [
+        {
+          'source_name': '起点月票榜',
+          'platform': 'qidian',
+          'url': 'https://qidian.com/rank',
+          'source_url': 'https://qidian.com/rank',
+          'created_at': '2026-12-24T10:00:00',
+          'items': [{'rank_num': 1, 'title': '新榜一'}],
+        },
+        {
+          'source_name': '番茄新书榜',
+          'platform': 'fanqie',
+          'url': 'https://fanqienovel.com/rank',
+          'source_url': 'https://fanqienovel.com/rank',
+          'created_at': '2026-12-24T11:00:00',
+          'items': [{'rank_num': 1, 'title': '番茄黑马'}],
+        },
+      ],
+    );
+    final mReps = (discMerged['book_deconstruct_reports'] as List).cast<Map<String, dynamic>>();
+    expect(mReps.length, 3);
+    final sharedRep = mReps.firstWhere((r) => r['book_key'] == 'qidian:shared1');
+    expect(sharedRep['chapters_analyzed'], 18);
+    expect((sharedRep['exemplars'] as List).isNotEmpty, isTrue);
+    expect(mReps.any((r) => r['book_key'] == 'fanqie:mobile_new'), isTrue);
+    expect((discMerged['trend_wind_reports'] as List).length, 2);
+    final mRanks = (discMerged['rank_lists'] as List).cast<Map<String, dynamic>>();
+    expect(mRanks.length, 2);
+    final qdRank = mRanks.firstWhere((r) => r['source_name'] == '起点月票榜');
+    expect(qdRank['trend_report'], '桌面趋势分析');
+    expect(((qdRank['items'] as List).first as Map)['title'], '新榜一');
+
+    // 9. exportLlmUsage supports startDate/endDate range filtering
+    final usageSvc = MobileIntelLogService.instance;
+    await usageSvc.clearLlmMetrics();
+    final rawDb = await usageSvc.readyDb();
+    await rawDb.insert('llm_usage_logs', {
+      'tier': 'writer',
+      'model': 'deepseek-flash',
+      'call_type': 'chat',
+      'scene': 'writer.generate',
+      'scene_label': '正文生成',
+      'scene_category': '写作创作',
+      'scene_detail': 'OLD_ROW',
+      'latency_ms': 500,
+      'prompt_tokens': 1000,
+      'completion_tokens': 200,
+      'total_tokens': 1200,
+      'ok': 1,
+      'created_at': '2026-12-10T10:00:00',
+    });
+    await rawDb.insert('llm_usage_logs', {
+      'tier': 'writer',
+      'model': 'deepseek-flash',
+      'call_type': 'chat',
+      'scene': 'writer.generate',
+      'scene_label': '正文生成',
+      'scene_category': '写作创作',
+      'scene_detail': 'IN_RANGE_ROW',
+      'latency_ms': 600,
+      'prompt_tokens': 1000,
+      'completion_tokens': 200,
+      'total_tokens': 1200,
+      'ok': 1,
+      'created_at': '2026-12-22T10:00:00',
+    });
+    final filteredCsv = await usageSvc.exportLlmUsage(
+      fmt: 'csv',
+      startDate: '2026-12-20',
+      endDate: '2026-12-24',
+    );
+    expect(filteredCsv.content, contains('IN_RANGE_ROW'));
+    expect(filteredCsv.content, isNot(contains('OLD_ROW')));
+    await usageSvc.clearLlmMetrics();
+
+    // 10. Re-upserting a deleted book_report or wind_report clears its tombstone cleanly
+    await db.recordSyncTombstone('book_report', 'qidian:recreate1', deletedAt: '2026-12-24T09:00:00');
+    await db.recordSyncTombstone('wind_report', '重生成风向', deletedAt: '2026-12-24T09:00:00');
+    await db.upsertBookReportsFromCloud([
+      {
+        'book_key': 'qidian:recreate1',
+        'platform': 'qidian',
+        'book_id': 'recreate1',
+        'title': '重拆恢复书',
+        'chapters_analyzed': 5,
+        'status': 'done',
+        'report_json': '{"ok":true}',
+        'updated_at': '2026-12-24T10:00:00',
+      },
+    ]);
+    await db.upsertWindReportsFromCloud([
+      {
+        'title': '重生成风向',
+        'platform': 'fanqie',
+        'report_md': '# 新风向',
+        'created_at': '2026-12-24T10:00:00',
+        'updated_at': '2026-12-24T10:00:00',
+      },
+    ]);
+    final tombsAfterReupsert = await db.loadSyncTombstones();
+    expect(tombsAfterReupsert.any((t) => t['entity_type'] == 'book_report' && t['entity_key'] == 'qidian:recreate1'), isFalse);
+    expect(tombsAfterReupsert.any((t) => t['entity_type'] == 'wind_report' && t['entity_key'] == '重生成风向'), isFalse);
+  });
+
+  testWidgets('ProjectAssetsScreen preserves unsaved asset edits when background cloud sync fires', (tester) async {
+    NovelProject? created;
+    await tester.runAsync(() async {
+      created = await LocalDbService.instance.createProject(
+        NovelProject(
+          title: '脏态保护测试书',
+          genre: '玄幻',
+          worldBible: '初始世界观设定',
+          createdAt: '2026-12-24T10:00:00',
+          updatedAt: '2026-12-24T10:00:00',
+        ),
+      );
+    });
+    expect(created?.id, isNotNull);
+
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.themeForPreset('editorial'),
+        home: Scaffold(
+          body: ProjectAssetsScreen(
+            activeProjectId: created!.id,
+            initialDetailOpen: true,
+            onSelectProject: (_) {},
+            onJumpToWriter: (_) {},
+            onOpenFusion: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 250)));
+    await tester.pumpAndSettle();
+
+    final assetField = find.byWidgetPredicate(
+      (w) => w is TextField && w.controller?.text == '初始世界观设定',
+    );
+    expect(assetField, findsOneWidget);
+
+    // User types unsaved edits into worldBible
+    await tester.enterText(assetField, '用户正在手打未保存的新世界观');
+    await tester.pump();
+
+    // Background cloud pull updates SQLite and bumps syncRevision
+    await tester.runAsync(() async {
+      await LocalDbService.instance.updateProject(
+        created!.copyWith(worldBible: '云端拉回的另一份设定', updatedAt: '2026-12-24T12:00:00'),
+      );
+    });
+    ObjectStorageService.instance.syncRevision.value++;
+    await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 200)));
+    await tester.pumpAndSettle();
+
+    // Unsaved edits in editor MUST NOT be overwritten
+    expect(find.text('用户正在手打未保存的新世界观'), findsOneWidget);
+    expect(find.text('云端拉回的另一份设定'), findsNothing);
+  });
+
+  test('Mobile prompt prefix cache stability: static system/prefix split, dedup & block-aligned tail', () {
+    // 1. splitMarkdownStaticAndDynamic: query-invariant static anchors + strict heading dedup
+    final longWb = '## 1. 核心梗与金手指\n斩妖加点面板，每次斩杀可获取寿元。\n\n'
+        '## 2. 冗余地理志\n${'大离王朝疆域辽阔山河壮美。' * 140}\n\n'
+        '## 3. 黑市拍卖行\n入场必须验血灵玉牌，违规者当场处决。\n\n'
+        '## 4. 东海幽冥船\n每月十五子时浮出水面，需持青铜罗盘登船。';
+    final (st1, dy1) = WebnovelEngine.splitMarkdownStaticAndDynamic(
+      longWb,
+      '主角今夜潜入黑市拍卖行竞拍血灵玉牌',
+      staticMaxChars: 400,
+      dynamicMaxChars: 400,
+      alwaysIncludeHints: const ['核心梗', '金手指'],
+    );
+    final (st2, dy2) = WebnovelEngine.splitMarkdownStaticAndDynamic(
+      longWb,
+      '主角持青铜罗盘登上东海幽冥船',
+      staticMaxChars: 400,
+      dynamicMaxChars: 400,
+      alwaysIncludeHints: const ['核心梗', '金手指'],
+    );
+    expect(st1, st2);
+    expect(st1, contains('核心梗与金手指'));
+    expect(dy1, contains('黑市拍卖行'));
+    expect(dy1.contains('核心梗与金手指'), isFalse);
+    expect(dy2, contains('东海幽冥船'));
+    expect(dy2.contains('核心梗与金手指'), isFalse);
+
+    // 2. buildWriterMessages keeps system & static user prefix byte-identical across targetWords, mode & draft edits
+    final styleJson = WebnovelEngine.serializeStyleFingerprint({
+      'global': '全局克制冷峻，动作落到物件反馈',
+      'battle': '战斗短句爆破',
+      'dialogue': '对话留白带潜台词',
+    });
+    final proj = NovelProject(
+      id: 99,
+      title: '缓存前缀测试书',
+      genre: '玄幻',
+      logline: '斩妖加点',
+      worldBible: longWb,
+      characterMatrix: '## 主角林寒\n冷静克制。',
+      styleFingerprint: styleJson,
+      createdAt: '2026-12-24',
+      updatedAt: '2026-12-24',
+    );
+    final m1 = WebnovelEngine.buildWriterMessages(
+      project: proj,
+      mode: 'expand_outline',
+      platformStyle: PlatformStyle.qidianClassic,
+      instruction: '推进黑市拍卖行交锋',
+      draftText: '林寒踏入黑市拍卖行大厅。',
+      chapterOutline: '黑市拍卖行验血灵玉牌',
+      referenceChunks: const [],
+      targetWords: 1200,
+      includeWorldBible: true,
+      includeCharacters: true,
+      styleScene: 'dialogue',
+      prevSummaries: '第1章：林寒离开青云宗',
+      prevChapterTail: '门轴吱呀一声合上。',
+      exampleSeed: 1,
+    );
+    final m2 = WebnovelEngine.buildWriterMessages(
+      project: proj,
+      mode: 'continue',
+      platformStyle: PlatformStyle.qidianClassic,
+      instruction: '引爆东海幽冥船恶战',
+      draftText: '林寒踏入黑市拍卖行大厅。\n随后他手持青铜罗盘跃上东海幽冥船。',
+      chapterOutline: '东海幽冥船遭遇战',
+      referenceChunks: const [],
+      targetWords: 2600,
+      includeWorldBible: true,
+      includeCharacters: true,
+      styleScene: 'battle',
+      prevSummaries: '第1章：林寒离开青云宗',
+      prevChapterTail: '门轴吱呀一声合上。',
+      exampleSeed: 1,
+    );
+    expect(m1[0]['content'], m2[0]['content']);
+    const splitMarker = '【世界观按需关联设定';
+    expect(m1[1]['content'], contains(splitMarker));
+    expect(m2[1]['content'], contains(splitMarker));
+    expect(
+      m1[1]['content']!.split(splitMarker).first,
+      m2[1]['content']!.split(splitMarker).first,
+    );
+    expect(m1[1]['content'], contains('目标约 1200 字'));
+    expect(m2[1]['content'], contains('目标约 2600 字'));
+    expect(m1[1]['content'], contains('对话留白带潜台词'));
+    expect(m2[1]['content'], contains('战斗短句爆破'));
+
+    // 3. sliceBlockAlignedTail pins left anchor across appends within block step
+    final baseBuf = StringBuffer();
+    for (int i = 0; i < 200; i++) {
+      baseBuf.writeln('第${i.toString().padLeft(4, '0')}句正文推进情节内容。');
+    }
+    final txtA = baseBuf.toString();
+    final txtB = '$txtA${'追加第一段新写正文内容。\n' * 8}';
+    final txtC = '$txtB${'追加第二段新写正文内容。\n' * 8}';
+    final slA = WebnovelEngine.sliceBlockAlignedTail(txtA, minKeep: 1200, maxKeep: 2000);
+    final slB = WebnovelEngine.sliceBlockAlignedTail(txtB, minKeep: 1200, maxKeep: 2000);
+    final slC = WebnovelEngine.sliceBlockAlignedTail(txtC, minKeep: 1200, maxKeep: 2000);
+    expect(slA.length, inInclusiveRange(960, 2000));
+    expect(slB.startsWith(slA), isTrue);
+    expect(slC.startsWith(slA), isTrue);
+
+    final txtFar = '$txtA${'后续大量新增正文内容推进主线剧情。\n' * 90}';
+    final slFar = WebnovelEngine.sliceBlockAlignedTail(txtFar, minKeep: 1200, maxKeep: 2000);
+    expect(slFar.length, inInclusiveRange(960, 2000));
+
+    // 4. Story-first & pacing rules enforced in mobile system prompt (kept compact < 900 chars)
+    expect(m1[0]['content'], contains('故事推进与行文流畅第一'));
+    expect(m1[0]['content'], contains('详略得当'));
+    expect(m1[0]['content']!.length, lessThan(900));
+  });
+
+  test('Mobile ai_generation_history persistence, cloud merge & tombstone deletion', () async {
+    final db = LocalDbService.instance;
+    final p = await db.createProject(
+      NovelProject(
+        title: '移动历史测试书',
+        genre: '玄幻',
+        createdAt: '2026-12-24T10:00:00',
+        updatedAt: '2026-12-24T10:00:00',
+      ),
+    );
+    final saved1 = await db.saveAiHistory(
+      kind: 'world_audit',
+      content: '移动端排雷第一版',
+      title: '排雷v1',
+      projectId: p.id!,
+    );
+    final saved2 = await db.saveAiHistory(
+      kind: 'world_audit',
+      content: '移动端排雷第二版',
+      title: '排雷v2',
+      projectId: p.id!,
+    );
+    final list = await db.listAiHistory(kind: 'world_audit', projectId: p.id);
+    expect(list.length, 2);
+    expect(list.first['content'], '移动端排雷第二版');
+
+    // Delete saved1 writes ai_history tombstone; mergeWorkspacePayload prunes it from remote
+    expect(await db.deleteAiHistory(saved1['id'] as int), isTrue);
+    final tombs = await db.loadSyncTombstones();
+    final merged = ObjectStorageService.mergeWorkspacePayload(
+      {
+        'schema_version': 4,
+        'projects': [],
+        'ai_generation_history': [saved1, saved2],
+      },
+      const [],
+      localTombstones: tombs,
+      localAiHistory: await db.listAiHistory(kind: 'world_audit', projectId: p.id),
+    );
+    final mergedHist = (merged['ai_generation_history'] as List).cast<Map<String, dynamic>>();
+    expect(mergedHist.any((x) => x['record_uid'] == saved1['record_uid']), isFalse);
+    expect(mergedHist.any((x) => x['record_uid'] == saved2['record_uid']), isTrue);
+
+    // applyCoreTombstonesToLocalDb removes ai_generation_history covered by remote tombstone
+    final tombDel = await db.applyCoreTombstonesToLocalDb({
+      ('ai_history', saved2['record_uid'].toString()): '2026-12-31T23:59:59',
+    });
+    expect(tombDel, greaterThanOrEqualTo(1));
+    expect((await db.listAiHistory(kind: 'world_audit', projectId: p.id)), isEmpty);
+
+    // exportFullBackupJson & importFullBackupBytes round-trip ai_generation_history and clear tombstones
+    final saved3 = await db.saveAiHistory(
+      kind: 'world_audit',
+      content: '备份恢复排雷记录',
+      title: '排雷v3',
+      projectId: p.id!,
+    );
+    final fullBackup = await db.exportFullBackupJson();
+    expect((fullBackup['ai_generation_history'] as List).any((x) => (x as Map)['record_uid'] == saved3['record_uid']), isTrue);
+    await db.deleteAiHistory(saved3['id'] as int);
+    final backupGz = GZipEncoder().encode(utf8.encode(jsonEncode(fullBackup)));
+    await db.importFullBackupBytes(backupGz);
+    final afterRestore = await db.listAiHistory(kind: 'world_audit', projectId: p.id);
+    expect(afterRestore.any((x) => x['record_uid'] == saved3['record_uid']), isTrue);
+
+    // applyDeconstructCachePayload round-trip for chapters, reviews & paragraph comments
+    final cacheStats = await ObjectStorageService.instance.applyDeconstructCachePayload({
+      'deconstruct_chapters': [
+        {
+          'book_key': 'qidian:mob_cache_1',
+          'chapter_num': 1,
+          'title': '第一章',
+          'content': '移动端同步缓存章节正文',
+          'char_count': 11,
+          'source_mode': 'online_free_chapters',
+          'created_at': '2026-12-24T12:00:00',
+        },
+      ],
+      'book_reviews': [
+        {
+          'book_key': 'qidian:mob_cache_1',
+          'platform': 'qidian',
+          'review_id': 'mrv_1',
+          'author': '书友A',
+          'rating': 9.0,
+          'likes': 20,
+          'sentiment': 'positive',
+          'title': '节奏稳',
+          'content': '推进很快不水字',
+          'created_at': '2026-12-24T12:00:00',
+        },
+      ],
+      'chapter_paragraph_comments': [
+        {
+          'book_key': 'qidian:mob_cache_1',
+          'chapter_num': 1,
+          'para_index': 2,
+          'comment_count': 15,
+          'top_comments_json': '["高能"]',
+          'sentiment': 'positive',
+          'updated_at': '2026-12-24T12:00:00',
+        },
+      ],
+    });
+    expect(cacheStats['deconstruct_chapters'], 1);
+    expect(cacheStats['book_reviews'], 1);
+    expect(cacheStats['para_comments'], 1);
   });
 }

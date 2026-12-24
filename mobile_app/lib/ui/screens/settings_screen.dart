@@ -957,7 +957,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             }
                             await _db.saveSettings(s);
                             final cnt = await _obj.pushWorkspaceToCloud(s, _db);
-                            if (mounted) setState(() => _objStatus = '已上传 $cnt 部作品到对象存储（sync/moshu_cloud_sync.json）');
+                            try {
+                              await _obj.pushRagLibraryToCloud(s, _db);
+                            } catch (_) {}
+                            try {
+                              await _obj.pushDeconstructCacheToCloud(s);
+                            } catch (_) {}
+                            try {
+                              await _obj.pushLlmUsageToCloud(s);
+                            } catch (_) {}
+                            if (mounted) setState(() => _objStatus = '已上传 $cnt 部作品、历史、拆书缓存与调用流水到对象存储');
                           } catch (e) {
                             if (mounted) setState(() => _objStatus = '云同步上传失败: $e');
                           } finally {
@@ -1003,6 +1012,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             var disc = const <String, int>{};
                             try {
                               disc = await _obj.pullAllDiscoveryFromCloud(s, _db);
+                            } catch (_) {}
+                            try {
+                              await _obj.pullDeconstructCacheFromCloud(s);
+                            } catch (_) {}
+                            try {
+                              await _obj.pullLlmUsageFromCloud(s);
                             } catch (_) {}
                             final ragCnt = disc['rag_books'] ?? 0;
                             final repCnt = disc['book_reports'] ?? 0;
@@ -1569,7 +1584,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                         final s = _collectSettings();
                                         await _db.saveSettings(s);
                                         final cnt = await _obj.pushWorkspaceToCloud(s, _db);
-                                        if (mounted) setState(() => _objStatus = '已上传 $cnt 部作品到对象存储（sync/moshu_cloud_sync.json）');
+                                        try {
+                                          await _obj.pushRagLibraryToCloud(s, _db);
+                                        } catch (_) {}
+                                        try {
+                                          await _obj.pushDeconstructCacheToCloud(s);
+                                        } catch (_) {}
+                                        try {
+                                          await _obj.pushLlmUsageToCloud(s);
+                                        } catch (_) {}
+                                        if (mounted) setState(() => _objStatus = '已上传 $cnt 部作品、历史、拆书缓存与调用流水到对象存储');
                                       } catch (e) {
                                         if (mounted) setState(() => _objStatus = '云同步上传失败: $e');
                                       } finally {
@@ -1606,7 +1630,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                         final s = _collectSettings();
                                         await _db.saveSettings(s);
                                         final cnt = await _obj.pullWorkspaceFromCloud(s, _db);
-                                        if (mounted) setState(() => _objStatus = '已从对象存储拉取并合并 $cnt 部作品到本地');
+                                        try {
+                                          await _obj.pullDeconstructCacheFromCloud(s);
+                                        } catch (_) {}
+                                        try {
+                                          await _obj.pullLlmUsageFromCloud(s);
+                                        } catch (_) {}
+                                        if (mounted) setState(() => _objStatus = '已从对象存储拉取并合并 $cnt 部作品、历史与调用流水到本地');
                                       } catch (e) {
                                         if (mounted) setState(() => _objStatus = '云同步拉取失败: $e');
                                       } finally {

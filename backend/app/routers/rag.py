@@ -450,21 +450,29 @@ async def fuse_books(payload: FuseBooksRequest):
             "content": f"请融合以下作品生成 3 套差异化新书选题：{focus_line}\n\n{joined}",
         },
     ]
-    raw = await chat_completion(
-        messages,
-        temperature=0.75,
-        tier="architect",
-        scene="rag.fuse_books",
-        scene_detail=" + ".join(source_titles)[:80],
-    )
-    if not raw or not raw.strip():
+    from ..services.task_manager import tracked_task_context
+
+    async with tracked_task_context(
+        task_type="fuse_books",
+        title=f"多本融合选题：{' + '.join(source_titles)[:45]}",
+        detail="正在杂交多本爆款基因生成 3 套差异化立项方案...",
+        done_detail="多本融合方案已生成并存入融合历史",
+    ):
         raw = await chat_completion(
             messages,
             temperature=0.75,
-            tier="writer",
+            tier="architect",
             scene="rag.fuse_books",
             scene_detail=" + ".join(source_titles)[:80],
         )
+        if not raw or not raw.strip():
+            raw = await chat_completion(
+                messages,
+                temperature=0.75,
+                tier="writer",
+                scene="rag.fuse_books",
+                scene_detail=" + ".join(source_titles)[:80],
+            )
     data = _repair_and_parse_json_obj(raw)
     if not isinstance(data, dict):
         raise HTTPException(status_code=400, detail="未能解析出融合选题方案，请重试")
@@ -571,21 +579,29 @@ async def refine_fusion_proposals(payload: FusionRefineRequest):
         },
     ]
 
-    raw = await chat_completion(
-        messages,
-        temperature=0.7,
-        tier="architect",
-        scene="rag.fusion_refine",
-        scene_detail=src_line[:80],
-    )
-    if not raw or not raw.strip():
+    from ..services.task_manager import tracked_task_context
+
+    async with tracked_task_context(
+        task_type="fusion_refine",
+        title=f"融合方案二次迭代：{src_line[:40]}",
+        detail=f"按指令微调：{instruction[:40]}",
+        done_detail="融合方案二次迭代已完成",
+    ):
         raw = await chat_completion(
             messages,
             temperature=0.7,
-            tier="writer",
+            tier="architect",
             scene="rag.fusion_refine",
             scene_detail=src_line[:80],
         )
+        if not raw or not raw.strip():
+            raw = await chat_completion(
+                messages,
+                temperature=0.7,
+                tier="writer",
+                scene="rag.fusion_refine",
+                scene_detail=src_line[:80],
+            )
     data = _repair_and_parse_json_obj(raw)
     if not isinstance(data, dict) or not isinstance(data.get("proposals"), list) or not data["proposals"]:
         raise HTTPException(status_code=400, detail="融合方案二次调整解析失败，请重试")

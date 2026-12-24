@@ -779,18 +779,29 @@ class WebnovelEngine {
     return 'global';
   }
 
-  static String resolveStyleForScene(String raw, {String styleScene = 'auto', String hintText = ''}) {
+  static (String globalBlock, String sceneBlock) splitStyleForScene(
+    String raw, {
+    String styleScene = 'auto',
+    String hintText = '',
+  }) {
+    if (raw.trim().isEmpty) return ('', '');
     final scenes = parseStyleFingerprint(raw);
-    final blocks = <String>[];
-    if ((scenes['global'] ?? '').trim().isNotEmpty) {
-      blocks.add('【全局基础文风与个人禁忌（必须严格执行）】\n${_clip(scenes['global']!.trim(), 1200)}');
-    }
+    final globalText = (scenes['global'] ?? '').trim();
+    final globalBlock = globalText.isNotEmpty
+        ? '【全局基础文风与个人禁忌（必须严格执行）】\n${_clip(globalText, 1200)}'
+        : '';
     final target = styleScene == 'auto' ? _inferStyleScene(hintText) : styleScene;
+    String sceneBlock = '';
     if (target != 'global' && (scenes[target] ?? '').trim().isNotEmpty) {
       final label = styleSceneMeta.firstWhere((m) => m['key'] == target, orElse: () => {'label': target})['label']!;
-      blocks.add('【当前场景专属文风约束：$label（优先严格贴合）】\n${_clip(scenes[target]!.trim(), 1000)}');
+      sceneBlock = '【当前场景专属文风约束：$label（优先严格贴合）】\n${_clip(scenes[target]!.trim(), 1000)}';
     }
-    return blocks.join('\n\n');
+    return (globalBlock, sceneBlock);
+  }
+
+  static String resolveStyleForScene(String raw, {String styleScene = 'auto', String hintText = ''}) {
+    final (g, s) = splitStyleForScene(raw, styleScene: styleScene, hintText: hintText);
+    return [if (g.isNotEmpty) g, if (s.isNotEmpty) s].join('\n\n');
   }
 
   static List<Map<String, String>> buildStyleExtractMessages(String samples, {String sceneType = 'all'}) {
@@ -908,18 +919,159 @@ class WebnovelEngine {
     return chosen.map((e) => e.body).join('\n\n');
   }
 
+  /// Split Markdown asset into (staticAnchorPart, dynamicRecalledPart) with strict heading deduplication.
+  /// `staticAnchorPart` depends ONLY on `md` & `alwaysIncludeHints`, staying byte-identical for Prompt Prefix Caching.
+  static (String staticPart, String dynamicPart) splitMarkdownStaticAndDynamic(
+    String md,
+    String queryBlob, {
+    int staticMaxChars = 1600,
+    int dynamicMaxChars = 1000,
+    List<String> alwaysIncludeHints = const [],
+  }) {
+    final text = md.trim();
+    if (text.isEmpty) return ('', '');
+    if (text.length <= staticMaxChars) return (text, '');
+    final headingReg = RegExp(r'^(#{1,4}\s+.+)$', multiLine: true);
+    final matches = headingReg.allMatches(text).toList();
+    if (matches.isEmpty) return (_clip(text, staticMaxChars), '');
+
+    final sections = <MapEntry<String, String>>[];
+    if (matches.first.start > 0) {
+      final pre = text.substring(0, matches.first.start).trim();
+      if (pre.isNotEmpty) sections.add(MapEntry('核心概述', pre));
+    }
+    for (int i = 0; i < matches.length; i++) {
+      final end = i + 1 < matches.length ? matches[i + 1].start : text.length;
+      final body = text.substring(matches[i].start, end).trim();
+      if (body.isNotEmpty) {
+        sections.add(MapEntry(matches[i].group(1)!.trim(), body));
+      }
+    }
+    if (sections.length <= 1) return (_clip(text, staticMaxChars), '');
+
+    final staticChosen = <({int idx, String body})>[];
+    final staticIndices = <int>{};
+    final staticHeadings = <String>{};
+    int usedStatic = 0;
+    for (int i = 0; i < sections.length; i++) {
+      final h = sections[i].key;
+      final b = sections[i].value;
+      if (!(i == 0 || alwaysIncludeHints.any((hint) => h.contains(hint)))) continue;
+      final remain = staticMaxChars - usedStatic;
+      if (remain < 80) break;
+      final piece = b.length <= remain ? b : b.substring(0, remain);
+      if (piece.trim().isEmpty) continue;
+      staticChosen.add((idx: i, body: piece));
+      staticIndices.add(i);
+      if (h.isNotEmpty) staticHeadings.add(h);
+      usedStatic += piece.length + 2;
+      if (staticMaxChars - usedStatic < 40) break;
+    }
+    final staticPart = staticChosen.map((e) => e.body).join('\n\n');
+    if (dynamicMaxChars <= 0 || queryBlob.trim().isEmpty) return (staticPart, '');
+
+    const stopWords = <String>{
+      '我们', '你们', '他们', '自己', '这个', '那个', '什么', '怎么', '一个', '已经',
+      '开始', '之后', '之前', '然后', '但是', '因为', '所以', '如果', '只是', '没有',
+      '不是', '就是', '这里', '那里', '本章', '章节', '剧情', '核心', '目标', '推进',
+      '主角', '镜头', '需要', '可以', '准备', '今夜', '孤身',
+    };
+    final kwFreq = <String, int>{};
+    for (final m in RegExp(r'[\u4e00-\u9fff]{2,}|[A-Za-z0-9_]{2,}').allMatches(queryBlob)) {
+      final run = m.group(0)!;
+      if (RegExp(r'^[A-Za-z0-9_]+$').hasMatch(run)) {
+        kwFreq[run] = (kwFreq[run] ?? 0) + 1;
+        continue;
+      }
+      if (run.length <= 4 && !stopWords.contains(run)) {
+        kwFreq[run] = (kwFreq[run] ?? 0) + 1;
+      }
+      for (final n in const [3, 2]) {
+        if (run.length < n) continue;
+        for (int i = 0; i <= run.length - n; i++) {
+          final gram = run.substring(i, i + n);
+          if (!stopWords.contains(gram)) {
+            kwFreq[gram] = (kwFreq[gram] ?? 0) + 1;
+          }
+        }
+      }
+    }
+    final keywords = kwFreq.keys.toList()
+      ..sort((a, b) => (kwFreq[b] ?? 0) != (kwFreq[a] ?? 0)
+          ? (kwFreq[b] ?? 0).compareTo(kwFreq[a] ?? 0)
+          : b.length.compareTo(a.length));
+    final topKeywords = keywords.take(64).toList();
+    if (topKeywords.isEmpty) return (staticPart, '');
+
+    final scored = <({double score, int idx, String body})>[];
+    for (int i = 0; i < sections.length; i++) {
+      final h = sections[i].key;
+      final b = sections[i].value;
+      if (staticIndices.contains(i) || (h.isNotEmpty && staticHeadings.contains(h))) continue;
+      double sc = 0;
+      for (final kw in topKeywords) {
+        final lenWeight = kw.length >= 3 ? 1.3 : 1.0;
+        if (h.contains(kw)) {
+          sc += 7.5 * lenWeight;
+        } else if (b.contains(kw)) {
+          sc += 1.5 * lenWeight;
+        }
+      }
+      if (sc <= 0) continue;
+      scored.add((score: sc, idx: i, body: b));
+    }
+    if (scored.isEmpty) return (staticPart, '');
+    scored.sort((a, b) => b.score != a.score ? b.score.compareTo(a.score) : a.idx.compareTo(b.idx));
+
+    final dynChosen = <({int idx, String body})>[];
+    int usedDyn = 0;
+    for (final item in scored) {
+      final remain = dynamicMaxChars - usedDyn;
+      if (remain < 80) break;
+      final piece = item.body.length <= remain ? item.body : item.body.substring(0, remain);
+      if (piece.trim().isEmpty) continue;
+      dynChosen.add((idx: item.idx, body: piece));
+      usedDyn += piece.length + 2;
+      if (dynamicMaxChars - usedDyn < 40) break;
+    }
+    dynChosen.sort((a, b) => a.idx.compareTo(b.idx));
+    return (staticPart, dynChosen.map((e) => e.body).join('\n\n'));
+  }
+
+  /// Block-aligned sliding tail window that keeps the leading prefix byte-identical across incremental appends.
+  static String sliceBlockAlignedTail(
+    String text, {
+    int minKeep = 1200,
+    int maxKeep = 2000,
+  }) {
+    if (text.isEmpty) return '';
+    final effMax = max(200, maxKeep);
+    final effMin = effMax > 200 ? max(100, min(minKeep, effMax - 100)) : max(50, effMax ~/ 2);
+    final step = max(100, effMax - effMin);
+    final n = text.length;
+    if (n <= effMax) return text;
+    final baseStart = ((n - effMin) ~/ step) * step;
+    var start = baseStart;
+    final searchEnd = min(n, baseStart + 48);
+    final nl = text.indexOf('\n', baseStart);
+    if (nl != -1 && nl < searchEnd && (nl + 1) < n && (n - (nl + 1)) >= (effMin * 0.8).floor()) {
+      start = nl + 1;
+    }
+    return text.substring(start);
+  }
+
   static List<(String, String)> _positiveCraftExamples = [
     (
-      '劣质套壳（禁止）：“他眼神微眯，指节发白，心中掀起惊涛骇浪，空气仿佛凝固了。就在这时，他嘴角微微上扬，不是愤怒，而是冷笑。”',
-      '白金质感（效仿）：“杯沿磕在案几上，茶水晃出半指宽的湿痕。他把茶碗推远两寸，视线从对方腰间玉牌移到那张发红的脸上：‘价钱不对。’”',
+      '拖沓套壳（禁止）：“他眼神微眯，指节发白，先把茶碗推远两寸，左脚前踏半寸，运转效率提升了0.37%，久久没有开口。”',
+      '推进流畅（效仿）：“他放下茶碗，把账本直接推到掌柜面前：‘少算了三成。今天要么补齐，要么我去内堂找周管事对账。’掌柜脸色一僵。”',
     ),
     (
-      '劣质套壳（禁止）：“他心头一震，不由得倒吸一口凉气，全场哗然，气氛瞬间压抑。他缓缓抬眼，眼中闪过一丝寒光。”',
-      '白金质感（效仿）：“门轴吱呀一声，尘土从门框上簌簌落下，落了他一肩。他伸手抵住门板，没急着进，先拿指腹蹭掉门槛上那枚新脚印的泥边。”',
+      '拖沓套壳（禁止）：“他心头一震，不由得倒吸一口凉气，全场哗然，盯着门缝灰尘看了三秒才缓缓抬眼。”',
+      '推进流畅（效仿）：“柴房门被人一脚踹开，林虎带着护院堵在门口。林越没起身，只扫了眼对方腰间徽记：‘来得正好，我正缺个陪练。’”',
     ),
     (
-      '劣质套壳（禁止）：“灯光昏暗，他感到一阵不安，仿佛有什么不好的预感，思绪万千。”',
-      '白金质感（效仿）：“灯芯爆了个火花，窗棂上的影子跟着一晃。他伸手把灯罩往里推了半寸，风从窗缝里钻进来，吹得纸角啪嗒一声贴回窗框。”',
+      '拖沓套壳（禁止）：“灯光昏暗，他感到一阵不安，把灯罩往里推了半寸，思绪万千，久久无法平静。”',
+      '推进流畅（效仿）：“院墙外刚落下一道黑影，他吹熄油灯，拔出枕下短刀，贴着门框等对方推门。”',
     ),
   ];
 
@@ -983,60 +1135,80 @@ class WebnovelEngine {
     final pair = _positiveCraftExamples[exampleSeed.abs() % _positiveCraftExamples.length];
 
     final isBeatMode = mode == 'beat_sheet';
+    final prepW = (targetWords * 0.2).round();
+    final climaxW = (targetWords * 0.6).round();
+    final hookW = max(150, targetWords - prepW - climaxW);
+
+    // Pure static system prompt (zero targetWords / mode numbers) so switching modes or word count
+    // preserves 100% KV Prefix Cache across continuations and re-rolls.
     final sysSb = StringBuffer();
     if (isBeatMode) {
       sysSb
         ..writeln('你是职业网文两段式工业化编剧（当前赛道：${track['label']}）。严禁撰写连贯小说正文！')
         ..writeln(styleGuide)
         ..writeln(track['craft_rule']!)
-        ..writeln('请仅输出可直接落笔的结构化章节细纲/节拍骨架（对应约 $targetWords 字正文的体量），不要寒暄。');
+        ..writeln('请仅输出紧扣故事推进、详略得当的结构化章节细纲/节拍骨架，开局直入冲突，不要寒暄。');
     } else {
-      final prepW = (targetWords * 0.3).round();
-      final climaxW = (targetWords * 0.5).round();
-      final hookW = max(150, targetWords - prepW - climaxW);
       sysSb
         ..writeln('你是职业网文白金作家，严格按以下规则直接输出小说正文（禁输出标题、前言或任何解释）：')
-        ..writeln('1. $styleGuide')
-        ..writeln('2. ${track['craft_rule']!}')
-        ..writeln('3. 视听质感与去套壳（禁止心理播报、万能比喻、廉价震惊与伪深沉排比）：')
+        ..writeln('1. 故事推进与行文流畅第一：快速入题、详略得当，过场一笔带过，核心冲突写透；严禁堆砌“半寸/两寸/反复摆弄物件”等无用微细节与“0.00%/零点几”等无意义精确数值。')
+        ..writeln('2. $styleGuide')
+        ..writeln('3. ${track['craft_rule']!}')
+        ..writeln('4. 自然去套壳（关键处利落落笔，禁心理播报与万能比喻）：')
         ..writeln('   - ${pair.$1}')
         ..writeln('   - ${pair.$2}')
-        ..writeln('4. 对话与手机端节奏：单段不超过 $maxParaChars 字；长短句交错，杜绝连续三段同主语开头；台词自带动作与口癖，砍掉冗余“XXX道”；章尾必须卡在具体动作、爆点台词或悬念画面，严禁总结升华。')
-        ..writeln('5. 篇幅配比（模式：$mode）：目标约 $targetWords 字（建议 $paraMin~$paraMax 段；铺垫约 $prepW 字 → 核心冲突约 $climaxW 字 → 余波与钩子约 $hookW 字）。')
-        ..writeln('6. 风格约束仲裁优先级：平台流派 > 专属文风指纹 > 题材看点 > 对标指南。');
+        ..writeln('5. 节奏与收尾：单段不超过 $maxParaChars 字；句式自然流畅，台词干脆推进剧情，章尾卡在转折/台词/悬念，禁总结升华。');
     }
 
-    final userSb = StringBuffer();
+    final queryBlob = '$chapterOutline\n${draftText.length > 800 ? draftText.substring(draftText.length - 800) : draftText}\n$instruction';
+    String globalStyleBlk = '';
+    String sceneStyleBlk = '';
+    String wbStatic = '';
+    String wbDynamic = '';
+    String cmStatic = '';
+    String cmDynamic = '';
     if (project != null) {
-      userSb.writeln('【当前作品】《${project.title}》（${project.genre}）');
-      if (project.logline.isNotEmpty) userSb.writeln('核心梗：${_clip(project.logline, 400)}');
       if (includeStyleFingerprint && project.styleFingerprint.isNotEmpty) {
-        final resolved = resolveStyleForScene(
+        final (g, s) = splitStyleForScene(
           project.styleFingerprint,
           styleScene: styleScene,
           hintText: '$chapterOutline\n$instruction',
         );
-        if (resolved.isNotEmpty) userSb.writeln('\n$resolved');
+        globalStyleBlk = g;
+        sceneStyleBlk = s;
       }
-      final queryBlob = '$chapterOutline\n${draftText.length > 800 ? draftText.substring(draftText.length - 800) : draftText}\n$instruction';
       if (includeWorldBible && project.worldBible.isNotEmpty) {
-        final wb = selectRelevantMarkdownSections(
+        final (st, dy) = splitMarkdownStaticAndDynamic(
           project.worldBible,
           queryBlob,
-          maxChars: 2200,
-          alwaysIncludeHints: const ['核心梗', '金手指', '力量体系', '刻度尺', '毒点避坑'],
+          staticMaxChars: 1600,
+          dynamicMaxChars: 1000,
+          alwaysIncludeHints: const ['核心梗', '金手指', '力量体系', '刻度尺', '毒点避坑', '避坑红线'],
         );
-        userSb.writeln('\n【世界观相关设定（按需抽取，严禁违背）】\n$wb');
+        wbStatic = st;
+        wbDynamic = dy;
       }
       if (includeCharacters && project.characterMatrix.isNotEmpty) {
-        final cm = selectRelevantMarkdownSections(
+        final (st, dy) = splitMarkdownStaticAndDynamic(
           project.characterMatrix,
           queryBlob,
-          maxChars: 2000,
+          staticMaxChars: 1400,
+          dynamicMaxChars: 1000,
           alwaysIncludeHints: const ['主角', '核心角色', '男主'],
         );
-        userSb.writeln('\n【相关人物卡与口癖（严禁 OOC）】\n$cm');
+        cmStatic = st;
+        cmDynamic = dy;
       }
+    }
+
+    // === 1. STATIC PREFIX (project/chapter-invariant: byte-identical across continuations & re-rolls) ===
+    final userSb = StringBuffer();
+    if (project != null) {
+      userSb.writeln('【当前作品】《${project.title}》（${project.genre}）');
+      if (project.logline.isNotEmpty) userSb.writeln('核心梗：${_clip(project.logline, 400)}');
+      if (globalStyleBlk.isNotEmpty) userSb.writeln('\n$globalStyleBlk');
+      if (wbStatic.isNotEmpty) userSb.writeln('\n【世界观核心设定（严禁违背）】\n$wbStatic');
+      if (cmStatic.isNotEmpty) userSb.writeln('\n【核心人物卡与口癖（严禁 OOC）】\n$cmStatic');
       if (volumeMemories.isNotEmpty) {
         final recentVms = volumeMemories.length > 4
             ? volumeMemories.sublist(volumeMemories.length - 4)
@@ -1069,11 +1241,21 @@ class WebnovelEngine {
       }
     }
 
+    // === 2. DYNAMIC SUFFIX (recalled sections, scene style, outline, block-aligned draft & task) ===
+    if (wbDynamic.isNotEmpty) {
+      userSb.writeln('\n【世界观按需关联设定（与当前场景相关）】\n$wbDynamic');
+    }
+    if (cmDynamic.isNotEmpty) {
+      userSb.writeln('\n【关联出场人物卡】\n$cmDynamic');
+    }
+    if (sceneStyleBlk.isNotEmpty) {
+      userSb.writeln('\n$sceneStyleBlk');
+    }
     if (chapterOutline.trim().isNotEmpty) {
       userSb.writeln('\n【本章细纲】\n${_clip(chapterOutline.trim(), 2200)}');
     }
     if (draftText.trim().isNotEmpty) {
-      final tail = draftText.length > 1800 ? draftText.substring(draftText.length - 1800) : draftText;
+      final tail = sliceBlockAlignedTail(draftText, minKeep: 1200, maxKeep: 2000);
       userSb.writeln('\n【已有正文末尾（紧接此处续写，禁复述已写句）】\n$tail');
     }
     if (instruction.trim().isNotEmpty) {
@@ -1087,14 +1269,14 @@ class WebnovelEngine {
     }
     if (!isBeatMode) {
       userSb.writeln(
-        '\n【落笔前 3 项底线（最高优先级）】\n'
-        '① 篇幅落在约 $targetWords 字（建议 $paraMin~$paraMax 个短段），不欠写不严重超写；\n'
-        '② 情绪与反应落到具体动作、呼吸与物件反馈，杜绝心理播报、万能过渡词、廉价比喻与三连短句排比；\n'
-        '③ 结尾卡在具体动作、爆点台词或悬念画面，禁止总结升华句。',
+        '\n【落笔前 3 项底线（最高优先级 | 模式：$mode）】\n'
+        '① 故事推进与详略得当：快速入题不水铺垫，目标约 $targetWords 字（建议 $paraMin~$paraMax 个短段；快速切入约 $prepW 字 → 核心推进约 $climaxW 字 → 兑现与钩子约 $hookW 字）；\n'
+        '② 行文流畅克制无用细节：严禁水“半寸/两寸/反复端茶”微动作与无意义精确小数（如 0.00%），杜绝心理播报与廉价套壳词；\n'
+        '③ 结尾卡在实质剧情转折、爆点台词或悬念画面，禁止总结升华句。',
       );
     } else {
       userSb.writeln(
-        '\n【节拍骨架输出校验（最高优先级）】\n'
+        '\n【节拍骨架输出校验（最高优先级 | 对应约 $targetWords 字正文体量）】\n'
         '① 仅输出结构化 Markdown 节拍细纲（推荐 4~6 拍：1.入场困境/信息差 -> 2.试探与拉扯 -> 3.先抑后扬转折 -> 4.高潮爆发 -> 5.章末硬钩子）；\n'
         '② 每拍标明 POV角色、关键动作锚点、信息差变化与目标字数；\n'
         '③ 严禁直接写成连续小说正文！',

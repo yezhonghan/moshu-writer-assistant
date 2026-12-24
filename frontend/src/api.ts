@@ -1220,3 +1220,32 @@ export const v4Api = {
     }),
 };
 
+export const aiHistoryApi = {
+  list: (params: { kind?: string; project_id?: number; chapter_id?: number; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params.kind) qs.set('kind', params.kind);
+    if (params.project_id !== undefined) qs.set('project_id', String(params.project_id));
+    if (params.chapter_id !== undefined) qs.set('chapter_id', String(params.chapter_id));
+    if (params.limit !== undefined) qs.set('limit', String(params.limit));
+    return request<{ items: import('./types').AiGenerationHistoryItem[] }>(
+      `/api/projects/ai-history?${qs.toString()}`
+    );
+  },
+  save: (data: {
+    kind: string;
+    content: unknown;
+    title?: string;
+    project_id?: number | null;
+    chapter_id?: number | null;
+    meta?: Record<string, unknown>;
+    record_uid?: string;
+  }) =>
+    request<{ ok: boolean; item: import('./types').AiGenerationHistoryItem }>('/api/projects/ai-history', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  remove: (historyId: number) =>
+    request<{ ok: boolean }>(`/api/projects/ai-history/${historyId}`, { method: 'DELETE' }),
+};
+
+

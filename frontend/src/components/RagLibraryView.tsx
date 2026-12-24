@@ -690,7 +690,7 @@ export function RagLibraryView() {
                           handleDeepAnalyze(b.id);
                         }}
                         disabled={analyzingBookId === b.id}
-                        title="拆解下一批 40 个切片"
+                        data-tip={"拆解下一批 40 个切片\n用 AI 逐片提炼剧情摘要、技法维度与场景标签，拆完后写作台检索精准度大幅提升。"}
                         className="inline-flex items-center justify-center gap-1 rounded-md border border-slate-800 bg-slate-950 py-1 text-[10px] text-slate-300 hover:border-slate-700 hover:text-slate-100 disabled:opacity-50 cursor-pointer"
                       >
                         {analyzingBookId === b.id ? (
@@ -707,7 +707,7 @@ export function RagLibraryView() {
                           handleDeepAnalyzeAll(b.id);
                         }}
                         disabled={analyzingBookId === b.id}
-                        title="后台并发拆解全本所有未拆切片"
+                        data-tip={"全本并发拆解\n提交后台任务并发拆解整本书所有未分析切片，可在右上角「任务中心」查看进度或随时取消。"}
                         className="inline-flex items-center justify-center gap-1 rounded-md border border-slate-800 bg-slate-950 py-1 text-[10px] text-slate-200 font-medium hover:border-slate-700 disabled:opacity-50 cursor-pointer"
                       >
                         <Sparkles className="w-3 h-3 opacity-80" />

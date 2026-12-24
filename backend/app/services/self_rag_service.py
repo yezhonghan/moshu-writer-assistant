@@ -370,15 +370,17 @@ def compile_beat_context_budget(
 
     compiled: Dict[str, str] = {}
     used = 0
+    # Budget static project/chapter anchors FIRST so fluctuating dynamic recalls
+    # (character_voices / lorebook_text / self_recall_block) never alter static truncation boundaries.
     for key in (
         "ledger_text",
-        "character_voices",
-        "self_recall_block",
         "open_foreshadows",
-        "lorebook_text",
         "benchmark_guide",
-        "character_matrix",
         "world_bible",
+        "character_matrix",
+        "character_voices",
+        "lorebook_text",
+        "self_recall_block",
     ):
         txt = raw_map[key]
         if not txt:

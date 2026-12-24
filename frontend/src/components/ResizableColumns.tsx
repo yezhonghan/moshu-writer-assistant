@@ -33,7 +33,8 @@ export function ResizableTwoColumns({
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
       if (!dragging.current) return;
-      const next = Math.max(minLeft, Math.min(maxLeft, e.clientX));
+      const dynMax = Math.max(maxLeft, Math.floor(window.innerWidth * 0.6));
+      const next = Math.max(minLeft, Math.min(dynMax, e.clientX));
       setLeftW(next);
       try {
         localStorage.setItem(storageKey, String(Math.round(next)));
@@ -65,7 +66,13 @@ export function ResizableTwoColumns({
           document.body.style.cursor = 'col-resize';
           document.body.style.userSelect = 'none';
         }}
-        title="左右拖动调整区域宽度（自动保存）"
+        onDoubleClick={() => {
+          setLeftW(defaultLeftWidth);
+          try {
+            localStorage.setItem(storageKey, String(defaultLeftWidth));
+          } catch {}
+        }}
+        data-tip={"左右拖拽调整栏宽（自动记忆）\n双击恢复默认宽度。"}
         className="nf-resizer"
       />
       <div className="flex-1 min-w-0 h-full overflow-hidden flex flex-col">
@@ -112,12 +119,13 @@ export function ResizableThreeColumns({
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
       if (!dragSide.current) return;
+      const maxSide = Math.max(540, Math.floor(window.innerWidth * 0.42));
       setWidths((prev) => {
         const next = { ...prev };
         if (dragSide.current === 'left') {
-          next.left = Math.max(220, Math.min(540, e.clientX));
+          next.left = Math.max(180, Math.min(maxSide, e.clientX));
         } else {
-          next.right = Math.max(240, Math.min(540, window.innerWidth - e.clientX));
+          next.right = Math.max(200, Math.min(maxSide, window.innerWidth - e.clientX));
         }
         try {
           localStorage.setItem(storageKey, JSON.stringify(next));
@@ -143,7 +151,7 @@ export function ResizableThreeColumns({
   if (hideSides) {
     return (
       <div className="h-[calc(100vh-3.5rem)] flex justify-center overflow-hidden bg-slate-950">
-        <div className="w-full max-w-4xl h-full overflow-hidden flex flex-col border-x border-slate-800/70">
+        <div className="w-full h-full overflow-hidden flex flex-col">
           {center}
         </div>
       </div>
@@ -161,7 +169,14 @@ export function ResizableThreeColumns({
           document.body.style.cursor = 'col-resize';
           document.body.style.userSelect = 'none';
         }}
-        title="拖动调整左栏宽度（自动保存）"
+        onDoubleClick={() => {
+          const next = { ...widths, left: defaultLeftWidth };
+          setWidths(next);
+          try {
+            localStorage.setItem(storageKey, JSON.stringify(next));
+          } catch {}
+        }}
+        data-tip={"左右拖拽调整左栏宽度（自动记忆）\n双击恢复默认宽度。"}
         className="nf-resizer"
       />
       <div className="flex-1 min-w-0 h-full overflow-hidden flex flex-col">
@@ -173,7 +188,14 @@ export function ResizableThreeColumns({
           document.body.style.cursor = 'col-resize';
           document.body.style.userSelect = 'none';
         }}
-        title="拖动调整右栏宽度（自动保存）"
+        onDoubleClick={() => {
+          const next = { ...widths, right: defaultRightWidth };
+          setWidths(next);
+          try {
+            localStorage.setItem(storageKey, JSON.stringify(next));
+          } catch {}
+        }}
+        data-tip={"左右拖拽调整右栏宽度（自动记忆）\n双击恢复默认宽度。"}
         className="nf-resizer"
       />
       <div style={{ width: widths.right }} className="shrink-0 h-full overflow-hidden flex flex-col">

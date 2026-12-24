@@ -201,25 +201,75 @@ def infer_style_scene(reference_focus: str = "", hint_text: str = "") -> str:
     return "global"
 
 
+def split_style_fingerprint_blocks(
+    raw: str,
+    style_scene: str = "auto",
+    reference_focus: str = "",
+    hint_text: str = "",
+) -> Tuple[str, str]:
+    """Split style fingerprint into (static_global_block, dynamic_scene_block) for Prompt Prefix Caching."""
+    if not (raw or "").strip():
+        return "", ""
+    scenes = parse_style_fingerprint(raw)
+    global_block = (
+        f"【全局基础文风与个人禁忌（必须严格执行）】\n{scenes['global'].strip()[:1400]}"
+        if scenes.get("global", "").strip()
+        else ""
+    )
+    target = style_scene or "auto"
+    if target == "auto":
+        target = infer_style_scene(reference_focus, hint_text)
+    scene_block = ""
+    if target != "global" and target in scenes and scenes[target].strip():
+        label = next((x["label"] for x in STYLE_SCENE_META if x["key"] == target), target)
+        scene_block = f"【当前场景专属文风约束：{label}（优先严格贴合）】\n{scenes[target].strip()[:1200]}"
+    return global_block, scene_block
+
+
 def resolve_style_fingerprint_for_scene(
     raw: str,
     style_scene: str = "auto",
     reference_focus: str = "",
     hint_text: str = "",
 ) -> str:
-    scenes = parse_style_fingerprint(raw)
-    blocks: List[str] = []
-    if scenes.get("global", "").strip():
-        blocks.append(f"【全局基础文风与个人禁忌（必须严格执行）】\n{scenes['global'].strip()[:1400]}")
+    global_block, scene_block = split_style_fingerprint_blocks(
+        raw,
+        style_scene=style_scene,
+        reference_focus=reference_focus,
+        hint_text=hint_text,
+    )
+    return "\n\n".join(b for b in (global_block, scene_block) if b)
 
-    target = style_scene or "auto"
-    if target == "auto":
-        target = infer_style_scene(reference_focus, hint_text)
 
-    if target != "global" and target in scenes and scenes[target].strip():
-        label = next((x["label"] for x in STYLE_SCENE_META if x["key"] == target), target)
-        blocks.append(f"【当前场景专属文风约束：{label}（优先严格贴合）】\n{scenes[target].strip()[:1200]}")
-    return "\n\n".join(blocks)
+def slice_block_aligned_tail(
+    text: str,
+    *,
+    min_keep: int = 1200,
+    max_keep: int = 2000,
+) -> str:
+    """Block-aligned sliding tail window that pins the left anchor across incremental appends.
+
+    Instead of shifting `text[-N:]` on every single character appended (which invalidates the entire
+    KV prefix cache for the draft), the start offset only advances in fixed blocks of
+    `step = max_keep - min_keep`. While `len(text)` grows within the same block window, the leading
+    prefix of the returned slice stays 100% byte-identical.
+    """
+    if not text:
+        return ""
+    eff_max = max(200, int(max_keep))
+    eff_min = max(100, min(int(min_keep), eff_max - 100)) if eff_max > 200 else max(50, eff_max // 2)
+    step = max(100, eff_max - eff_min)
+    n = len(text)
+    if n <= eff_max:
+        return text
+    base_start = ((n - eff_min) // step) * step
+    start = base_start
+    # Deterministic newline snap using ONLY chars within [base_start, base_start + 48),
+    # which never changes as text grows at the end.
+    nl = text.find("\n", base_start, min(n, base_start + 48))
+    if nl != -1 and (nl + 1) < n and (n - (nl + 1)) >= int(eff_min * 0.8):
+        start = nl + 1
+    return text[start:]
 
 
 _SHARED_DE_AI: Dict[str, Any] = _SHARED_RULES.get("de_ai") if isinstance(_SHARED_RULES.get("de_ai"), dict) else {}
@@ -232,24 +282,20 @@ DIALOGUE_QUOTE_RE = re.compile(r"“[^”]*”|「[^」]*」|『[^』]*』|\"[^\
 
 _DEFAULT_POSITIVE_CRAFT_EXAMPLES = [
     (
-        "塑料套壳（禁止）：“他眼神微眯，指节发白，心中掀起惊涛骇浪，空气仿佛凝固了。就在这时，他嘴角微微上扬，不是愤怒，而是冷笑。”",
-        "白金质感（效仿）：“杯沿磕在案几上，茶水晃出半指宽的湿痕。他把茶碗推远两寸，视线从对方腰间玉牌移到那张发红的脸上：‘价钱不对。’”",
+        "拖沓套壳（禁止）：“他眼神微眯，指节发白，心中掀起惊涛骇浪。他先把茶碗推远两寸，又擦了擦桌角，左脚前踏半寸，运转效率提升了0.37%，久久没有开口。”",
+        "推进流畅（效仿）：“他放下茶碗，把账本直接推到掌柜面前：‘少算了三成。今天要么补齐，要么我去内堂找周管事对账。’掌柜脸色一僵，伸手压住了账本。”",
     ),
     (
-        "塑料套壳（禁止）：“他心头一震，不由得倒吸一口凉气，全场哗然，气氛瞬间压抑。他缓缓抬眼，眼中闪过一丝寒光。”",
-        "白金质感（效仿）：“门轴吱呀一声，尘土从门框上簌簌落下，落了他一肩。他伸手抵住门板，没急着进，先拿指腹蹭掉门槛上那枚新脚印的泥边。”",
+        "拖沓套壳（禁止）：“他心头一震，不由得倒吸一口凉气，全场哗然，气氛瞬间压抑。他盯着门缝里的灰尘看了三秒，缓缓抬眼，眼中闪过一丝寒光。”",
+        "推进流畅（效仿）：“柴房门被人一脚踹开，林虎带着两名护院堵在门口。林越没起身，只扫了眼那人腰间的六级徽记：‘来得正好，我正缺个陪练。’”",
     ),
     (
-        "塑料套壳（禁止）：“她气得浑身发抖，脸色铁青，内心无比愤怒，指尖都攥得发白。”",
-        "白金质感（效仿）：“他两指捏住袖口那道开线的缝，慢慢拧了半圈，布料发出细小的撕裂声。手背青筋跳了一下，他才把袖子放下，抬脚跨过门槛。”",
+        "拖沓套壳（禁止）：“她气得浑身发抖，脸色铁青，内心无比愤怒。她捏着袖口反复拧了半圈，又深吸了一口气，思绪万千，久久无法平静。”",
+        "推进流畅（效仿）：“她合上密信，反手丢进炭盆，火苗一下窜起。‘传话给城门守卫，今夜只许进，不许出。’”",
     ),
     (
-        "塑料套壳（禁止）：“灯光昏暗，他感到一阵不安，仿佛有什么不好的预感，思绪万千。”",
-        "白金质感（效仿）：“灯芯爆了个火花，窗棂上的影子跟着一晃。他伸手把灯罩往里推了半寸，风从窗缝里钻进来，吹得纸角啪嗒一声贴回窗框。”",
-    ),
-    (
-        "塑料套壳（禁止）：“他一步步往上走，心情沉重，心底泛起一丝悲凉，眼神变得复杂。”",
-        "白金质感（效仿）：“石阶上苔痕被鞋底碾出一道湿印，他踩到第三级时脚跟一滑，指尖按住旁边的石缝，抠出半嵌在泥里的碎瓷片。”",
+        "拖沓套壳（禁止）：“灯光昏暗，他感到一阵不安，仿佛有什么不好的预感。他把灯罩往里推了半寸，又盯着窗纸晃动看了许久，心底泛起一丝寒意。”",
+        "推进流畅（效仿）：“窗外巡夜的梆子刚敲过两声，院墙上就落下一道黑影。他吹熄油灯，顺手拔出枕下的短刀，贴着门框等对方推门。”",
     ),
 ]
 _raw_examples = _SHARED_RULES.get("positive_craft_examples")
@@ -910,6 +956,11 @@ def build_writer_messages(
     genre: str = "",
     example_seed: int = 0,
     avoid_phrases: Optional[List[str]] = None,
+    world_bible_static: str = "",
+    world_bible_dynamic: str = "",
+    character_matrix_static: str = "",
+    character_matrix_dynamic: str = "",
+    benchmark_scene_dna: str = "",
 ) -> List[Dict[str, str]]:
     from .self_rag_service import compile_beat_context_budget
 
@@ -930,28 +981,30 @@ def build_writer_messages(
     platform_rule = platform_rules.get(platform_style, platform_rules["qidian_classic"])
     track = resolve_genre_track(genre)
     max_para_chars, para_min, para_max = compute_para_budget(target_words, platform_style)
+    prep_w = int(target_words * 0.2)
+    climax_w = int(target_words * 0.6)
+    hook_w = max(150, target_words - prep_w - climax_w)
 
+    # Pure static system prompt: no target_words / mode / dynamic numbers inside system,
+    # so switching modes (expand/continue/rewrite) or adjusting word count preserves 100% prefix cache.
     if mode == "beat_sheet":
         system = (
             f"你是职业网文两段式工业化编剧（当前赛道：{track['label']}）。现在【禁止直接写小说正文】！\n"
             f"{track['craft_rule']}\n"
-            "请根据设定与章纲，先输出本章 6~9 拍的【节拍表 + 干净骨架】（具体事件、物理动作链、空间位置、核心台词、信息差边界），"
-            "严禁任何心理抒情和套壳修饰词，末尾以具体动作或台词定格并标注【骨架完】。"
+            "请根据设定与章纲，先输出本章 5~7 拍的【故事推进节拍表】（核心事件、矛盾升级、人物博弈与关键台词），"
+            "必须开局直入主题、详略得当，严禁水过场、严禁堆砌无用微动作或无意义精密小数，末尾标注【骨架完】。"
         )
     else:
-        prep_w = int(target_words * 0.3)
-        climax_w = int(target_words * 0.5)
-        hook_w = max(150, target_words - prep_w - climax_w)
         plastic_example, platinum_example = POSITIVE_CRAFT_EXAMPLES[example_seed % len(POSITIVE_CRAFT_EXAMPLES)]
         system = f"""你是职业网文白金作家，严格按以下规则直接输出小说正文（禁输出标题、前言或任何解释）：
-1. {platform_rule}
-2. {track['craft_rule']}
-3. **视听质感与去套壳**（禁止心理播报、万能比喻、工具人震惊与伪深沉短句排比）：
+1. **故事推进与行文流畅第一（最高原则）**：讲好故事、快速进入核心冲突，详略得当！过场、赶路、日常过渡一笔带过，把笔墨集中在矛盾交锋、信息差博弈与剧情推进上。**严禁**为了“细节感”硬塞拖节奏的微动作（如反复端茶、前踏半寸、推远两寸、擦灰拧袖）和无意义的精确数值/小数（如“损耗0.00%”“提升0.4%”“过了3.5秒”），行文自然顺畅永远高于炫技堆砌。
+2. {platform_rule}
+3. {track['craft_rule']}
+4. **自然去套壳对照**（只在关键转折点用干净利落的动作或台词点睛，杜绝心理播报、万能比喻、工具人震惊与伪深沉排比）：
    - {plastic_example}
    - {platinum_example}
-4. **对话与手机端节奏**：单段不超过 {max_para_chars} 字；长短句交错，杜绝连续三段同主语开头；台词自带动作、口癖与潜台词，砍掉冗余“XXX道”；章尾必须卡在具体动作、爆点台词或悬念画面上，严禁总结升华句。
-5. **精准篇幅与节奏配比**：本次目标总字数约为 **{target_words} 字**（建议 {para_min}~{para_max} 个短段；铺垫压矛盾约 {prep_w} 字 → 核心冲突推进约 {climax_w} 字 → 余波与钩子约 {hook_w} 字）。
-6. **风格约束仲裁顺序**：平台流派 > 专属文风指纹 > 题材看点 > 文风节奏锚点 > 对标指南。冲突时以高优先级为准。"""
+5. **对话与手机端节奏**：单段不超过 {max_para_chars} 字；长短句自然错落，杜绝连续三段同主语开头；台词干脆有潜台词、服务剧情推进，砍掉冗余“XXX道”；章尾卡在具体事件转折、爆点台词或悬念画面上，严禁总结升华句。
+6. **风格约束仲裁顺序**：故事推进与流畅度 > 平台流派 > 专属文风指纹 > 题材看点 > 对标指南。"""
 
     lore_lines: List[str] = []
     if lorebook_entities:
@@ -970,10 +1023,13 @@ def build_writer_messages(
             val_str = it.get("text_value") or f"{it.get('numeric_value', 0):g}{it.get('unit', '')}"
             led_lines.append(f"- [{it.get('category')}] {it.get('item_name')}：{val_str} {it.get('notes', '')}".strip())
 
-    # Compile static lore & memory within high-SNR 6500-char budget (prevents 30k-char Lost-in-the-Middle dilution)
+    eff_wb_static = world_bible_static if (world_bible_static or world_bible_dynamic) else world_bible
+    eff_cm_static = character_matrix_static if (character_matrix_static or character_matrix_dynamic) else character_matrix
+
+    # Compile static anchors & dynamic recalls within high-SNR 6500-char budget
     compiled = compile_beat_context_budget(
-        world_bible=world_bible,
-        character_matrix=character_matrix,
+        world_bible=eff_wb_static,
+        character_matrix=eff_cm_static,
         lorebook_text="\n".join(lore_lines),
         ledger_text="\n".join(led_lines),
         benchmark_guide=benchmark_guide,
@@ -983,36 +1039,61 @@ def build_writer_messages(
         max_static_chars=6500,
     )
 
-    parts: List[str] = []
-    if style_fingerprint.strip():
-        resolved_style = resolve_style_fingerprint_for_scene(
-            style_fingerprint,
-            style_scene=style_scene,
-            reference_focus=reference_focus,
-            hint_text=f"{chapter_outline}\n{instruction}\n{selected_text}",
-        )
-        if resolved_style.strip():
-            parts.append(resolved_style)
+    global_style_blk, scene_style_blk = split_style_fingerprint_blocks(
+        style_fingerprint,
+        style_scene=style_scene,
+        reference_focus=reference_focus,
+        hint_text=f"{chapter_outline}\n{instruction}\n{selected_text}",
+    )
+
+    # === 1. STATIC PREFIX (chapter/book-invariant: byte-identical across continuations, re-rolls & mode switches) ===
+    static_parts: List[str] = []
+    if global_style_blk:
+        static_parts.append(global_style_blk)
     if compiled.get("world_bible"):
-        parts.append(f"【世界观相关设定（按需抽取，严禁违背）】\n{compiled['world_bible']}")
+        static_parts.append(f"【世界观核心设定（严禁违背）】\n{compiled['world_bible']}")
     if compiled.get("character_matrix"):
-        parts.append(f"【相关人物卡与口癖（严禁 OOC）】\n{compiled['character_matrix']}")
-    if compiled.get("character_voices"):
-        parts.append(f"【角色声纹与称呼铁律（逐字贴合口癖与称呼）】\n{compiled['character_voices']}")
+        static_parts.append(f"【核心人物卡与口癖（严禁 OOC）】\n{compiled['character_matrix']}")
     if compiled.get("benchmark_guide"):
-        parts.append(compiled["benchmark_guide"])
+        static_parts.append(compiled["benchmark_guide"])
     if volume_memory.strip():
-        parts.append(f"【L2 卷级滚动总记忆与未回收伏笔】\n{volume_memory[:1500]}")
+        static_parts.append(f"【L2 卷级滚动总记忆与未回收伏笔】\n{volume_memory[:1500]}")
     if compiled.get("open_foreshadows"):
-        parts.append(f"【L2.5 永久长线未回收伏笔账本（适时呼应或回收）】\n{compiled['open_foreshadows']}")
-    if compiled.get("lorebook_text"):
-        parts.append(f"【动态世界书约束（仅含截至当前章的设定，严禁吃书）】\n{compiled['lorebook_text']}")
+        static_parts.append(f"【L2.5 永久长线未回收伏笔账本（适时呼应或回收）】\n{compiled['open_foreshadows']}")
     if compiled.get("ledger_text"):
-        parts.append(f"【主角数值与资产硬账本（严禁透支或底牌失忆）】\n{compiled['ledger_text']}")
-    if compiled.get("self_recall_block"):
-        parts.append(f"【本书历史前文实录（Self-Book RAG 精准召回）】\n{compiled['self_recall_block']}")
+        static_parts.append(f"【主角数值与资产硬账本（严禁透支或底牌失忆）】\n{compiled['ledger_text']}")
     if prev_memory.strip():
-        parts.append(f"【L1 近期剧情记忆与上章结尾衔接（严禁吃书或断档）】\n{prev_memory[:1800]}")
+        static_parts.append(f"【L1 近期剧情记忆与上章结尾衔接（严禁吃书或断档）】\n{prev_memory[:1800]}")
+    if formulas:
+        f_lines = ["【已选桥段公式骨架（按其情绪推进结构来写）】"]
+        for fm in formulas[:3]:
+            f_lines.append(f"--- 公式：《{fm.get('title')}》({fm.get('category')}) ---\n{str(fm.get('steps_md') or '')[:420]}")
+        static_parts.append("\n\n".join(f_lines))
+    if reference_snippets:
+        ref_lines = ["【精选参考片段（仅吸收技法与节奏，严禁照抄原著剧情人名）】"]
+        for idx, snip in enumerate(reference_snippets[:3], start=1):
+            tags_str = ", ".join(snip.get("tags", [])) or "通用"
+            ref_lines.append(
+                f"--- 参考片段 {idx}（来源：《{snip.get('book_title', '未知')}》 {snip.get('chapter_title', '')} | 标签：{tags_str}）---\n{str(snip.get('content', ''))[:700]}"
+            )
+        static_parts.append("\n\n".join(ref_lines))
+
+    # === 2. DYNAMIC SUFFIX (query-dependent recalls, scene style, outline, block-aligned draft & task) ===
+    dyn_parts: List[str] = []
+    if world_bible_dynamic.strip():
+        dyn_parts.append(f"【世界观按需关联设定（与当前场景相关）】\n{world_bible_dynamic.strip()[:1400]}")
+    if character_matrix_dynamic.strip():
+        dyn_parts.append(f"【关联出场人物卡】\n{character_matrix_dynamic.strip()[:1200]}")
+    if compiled.get("lorebook_text"):
+        dyn_parts.append(f"【动态世界书约束（仅含截至当前章的设定，严禁吃书）】\n{compiled['lorebook_text']}")
+    if compiled.get("character_voices"):
+        dyn_parts.append(f"【角色声纹与称呼铁律（逐字贴合口癖与称呼）】\n{compiled['character_voices']}")
+    if compiled.get("self_recall_block"):
+        dyn_parts.append(f"【本书历史前文实录（Self-Book RAG 精准召回）】\n{compiled['self_recall_block']}")
+    if scene_style_blk:
+        dyn_parts.append(scene_style_blk)
+    if benchmark_scene_dna.strip():
+        dyn_parts.append(benchmark_scene_dna.strip())
     if style_anchors:
         anchor_lines = [
             "【正向文风节奏锚点（只学习句长节奏、动作密度与对话质感，严禁照抄剧情人名）】"
@@ -1022,22 +1103,9 @@ def build_writer_messages(
                 f"--- 节奏范本 {idx}（《{anc.get('book_title', '标杆')}》 | 均句长 {anc.get('avg_sentence_len', 0)} 字 | 对话 {round(float(anc.get('dialogue_ratio', 0)) * 100)}%）---\n"
                 f"{str(anc.get('content', ''))[:400]}"
             )
-        parts.append("\n\n".join(anchor_lines))
-    if formulas:
-        f_lines = ["【已选桥段公式骨架（按其情绪推进结构来写）】"]
-        for fm in formulas[:3]:
-            f_lines.append(f"--- 公式：《{fm.get('title')}》({fm.get('category')}) ---\n{str(fm.get('steps_md') or '')[:420]}")
-        parts.append("\n\n".join(f_lines))
+        dyn_parts.append("\n\n".join(anchor_lines))
     if chapter_outline.strip():
-        parts.append(f"【本章细纲/章纲】\n{chapter_outline[:2600]}")
-    if reference_snippets:
-        ref_lines = [f"【精选参考片段（{focus_rule}）】"]
-        for idx, snip in enumerate(reference_snippets[:3], start=1):
-            tags_str = ", ".join(snip.get("tags", [])) or "通用"
-            ref_lines.append(
-                f"--- 参考片段 {idx}（来源：《{snip.get('book_title', '未知')}》 {snip.get('chapter_title', '')} | 标签：{tags_str}）---\n{str(snip.get('content', ''))[:700]}"
-            )
-        parts.append("\n\n".join(ref_lines))
+        dyn_parts.append(f"【本章细纲/章纲】\n{chapter_outline[:2600]}")
 
     if mode == "expand_outline":
         task_desc = f"请根据上述【本章细纲/章纲】、前文记忆与参考片段，扩写出约 {target_words} 字的小说正文。"
@@ -1049,26 +1117,29 @@ def build_writer_messages(
         task_desc = f"请为本章（目标篇幅 {target_words} 字）拆解 6~9 拍的【节拍表与干净动作骨架】，不要直接写完整正文。"
     else:  # partial_rewrite
         task_desc = f"请仅对下述【选中待改写片段】进行精修/扩写/风格重写（目标约 {target_words} 字），保留核心剧情信息并消除 AI 味，直接输出替换后的文本。"
+    if reference_snippets:
+        task_desc += f"\n参考吸收侧重：{focus_rule}"
 
     if mode == "partial_rewrite" and selected_text.strip():
-        parts.append(f"【选中待改写片段】\n{selected_text}")
+        dyn_parts.append(f"【选中待改写片段】\n{selected_text}")
     if draft_text.strip():
-        parts.append(f"【当前已有正文/草稿（上下文基准）】\n{draft_text[-2000:]}")
+        draft_window = slice_block_aligned_tail(draft_text, min_keep=1400, max_keep=2200)
+        dyn_parts.append(f"【当前已有正文/草稿（上下文基准）】\n{draft_window}")
     if instruction.strip():
-        parts.append(f"【作者额外指令】\n{instruction}")
+        dyn_parts.append(f"【作者额外指令】\n{instruction}")
     if avoid_phrases:
-        parts.append(f"【跨章/本章高频复读动作词（本段请换新写法，避免疲劳）】：{'、'.join(avoid_phrases[:8])}")
+        dyn_parts.append(f"【跨章/本章高频复读动作词（本段请换新写法，避免疲劳）】：{'、'.join(avoid_phrases[:8])}")
 
-    parts.append(f"【执行任务】\n{task_desc}")
+    dyn_parts.append(f"【执行任务】\n{task_desc}")
 
     if mode != "beat_sheet":
-        parts.append(
+        dyn_parts.append(
             "【落笔前 3 项底线（最高优先级）】\n"
-            f"① 篇幅：正文落在约 {target_words} 字（建议 {para_min}~{para_max} 个短段），不欠写不严重超写；\n"
-            "② 质感：情绪与反应全部落到动作、呼吸与物件反馈，杜绝心理播报、万能过渡词、廉价比喻与“没有X。没有Y。”式伪深沉排比；\n"
-            "③ 收尾：定格在具体动作、爆点台词或悬念画面，严禁任何总结升华句（冲突按：平台流派 > 专属文风指纹 > 题材看点 > 对标指南 取舍）。"
+            f"① 故事推进与详略得当：快速入题不水铺垫，正文落在约 {target_words} 字（建议 {para_min}~{para_max} 个短段；快速切入矛盾约 {prep_w} 字 → 核心事件博弈推进约 {climax_w} 字 → 结果兑现与钩子约 {hook_w} 字），过场一笔带过，核心冲突写透；\n"
+            "② 行文流畅克制细节：优先保证叙事顺畅易读，严禁堆砌“半寸/两寸/反复摩挲器物”等拖沓微动作和无意义精确小数（如 0.00%）；关键转折用干脆动作或台词落地，杜绝心理播报与廉价套壳词；\n"
+            "③ 干净收尾：定格在实质剧情转折、爆点台词或悬念画面，严禁任何总结升华句。"
         )
-    return [{"role": "system", "content": system}, {"role": "user", "content": "\n\n".join(parts)}]
+    return [{"role": "system", "content": system}, {"role": "user", "content": "\n\n".join(static_parts + dyn_parts)}]
 
 
 def build_de_ai_rewrite_messages(text: str, issues_summary: str) -> List[Dict[str, str]]:
@@ -1121,8 +1192,12 @@ def build_director_beat_plan_messages(
     formulas: Optional[List[Dict[str, Any]]] = None,
     draft_text: str = "",
     genre: str = "",
+    world_bible_static: str = "",
+    world_bible_dynamic: str = "",
+    character_matrix_static: str = "",
+    character_matrix_dynamic: str = "",
 ) -> List[Dict[str, str]]:
-    """Stage 1 of Director Craft 2.0: T1 Architect plans beats with strict epistemic isolation & desensitized handoffs."""
+    """Stage 1 of Director Craft 2.0: T1 Architect plans beats with strict epistemic isolation & Prefix-Cache-aligned ordering."""
     beat_count = 4 if target_words <= 1500 else 5 if target_words <= 2600 else 6
     avg_w = max(280, int(target_words / beat_count))
     track = resolve_genre_track(genre)
@@ -1137,52 +1212,64 @@ def build_director_beat_plan_messages(
         "4. `exit_handoff`：脱敏止步线——只写明本拍写到哪一个具体动作或台词立刻停笔，**绝不剧透下一拍将发生的反转**；\n"
         "5. `do_not_touch`：负向禁区——只写明本拍禁止动用的底牌或禁止提前释放的冲突，**绝不泄露后续事件**。\n"
         "严禁写正文！必须严格返回合法 JSON 对象：\n"
-        '{"chapter_hook_goal":"本章核心看点与断章钩子","beats":[{"beat_no":1,"scene_type":"battle|dialogue|thrill|daily|suspense|scene","pov_character":"主角名","emotion_level":4,"goal":"本拍核心推进目标","character_knowledge":{"protagonist_knows":"主角此刻已知事实","protagonist_blind":"主角此刻绝不知道的事(禁直觉暗示)","others_misjudge":"配角此刻的误判"},"exit_handoff":"写到哪个动作或台词即止(不含后续剧透)","do_not_touch":"本拍禁碰的底牌/禁释放的情绪(不含后续剧透)","info_gap":"一句话信息差摘要","action_anchors":"必须写出的具体动作/物件/环境交互细节","dialogue_tone":"关键台词意图与潜台词","target_words":450}]}'
+        '{"chapter_hook_goal":"本章核心看点与断章钩子","beats":[{"beat_no":1,"scene_type":"battle|dialogue|thrill|daily|suspense|scene","pov_character":"主角名","emotion_level":4,"goal":"本拍核心剧情推进目标","character_knowledge":{"protagonist_knows":"主角此刻已知事实","protagonist_blind":"主角此刻绝不知道的事(禁直觉暗示)","others_misjudge":"配角此刻的误判"},"exit_handoff":"写到哪个剧情节点或台词即止(不含后续剧透)","do_not_touch":"本拍禁碰的底牌/禁释放的情绪(不含后续剧透)","info_gap":"一句话信息差摘要","action_anchors":"1~2个服务故事推进的关键事件/动作节点(宁缺毋滥，禁凑微动作和无用精确小数)","dialogue_tone":"关键台词意图与潜台词","target_words":450}]}'
     )
 
-    extra_blocks: List[str] = []
+    # Static prefix first (reused across re-plans when user tweaks outline, draft, instruction, or word budget)
+    eff_wb_static = world_bible_static if (world_bible_static or world_bible_dynamic) else world_bible
+    eff_cm_static = character_matrix_static if (character_matrix_static or character_matrix_dynamic) else character_matrix
+    plan_parts: List[str] = [f"【平台流派基调】{platform_style}"]
+    if benchmark_guide.strip():
+        plan_parts.append(benchmark_guide.strip())
+    if eff_wb_static.strip():
+        plan_parts.append(f"【世界观核心设定】\n{eff_wb_static.strip()[:2000]}")
+    if eff_cm_static.strip():
+        plan_parts.append(f"【核心人物卡】\n{eff_cm_static.strip()[:1800]}")
+    if volume_memory.strip():
+        plan_parts.append(f"【卷级总记忆】\n{volume_memory[:1200]}")
+    if open_foreshadows.strip():
+        plan_parts.append(f"【L2.5 未回收长线伏笔】\n{open_foreshadows[:900]}")
+    if ledger_text.strip():
+        plan_parts.append(f"【主角硬账本】\n{ledger_text[:700]}")
+    if prev_memory.strip():
+        plan_parts.append(f"【近期记忆与上章衔接】\n{prev_memory[:1600]}")
     if formulas:
         f_lines = ["【已选桥段公式骨架（请按其情绪曲线拆拍）】"]
         for fm in formulas[:4]:
             f_lines.append(f"- 《{fm.get('title', '')}》({fm.get('category', '')})：{str(fm.get('steps_md', ''))[:450]}")
-        extra_blocks.append("\n".join(f_lines))
+        plan_parts.append("\n".join(f_lines))
     if reference_snippets:
         r_lines = ["【作者精选参考片段（仅借鉴节奏与信息差结构，严禁抄原著剧情人名）】"]
         for idx, snip in enumerate(reference_snippets[:3], start=1):
             r_lines.append(
                 f"- 片段{idx}《{snip.get('book_title', '')}》：{str(snip.get('content', ''))[:320]}"
             )
-        extra_blocks.append("\n".join(r_lines))
-    extra_text = ("\n\n" + "\n\n".join(extra_blocks)) if extra_blocks else ""
+        plan_parts.append("\n".join(r_lines))
+
+    # Dynamic suffix last (changes per re-plan)
+    if world_bible_dynamic.strip():
+        plan_parts.append(f"【世界观按需关联设定】\n{world_bible_dynamic.strip()[:1200]}")
+    if character_matrix_dynamic.strip():
+        plan_parts.append(f"【关联人物卡】\n{character_matrix_dynamic.strip()[:1000]}")
+    if lorebook_text.strip():
+        plan_parts.append(f"【动态世界书】\n{lorebook_text[:1100]}")
+    plan_parts.append(f"【本章细纲】\n{chapter_outline or '（请结合前文记忆与作者指令自行构思高冲突推进）'}")
     draft_tail = (draft_text or "").strip()
-    draft_block = (
-        f"\n【本章已写正文末尾（以下剧情已经落笔，严禁重复规划！第 1 拍必须紧接此处往下推）】\n{draft_tail[-800:]}\n"
-        if draft_tail
-        else ""
+    if draft_tail:
+        aligned_tail = slice_block_aligned_tail(draft_tail, min_keep=600, max_keep=1000)
+        plan_parts.append(
+            f"【本章已写正文末尾（以下剧情已经落笔，严禁重复规划！第 1 拍必须紧接此处往下推）】\n{aligned_tail}"
+        )
+    plan_parts.append(f"【作者额外指令】\n{instruction or '无'}")
+    plan_parts.append(
+        f"【分镜规划任务】\n请为本章规划 {beat_count} 个连续分镜拍（每拍约 {avg_w} 字，总计约 {target_words} 字）：\n"
+        "要求：\n"
+        "1. 故事推进第一、详略得当：第 1 拍必须直接切入本章核心矛盾或事件现场，严禁安排纯环境描写、纯修炼水字或漫长过场拍，每一拍都要让局势产生实质变化；\n"
+        f"2. 情绪水位（emotion_level）必须符合{track['emotion_hint']}，禁止每拍拉满；\n"
+        "3. 每一拍的 `exit_handoff` 与 `do_not_touch` 必须彻底脱敏，绝不透露下一拍即将发生的反转；\n"
+        "4. 最后一拍必须卡在实质转折、爆点台词或悬念画面上，禁止总结升华。"
     )
-
-    user = f"""请为本章规划 {beat_count} 个连续分镜拍（每拍约 {avg_w} 字，总计约 {target_words} 字，平台流派：{platform_style}）：
-【本章细纲】
-{chapter_outline or '（请结合前文记忆与作者指令自行构思高冲突推进）'}
-{draft_block}
-【作者额外指令】
-{instruction or '无'}
-
-{benchmark_guide}
-{f'【卷级总记忆】\n{volume_memory[:1200]}' if volume_memory else ''}
-{f'【L2.5 未回收长线伏笔】\n{open_foreshadows[:900]}' if open_foreshadows else ''}
-{f'【近期记忆与上章衔接】\n{prev_memory[:1600]}' if prev_memory else ''}
-{f'【世界观相关设定】\n{world_bible[:2000]}' if world_bible else ''}
-{f'【相关人物卡】\n{character_matrix[:1800]}' if character_matrix else ''}
-{f'【动态世界书】\n{lorebook_text[:1100]}' if lorebook_text else ''}
-{f'【主角硬账本】\n{ledger_text[:700]}' if ledger_text else ''}{extra_text}
-
-要求：
-1. 第一拍直接承接本章已写末尾或上章结尾，严禁旁白水字或重复已写剧情；
-2. 情绪水位（emotion_level）必须符合{track['emotion_hint']}，禁止每拍拉满；
-3. 每一拍的 `exit_handoff` 与 `do_not_touch` 必须彻底脱敏，绝不透露下一拍即将发生的反转；
-4. 最后一拍必须卡在具体动作、爆点台词或悬念画面上，禁止总结升华。"""
-    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    return [{"role": "system", "content": system}, {"role": "user", "content": "\n\n".join(plan_parts)}]
 
 
 def build_scene_state_update_messages(
@@ -1269,6 +1356,8 @@ def build_beat_expand_messages(
     example_seed: int = 0,
     genre: str = "",
     benchmark_scene_dna: str = "",
+    world_bible_dynamic: str = "",
+    character_matrix_dynamic: str = "",
 ) -> List[Dict[str, str]]:
     """Stage 2 of Director Craft 4.0: Context-Budget-Compiled, Prefix-Cache-aligned, epistemically isolated single-beat writer.
 
@@ -1299,13 +1388,13 @@ def build_beat_expand_messages(
     plastic_example, platinum_example = POSITIVE_CRAFT_EXAMPLES[example_seed % len(POSITIVE_CRAFT_EXAMPLES)]
     system = f"""你是职业网文白金主笔，每次只精写当前指定的一拍正文。
 【最高写作铁律】
-1. **纯净输出**：只输出这一拍的小说正文，严禁输出拍号、标题、“第X拍”或任何解释。
+1. **故事推进与行文流畅第一（最高原则）**：围绕本拍核心目标讲好故事、直入冲突、详略得当！过场与过渡一笔带过，把篇幅留给核心事件与人物交锋。**严禁**堆砌“前踏半寸/推远两寸/摩挲物件/数秒”等拖节奏微动作，非关键面板/交易节点严禁滥用“0.00%/零点几”等无意义精确数值；只输出这一拍正文，禁输出拍号、标题或解释。
 2. **严格角色认知隔离**：每个角色只能依据【本拍角色认知状态】里此刻真正知道的事实说话与行动。对「主角此刻未知」的事，严禁通过直觉、眼神或心理描写提前察觉；对【负向禁区】严禁提前掀牌。
-3. **物理质感与正向笔法对比**（禁止心理播报、万能比喻、工具人震惊与伪深沉短句排比；只学动作链结构，禁照搬范例物件与场景）：
+3. **自然去套壳对照**（只在关键转折处用干净动作/台词点睛，不强塞物件描写，杜绝心理播报、万能比喻、工具人震惊与伪深沉排比）：
    - {plastic_example}
    - {platinum_example}
-4. **句式错落与手机端节奏**：单段不超过 {max_para_chars} 字；长短句交错（冲突用 5~14 字短句爆破，铺陈用 20~35 字中句），杜绝连续三段同主语开头；台词自带动作与口癖，砍掉冗余“XXX道”。
-5. **冲突仲裁优先级**：平台流派 > 专属文风指纹 > 题材看点 > 节奏锚点/对标指南。"""
+4. **句式流畅与手机端节奏**：单段不超过 {max_para_chars} 字；长短句自然错落，杜绝连续三段同主语开头；台词干脆推进剧情，砍掉冗余“XXX道”。
+5. **冲突仲裁优先级**：故事推进与流畅度 > 平台流派 > 专属文风指纹 > 题材看点 > 节奏锚点/对标指南。"""
 
     # === STATIC PREFIX (compiled & deduplicated via Context Budget Compiler -> high SNR + Prefix Cache hit) ===
     compiled = compile_beat_context_budget(
@@ -1354,6 +1443,10 @@ def build_beat_expand_messages(
 
     # === DYNAMIC SUFFIX (changes per beat, strictly NO future beat spoilers) ===
     dyn_parts: List[str] = []
+    if world_bible_dynamic.strip():
+        dyn_parts.append(f"【世界观按需关联设定】\n{world_bible_dynamic.strip()[:1200]}")
+    if character_matrix_dynamic.strip():
+        dyn_parts.append(f"【关联出场人物卡】\n{character_matrix_dynamic.strip()[:1000]}")
     if beat_index == 1 and prev_memory.strip():
         dyn_parts.append(f"【L1 上章剧情与结尾衔接（第一拍必须无缝承接）】\n{prev_memory[:1600]}")
     if past_beats_summary:
@@ -1365,7 +1458,8 @@ def build_beat_expand_messages(
     if state_block:
         dyn_parts.append(state_block)
     if written_so_far.strip():
-        dyn_parts.append(f"【紧接前文正文（严禁重复已写句子，无缝续写）】\n{written_so_far[-1100:]}")
+        aligned_written = slice_block_aligned_tail(written_so_far, min_keep=1000, max_keep=1600)
+        dyn_parts.append(f"【紧接前文正文（严禁重复已写句子，无缝续写）】\n{aligned_written}")
     if scene_style_block.strip():
         dyn_parts.append(scene_style_block.strip())
     if benchmark_scene_dna.strip():
@@ -1420,8 +1514,8 @@ def build_beat_expand_messages(
     dyn_parts.append("\n".join(directive_lines))
     dyn_parts.append(
         "【落笔前 3 项底线】\n"
-        f"① 篇幅落在约 {w_budget} 字（{para_min}~{para_max} 个短段），不欠写不刹不住车；\n"
-        "② 情绪与反应全部转为具体动作、生理反应或物件反馈，禁用万能过渡词、廉价比喻与“没有X。没有Y。”式伪深沉排比；\n"
+        f"① 故事推进与详略得当：快速落入本拍核心事件并把剧情推进一步，篇幅落在约 {w_budget} 字（{para_min}~{para_max} 个短段），过场简写、冲突写透；\n"
+        "② 行文流畅克制细碎：严禁凑“半寸/两寸/反复摆弄物件”等拖沓微动作和无意义精确数值（如 0.00%），杜绝心理播报、万能过渡词与廉价套壳；\n"
         "③ 严守认知隔离与止步线/硬钩子收尾，禁止任何总结升华句。"
     )
     user_content = "\n\n".join(static_parts + dyn_parts)

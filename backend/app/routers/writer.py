@@ -40,12 +40,12 @@ from ..services.moshu_service import (
     resolve_style_fingerprint_for_scene,
     run_compliance_check,
     run_de_ai_check,
+    slice_block_aligned_tail,
 )
 from ..services.llm_service import chat_completion, chat_completion_json, stream_chat_completion
 from ..services.memory_service import (
     assemble_writer_memory,
     load_benchmark_exemplars,
-    load_benchmark_pacing_guide,
     load_benchmark_scene_dna,
 )
 from ..services.rag_service import search_chunks
@@ -132,7 +132,11 @@ async def _auto_fetch_scene_style_anchors(scene_key: str, query_text: str) -> Li
 def _load_writer_context(payload: Any) -> Dict[str, Any]:
     """Unified context loader for generate / plan-beats / expand-beat (4-layer memory + references + formulas)."""
     world_bible = ""
+    world_bible_static = ""
+    world_bible_dynamic = ""
     character_matrix = ""
+    character_matrix_static = ""
+    character_matrix_dynamic = ""
     style_fingerprint = ""
     prev_memory = ""
     volume_memory = ""
@@ -167,8 +171,12 @@ def _load_writer_context(payload: Any) -> Dict[str, Any]:
             include_lorebook=payload.include_lorebook,
         )
         world_bible = mem["world_bible"]
+        world_bible_static = mem.get("world_bible_static", world_bible)
+        world_bible_dynamic = mem.get("world_bible_dynamic", "")
         project_genre = str(mem.get("project_genre") or "")
         character_matrix = mem["character_matrix"]
+        character_matrix_static = mem.get("character_matrix_static", character_matrix)
+        character_matrix_dynamic = mem.get("character_matrix_dynamic", "")
         style_fingerprint = mem["style_fingerprint"]
         prev_memory = mem["prev_memory"]
         prev_ch_content = str(mem.get("prev_chapter_content") or "")
@@ -243,7 +251,11 @@ def _load_writer_context(payload: Any) -> Dict[str, Any]:
     return {
         "project_genre": project_genre,
         "world_bible": world_bible,
+        "world_bible_static": world_bible_static,
+        "world_bible_dynamic": world_bible_dynamic,
         "character_matrix": character_matrix,
+        "character_matrix_static": character_matrix_static,
+        "character_matrix_dynamic": character_matrix_dynamic,
         "character_voices": character_voices,
         "self_book_recalls": self_book_recalls,
         "current_ch_num": current_ch_num,
@@ -530,7 +542,11 @@ async def plan_director_beats(payload: WriterBeatPlanRequest):
         target_words=payload.target_words,
         platform_style=payload.platform_style,
         world_bible=ctx["world_bible"],
+        world_bible_static=ctx["world_bible_static"],
+        world_bible_dynamic=ctx["world_bible_dynamic"],
         character_matrix=ctx["character_matrix"],
+        character_matrix_static=ctx["character_matrix_static"],
+        character_matrix_dynamic=ctx["character_matrix_dynamic"],
         prev_memory=ctx["prev_memory"],
         volume_memory=ctx["volume_memory"],
         open_foreshadows=ctx["open_foreshadows"],
@@ -543,12 +559,21 @@ async def plan_director_beats(payload: WriterBeatPlanRequest):
         draft_text=getattr(payload, "draft_text", "") or "",
         genre=ctx["project_genre"],
     )
-    plan_obj = await chat_completion_json(
-        plan_msgs,
-        temperature=0.45,
-        tier="architect",
-        scene="writer.plan_beats",
-    )
+    from ..services.ai_history_service import save_ai_history
+    from ..services.task_manager import tracked_task_context
+
+    async with tracked_task_context(
+        task_type="plan_beats",
+        title=f"导演分镜规划 ({payload.target_words}字)",
+        detail="T1 架构模型正在拆分脱敏分镜拍与认知边界...",
+        done_detail="导演分镜规划已完成并存档",
+    ):
+        plan_obj = await chat_completion_json(
+            plan_msgs,
+            temperature=0.45,
+            tier="architect",
+            scene="writer.plan_beats",
+        )
     raw_beats = plan_obj.get("beats", []) if isinstance(plan_obj, dict) else []
     chapter_hook_goal = str(plan_obj.get("chapter_hook_goal") or "").strip() if isinstance(plan_obj, dict) else ""
     beats = _normalize_director_beats(
@@ -558,6 +583,16 @@ async def plan_director_beats(payload: WriterBeatPlanRequest):
         instruction=payload.instruction,
         target_words=payload.target_words,
     )
+    try:
+        save_ai_history(
+            kind="director_beats",
+            content={"chapter_hook_goal": chapter_hook_goal, "beats": beats},
+            title=f"分镜规划 · {len(beats)} 拍 ({payload.target_words}字)",
+            project_id=payload.project_id,
+            chapter_id=payload.chapter_id,
+        )
+    except Exception:
+        pass
     return {
         "chapter_hook_goal": chapter_hook_goal,
         "beats": beats,
@@ -599,10 +634,12 @@ async def expand_single_beat(payload: WriterExpandBeatRequest, request: Request)
         style_block="",
         global_style_block=global_style,
         scene_style_block=scene_style,
-        world_bible=ctx["world_bible"],
+        world_bible=ctx["world_bible_static"],
+        world_bible_dynamic=ctx["world_bible_dynamic"],
         prev_memory=ctx["prev_memory"],
         open_foreshadows=ctx["open_foreshadows"],
-        character_matrix=ctx["character_matrix"],
+        character_matrix=ctx["character_matrix_static"],
+        character_matrix_dynamic=ctx["character_matrix_dynamic"],
         character_voices=ctx["character_voices"],
         self_book_recalls=ctx["self_book_recalls"],
         lorebook_text=ctx["lorebook_text"],
@@ -692,7 +729,17 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
         ledger_text = ctx["ledger_text"]
 
         async def director_craft_stream():
+            from ..services.ai_history_service import save_ai_history
+            from ..services.task_manager import complete_task, create_task, fail_task, update_task
+
             beat_texts: List[str] = []
+            _dc_task = create_task(
+                task_type="director_craft",
+                title=f"导演分拍精写 ({payload.target_words}字)",
+                detail="正在规划分镜并逐拍精写...",
+                progress=8,
+            )
+            _dc_tid = _dc_task["id"]
             try:
                 chapter_hook_goal = ""
                 if payload.custom_beats:
@@ -709,7 +756,11 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                         target_words=payload.target_words,
                         platform_style=payload.platform_style,
                         world_bible=world_bible,
+                        world_bible_static=ctx["world_bible_static"],
+                        world_bible_dynamic=ctx["world_bible_dynamic"],
                         character_matrix=character_matrix,
+                        character_matrix_static=ctx["character_matrix_static"],
+                        character_matrix_dynamic=ctx["character_matrix_dynamic"],
                         prev_memory=prev_memory,
                         volume_memory=volume_memory,
                         open_foreshadows=open_foreshadows,
@@ -738,9 +789,20 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                         target_words=payload.target_words,
                     )
 
+                update_task(_dc_tid, progress=18, detail=f"分镜就绪（共 {len(beats)} 拍），开始逐拍精写...")
+                try:
+                    save_ai_history(
+                        kind="director_beats",
+                        content={"chapter_hook_goal": chapter_hook_goal, "beats": beats},
+                        title=f"导演分镜 · {len(beats)} 拍 ({payload.target_words}字)",
+                        project_id=payload.project_id,
+                        chapter_id=payload.chapter_id,
+                    )
+                except Exception:
+                    pass
+
                 yield f"data: {json.dumps({'type': 'beat_plan', 'chapter_hook_goal': chapter_hook_goal, 'beats': beats}, ensure_ascii=False)}\n\n"
 
-                written_so_far = payload.draft_text[-1200:] if payload.draft_text else ""
                 full_written_acc = payload.draft_text or ""
                 past_beats_summary: List[str] = []
                 live_scene_state: Dict[str, Any] = {}
@@ -786,15 +848,17 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                         beat=beat_for_prompt,
                         beat_index=idx,
                         total_beats=total_beats,
-                        written_so_far=written_so_far,
+                        written_so_far=full_written_acc,
                         platform_style=payload.platform_style,
                         style_block="",
                         global_style_block=global_style,
                         scene_style_block=scene_style,
-                        world_bible=world_bible,
+                        world_bible=ctx["world_bible_static"],
+                        world_bible_dynamic=ctx["world_bible_dynamic"],
                         prev_memory=prev_memory,
                         open_foreshadows=open_foreshadows,
-                        character_matrix=character_matrix,
+                        character_matrix=ctx["character_matrix_static"],
+                        character_matrix_dynamic=ctx["character_matrix_dynamic"],
                         character_voices=ctx["character_voices"],
                         self_book_recalls=ctx["self_book_recalls"],
                         lorebook_text=lorebook_text,
@@ -859,22 +923,26 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
 
                     past_beats_summary.append(_summarize_consumed_beat(beat, idx))
                     full_written_acc = (full_written_acc + "\n\n" + final_beat_text).strip()
-                    written_so_far = full_written_acc[-1600:]
 
                 final_full = "\n\n".join(beat_texts)
                 actual_chars = len(re.sub(r"\s+", "", final_full))
+                complete_task(_dc_tid, detail=f"导演分拍精写完成（共 {len(beats)} 拍 · 实测 {actual_chars} 字）")
                 yield f"data: {json.dumps({'type': 'done', 'content': final_full, 'beat_texts': beat_texts, 'actual_chars': actual_chars, 'target_words': payload.target_words, 'triggered_entities': [e['name'] for e in lorebook_entities]}, ensure_ascii=False)}\n\n"
             except asyncio.CancelledError:
+                from ..services.task_manager import cancel_task
+
+                cancel_task(_dc_tid)
                 return
             except Exception as exc:
+                fail_task(_dc_tid, str(exc))
                 yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)}, ensure_ascii=False)}\n\n"
 
         return StreamingResponse(director_craft_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
 
-    scene_benchmark_guide = (
-        load_benchmark_pacing_guide(benchmark_report_id, scene_type=detected_scene)
+    reg_bench_scene_dna = (
+        load_benchmark_scene_dna(benchmark_report_id, scene_type=detected_scene)
         if benchmark_report_id > 0
-        else benchmark_guide
+        else ""
     )
     regular_avoid_phrases = list(dict.fromkeys(
         extract_overused_phrases_local(payload.draft_text or "", min_count=3) + list(ctx.get("prev_avoid_phrases") or [])
@@ -890,13 +958,18 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
         chapter_outline=chapter_outline,
         reference_snippets=reference_snippets,
         world_bible=world_bible,
+        world_bible_static=ctx["world_bible_static"],
+        world_bible_dynamic=ctx["world_bible_dynamic"],
         character_matrix=character_matrix,
+        character_matrix_static=ctx["character_matrix_static"],
+        character_matrix_dynamic=ctx["character_matrix_dynamic"],
         style_fingerprint=style_fingerprint,
         style_scene=payload.style_scene,
         prev_memory=prev_memory,
         volume_memory=volume_memory,
         open_foreshadows=open_foreshadows,
-        benchmark_guide=scene_benchmark_guide,
+        benchmark_guide=benchmark_guide,
+        benchmark_scene_dna=reg_bench_scene_dna,
         style_anchors=style_anchors,
         lorebook_entities=lorebook_entities,
         lorebook_relations=lorebook_relations,
@@ -915,6 +988,22 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
     gen_sampling = get_scene_sampling_params(detected_scene)
 
     async def event_stream():
+        from ..services.task_manager import cancel_task, complete_task, create_task, fail_task
+
+        mode_label_map = {
+            "expand_outline": "按章纲扩写",
+            "continue": "接续草稿",
+            "imitate_style": "仿写桥段",
+            "beat_sheet": "生成节拍骨架",
+            "partial_rewrite": "局部选中改写",
+        }
+        _gen_task = create_task(
+            task_type="writer_generate",
+            title=f"写作生成：{mode_label_map.get(payload.mode, payload.mode)} ({payload.target_words}字)",
+            detail="正在流式生成正文...",
+            progress=15,
+        )
+        _gen_tid = _gen_task["id"]
         full_text = []
         try:
             mode_scene_map = {
@@ -934,6 +1023,7 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                 scene_detail=f"{payload.mode} ({detected_scene})",
             ):
                 if await request.is_disconnected():
+                    cancel_task(_gen_tid)
                     return
                 full_text.append(token)
                 yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
@@ -961,10 +1051,13 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
             }
             if de_ai_score is not None:
                 done_payload["de_ai_score"] = de_ai_score
+            complete_task(_gen_tid, detail=f"生成完成（实测 {actual_chars} 字）")
             yield f"data: {json.dumps(done_payload, ensure_ascii=False)}\n\n"
         except asyncio.CancelledError:
+            cancel_task(_gen_tid)
             return
         except Exception as exc:
+            fail_task(_gen_tid, str(exc))
             yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)}, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(event_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
@@ -1098,16 +1191,38 @@ async def director_refine(payload: DirectorRefineRequest):
             for it in mem["ledger_items"]
         )
 
-    return await run_director_pipeline(
-        text=payload.text,
-        graph_context=graph_context,
-        character_matrix=character_matrix,
-        world_bible=world_bible,
-        ledger_text=ledger_text,
-        style_fingerprint=style_fingerprint,
-        auto_patch=payload.auto_patch,
-        genre=project_genre,
-    )
+    from ..services.ai_history_service import save_ai_history
+    from ..services.task_manager import tracked_task_context
+
+    async with tracked_task_context(
+        task_type="director_refine",
+        title="导演多智能体审稿精修",
+        detail="逻辑官 / 三人试读团 / 声纹官并发审稿并生成局部精修补丁...",
+        done_detail="导演审稿报告已生成并存档",
+    ):
+        report = await run_director_pipeline(
+            text=payload.text,
+            graph_context=graph_context,
+            character_matrix=character_matrix,
+            world_bible=world_bible,
+            ledger_text=ledger_text,
+            style_fingerprint=style_fingerprint,
+            auto_patch=payload.auto_patch,
+            genre=project_genre,
+        )
+    try:
+        sc = report.get("scores") or {}
+        save_ai_history(
+            kind="director_report",
+            content=report,
+            title=f"导演审稿 · 逻辑{sc.get('logic', 0)} / 爽点{sc.get('thrill', 0)} / 质感{sc.get('craft', 0)}",
+            project_id=payload.project_id,
+            chapter_id=payload.chapter_id,
+            meta={"scores": sc, "patches_count": len(report.get("surgical_patches") or [])},
+        )
+    except Exception:
+        pass
+    return report
 
 
 @router.post("/slash-beat")
@@ -1159,7 +1274,7 @@ async def slash_beat(payload: SlashBeatRequest, request: Request):
         {
             "role": "user",
             "content": f"""{context_prefix}【前文】
-{payload.preceding_text[-1200:]}
+{slice_block_aligned_tail(payload.preceding_text, min_keep=900, max_keep=1500)}
 
 【节拍指令】
 {payload.beat_instruction}
@@ -1204,7 +1319,7 @@ def compliance_check(payload: ComplianceCheckRequest):
 @router.post("/ghost-complete")
 async def ghost_complete(payload: GhostCompleteRequest):
     """V4.0 Copilot Ghost Text: ultra-fast 1-2 sentence inline continuation for Tab-accept in the editor."""
-    tail = payload.preceding_text[-1100:]
+    tail = slice_block_aligned_tail(payload.preceding_text, min_keep=800, max_keep=1400)
     style_hint = ""
     if payload.project_id:
         exemplars = load_author_exemplars(payload.project_id, scene_type=payload.style_scene, limit=1)
@@ -1278,10 +1393,12 @@ async def generate_beat_variants(payload: BeatVariantsRequest):
             style_block="",
             global_style_block=global_style,
             scene_style_block=scene_style,
-            world_bible=ctx["world_bible"],
+            world_bible=ctx["world_bible_static"],
+            world_bible_dynamic=ctx["world_bible_dynamic"],
             prev_memory=ctx["prev_memory"],
             open_foreshadows=ctx["open_foreshadows"],
-            character_matrix=ctx["character_matrix"],
+            character_matrix=ctx["character_matrix_static"],
+            character_matrix_dynamic=ctx["character_matrix_dynamic"],
             character_voices=ctx["character_voices"],
             self_book_recalls=ctx["self_book_recalls"],
             lorebook_text=ctx["lorebook_text"],
@@ -1355,22 +1472,50 @@ async def run_dialogue_theater(payload: DialogueTheaterRequest):
 {f'\n【人物卡参考】\n{char_matrix}' if char_matrix else ''}""",
         },
     ]
-    raw = await chat_completion(
-        msgs,
-        temperature=0.82,
-        frequency_penalty=0.30,
-        presence_penalty=0.25,
-        tier="writer",
-        scene="writer.dialogue_theater",
-        scene_detail=chars_str[:60],
-    )
+    from ..services.ai_history_service import save_ai_history
+    from ..services.task_manager import tracked_task_context
+
+    async with tracked_task_context(
+        task_type="dialogue_theater",
+        title=f"小黑屋对话飙戏：{chars_str[:30]}",
+        detail=f"正在演练 {payload.turns} 轮对手戏（{payload.tone}）...",
+        done_detail="飙戏成稿已生成并存档",
+    ):
+        raw = await chat_completion(
+            msgs,
+            temperature=0.82,
+            frequency_penalty=0.30,
+            presence_penalty=0.25,
+            tier="writer",
+            scene="writer.dialogue_theater",
+            scene_detail=chars_str[:60],
+        )
     clean = re.sub(r"<think>[\s\S]*?</think>", "", raw or "", flags=re.IGNORECASE).strip()
     rep = run_de_ai_check(clean)
-    return {
+    res_obj = {
         "dialogue_text": clean,
         "de_ai_score": int(rep.get("score", 90)),
         "style_metrics": rep.get("style_metrics", {}),
     }
+    try:
+        save_ai_history(
+            kind="dialogue_theater",
+            content={
+                **res_obj,
+                "characters": payload.characters,
+                "conflict_setup": payload.conflict_setup,
+                "hidden_info_gap": payload.hidden_info_gap,
+                "tone": payload.tone,
+                "turns": payload.turns,
+            },
+            title=f"{chars_str[:36]} · {payload.tone[:14]}",
+            project_id=payload.project_id,
+            chapter_id=payload.chapter_id,
+            meta={"de_ai_score": res_obj["de_ai_score"]},
+        )
+    except Exception:
+        pass
+    return res_obj
 
 
 @router.post("/platform-format")

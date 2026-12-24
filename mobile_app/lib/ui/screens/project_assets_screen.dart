@@ -73,8 +73,23 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
   }
 
   void _onCloudSyncUpdated() {
-    if (mounted) _loadProjects();
+    if (!mounted) return;
+    _loadProjects(preserveActiveEditor: _generatingAsset || _hasUnsavedAssetEdits);
   }
+
+  String _persistedAssetTextFor(NovelProject? p) {
+    if (p == null) return '';
+    return switch (_assetTab) {
+      0 => p.worldBible,
+      1 => p.characterMatrix,
+      2 => p.totalOutline,
+      3 => p.volumeOutlines,
+      _ => WebnovelEngine.parseStyleFingerprint(p.styleFingerprint)[_activeStyleScene] ?? '',
+    };
+  }
+
+  bool get _hasUnsavedAssetEdits =>
+      _project != null && _assetCtrl.text != _persistedAssetTextFor(_project);
 
   @override
   void didUpdateWidget(covariant ProjectAssetsScreen oldWidget) {
@@ -96,7 +111,9 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
     super.dispose();
   }
 
-  Future<void> _loadProjects() async {
+  Future<void> _loadProjects({bool preserveActiveEditor = false}) async {
+    final prevProjId = _project?.id;
+    final hadUnsavedBefore = _hasUnsavedAssetEdits;
     final list = await _db.listProjects();
     if (!mounted) return;
     NovelProject? target;
@@ -105,10 +122,16 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
         if (p.id == widget.activeProjectId) target = p;
       }
     }
-    final shouldResetDetail = _phoneDetailOpen && target == null;
+    final keepEditor = (preserveActiveEditor || hadUnsavedBefore || _generatingAsset) &&
+        target != null &&
+        prevProjId != null &&
+        target.id == prevProjId;
+    final shouldResetDetail = _phoneDetailOpen && target == null && !_generatingAsset;
     setState(() {
       _projects = list;
-      _project = target;
+      if (!_generatingAsset || target != null) {
+        _project = target;
+      }
       if (shouldResetDetail) _phoneDetailOpen = false;
     });
     if (shouldResetDetail) {
@@ -116,28 +139,19 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
         if (mounted) widget.onDetailOpenChanged?.call(false);
       });
     }
-    _syncAssetText();
+    if (!keepEditor) {
+      _syncAssetText();
+    }
     if (target?.id != null) {
       final chs = await _db.listChapters(target!.id!);
       if (mounted) setState(() => _chapters = chs);
-    } else {
+    } else if (!_generatingAsset) {
       setState(() => _chapters = []);
     }
   }
 
   void _syncAssetText() {
-    final p = _project;
-    if (p == null) {
-      _assetCtrl.text = '';
-      return;
-    }
-    _assetCtrl.text = switch (_assetTab) {
-      0 => p.worldBible,
-      1 => p.characterMatrix,
-      2 => p.totalOutline,
-      3 => p.volumeOutlines,
-      _ => WebnovelEngine.parseStyleFingerprint(p.styleFingerprint)[_activeStyleScene] ?? '',
-    };
+    _assetCtrl.text = _persistedAssetTextFor(_project);
   }
 
   Future<void> _saveCurrentAsset() async {

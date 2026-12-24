@@ -37,7 +37,7 @@ import {
   Users,
   Wand2,
 } from 'lucide-react';
-import { api, graphApi, proApi, sceneApi, streamSSE, trendsApi, v4Api } from '../api';
+import { aiHistoryApi, api, graphApi, proApi, sceneApi, streamSSE, trendsApi, v4Api } from '../api';
 import {
   clearGachaBgError,
   consumeGachaBgToast,
@@ -49,9 +49,11 @@ import {
 import { MarkdownViewer } from './MarkdownViewer';
 import { PacingWavePanel } from './PacingWavePanel';
 import { ResizableTwoColumns } from './ResizableColumns';
+import { AiHistoryBar } from './ui/AiHistoryBar';
 import { ModalShell } from './ui/ModalShell';
 import { toast as globalToast } from '../utils/toast';
 import type {
+  AiGenerationHistoryItem,
   AuthorExemplar,
   Chapter,
   CharacterVoice,
@@ -240,7 +242,76 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
 
   // World Audit & Style Extract
   const [auditResult, setAuditResult] = useState('');
+  const [auditHistory, setAuditHistory] = useState<AiGenerationHistoryItem[]>([]);
+  const [activeAuditHistId, setActiveAuditHistId] = useState<number | null>(null);
+  const [golden3History, setGolden3History] = useState<AiGenerationHistoryItem[]>([]);
+  const [activeGolden3HistId, setActiveGolden3HistId] = useState<number | null>(null);
+  const [packagingHistory, setPackagingHistory] = useState<AiGenerationHistoryItem[]>([]);
+  const [activePackagingHistId, setActivePackagingHistId] = useState<number | null>(null);
+  const [assetSnapshots, setAssetSnapshots] = useState<AiGenerationHistoryItem[]>([]);
   const [styleSamples, setStyleSamples] = useState('');
+  const [auditPanelWidth, setAuditPanelWidth] = useState<number>(() => {
+    try {
+      const n = Number(localStorage.getItem('moshu:auditPanelWidth'));
+      if (!Number.isNaN(n) && n >= 260 && n <= 820) return n;
+    } catch {}
+    return 400;
+  });
+  const [chaptersListWidth, setChaptersListWidth] = useState<number>(() => {
+    try {
+      const n = Number(localStorage.getItem('moshu:chaptersListWidth'));
+      if (!Number.isNaN(n) && n >= 220 && n <= 640) return n;
+    } catch {}
+    return 320;
+  });
+
+  const startDragAuditWidth = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = auditPanelWidth;
+    let latest = startW;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    const onMove = (ev: MouseEvent) => {
+      latest = Math.max(260, Math.min(Math.max(820, Math.floor(window.innerWidth * 0.55)), startW + (startX - ev.clientX)));
+      setAuditPanelWidth(latest);
+    };
+    const onUp = () => {
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      try {
+        localStorage.setItem('moshu:auditPanelWidth', String(Math.round(latest)));
+      } catch {}
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const startDragChaptersWidth = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = chaptersListWidth;
+    let latest = startW;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    const onMove = (ev: MouseEvent) => {
+      latest = Math.max(220, Math.min(Math.max(640, Math.floor(window.innerWidth * 0.5)), startW + (ev.clientX - startX)));
+      setChaptersListWidth(latest);
+    };
+    const onUp = () => {
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      try {
+        localStorage.setItem('moshu:chaptersListWidth', String(Math.round(latest)));
+      } catch {}
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
 
   // Create modal state
   const [showCreate, setShowCreate] = useState(false);
@@ -511,18 +582,80 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
     };
   }, []);
 
+  const loadProjectAiHistories = useCallback(
+    async (pid: number, selectLatest?: 'world_audit' | 'golden_3' | 'packaging') => {
+      try {
+        const [audRes, g3Res, pkgRes] = await Promise.all([
+          aiHistoryApi.list({ kind: 'world_audit', project_id: pid, limit: 20 }).catch(() => ({ items: [] })),
+          aiHistoryApi.list({ kind: 'golden_3', project_id: pid, limit: 15 }).catch(() => ({ items: [] })),
+          aiHistoryApi.list({ kind: 'packaging', project_id: pid, limit: 15 }).catch(() => ({ items: [] })),
+        ]);
+        if (!mountedRef.current) return;
+        const audItems = audRes.items || [];
+        const g3Items = g3Res.items || [];
+        const pkgItems = pkgRes.items || [];
+        setAuditHistory(audItems);
+        if (audItems.length > 0) {
+          if (selectLatest === 'world_audit') {
+            setActiveAuditHistId(audItems[0].id);
+          } else {
+            setAuditResult((prev) => (prev ? prev : audItems[0].content));
+            setActiveAuditHistId((prev) => (prev ? prev : audItems[0].id));
+          }
+        }
+        setGolden3History(g3Items);
+        if (selectLatest === 'golden_3' && g3Items.length > 0) {
+          setActiveGolden3HistId(g3Items[0].id);
+        }
+        setPackagingHistory(pkgItems);
+        if (selectLatest === 'packaging' && pkgItems.length > 0) {
+          setActivePackagingHistId(pkgItems[0].id);
+        }
+      } catch {
+        // non-fatal
+      }
+    },
+    []
+  );
+
+  const refreshAssetSnapshots = useCallback(async (pid: number, assetField: AssetTab) => {
+    if (!['world_bible', 'character_matrix', 'total_outline', 'volume_outlines', 'style_fingerprint'].includes(assetField)) {
+      setAssetSnapshots([]);
+      return;
+    }
+    try {
+      const res = await aiHistoryApi.list({ kind: `asset_snapshot:${assetField}`, project_id: pid, limit: 12 });
+      if (mountedRef.current) setAssetSnapshots(res.items || []);
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!project?.id) {
+      setAssetSnapshots([]);
+      return;
+    }
+    void refreshAssetSnapshots(project.id, tab);
+  }, [project?.id, tab, refreshAssetSnapshots]);
+
   useEffect(() => {
     if (activeProjectId) {
       setAuditResult('');
+      setActiveAuditHistId(null);
       setDirtyTabs({});
       setSelectedGraphNodeId(null);
       loadProjectDetail(activeProjectId).catch(() => {});
+      void loadProjectAiHistories(activeProjectId);
     } else {
       projectReqSeqRef.current += 1;
       setProject(null);
+      setAuditHistory([]);
+      setGolden3History([]);
+      setPackagingHistory([]);
       setDirtyTabs({});
     }
-  }, [activeProjectId]);
+  }, [activeProjectId, loadProjectAiHistories]);
 
   const handleCreateProject = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -643,6 +776,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
         (full) => {
           setProject((prev) => (prev ? { ...prev, [tab]: full } : prev));
           setDirtyTabs((prev) => ({ ...prev, [tab]: false }));
+          void refreshAssetSnapshots(project.id, tab);
           showToast('生成完成并已自动保存 + 同步 Markdown');
         }
       );
@@ -661,7 +795,10 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
       await streamSSE(
         `/api/projects/${project.id}/audit-world`,
         { extra_focus: extraInstruction },
-        (token) => setAuditResult((prev) => prev + token)
+        (token) => setAuditResult((prev) => prev + token),
+        async () => {
+          await loadProjectAiHistories(project.id, 'world_audit');
+        }
       );
     } catch (err) {
       showToast(`排雷失败：${(err as Error).message}`);
@@ -1077,6 +1214,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                           try {
                             const res = await proApi.generatePackaging(project.id);
                             setPackagingResult(res.packaging);
+                            void loadProjectAiHistories(project.id, 'packaging');
                           } catch (err) {
                             showToast((err as Error).message);
                           } finally {
@@ -1088,6 +1226,20 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                         <Sparkles className="w-3.5 h-3.5 text-slate-400" />
                         书名 / 简介商业包装
                       </button>
+                      {packagingHistory.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setProjectActionsOpen(false);
+                            setActivePackagingHistId(packagingHistory[0].id);
+                            setPackagingResult(packagingHistory[0].content);
+                          }}
+                          className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800 cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5 text-slate-400" />
+                          查看历史包装 ({packagingHistory.length})
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1169,9 +1321,9 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
 
                   <div className="inline-flex items-center rounded-lg bg-slate-950 border border-slate-800 p-0.5 gap-0.5 my-1.5">
                     {[
-                      { id: 'setup', label: '01 设定建库', defaultTab: 'world_bible' as AssetTab },
-                      { id: 'outline', label: '02 大纲章节', defaultTab: 'total_outline' as AssetTab },
-                      { id: 'guard', label: '03 防崩大盘', defaultTab: 'lorebook' as AssetTab },
+                      { id: 'setup', label: '01 设定建库', defaultTab: 'world_bible' as AssetTab, tip: '开书设定建库\n管理世界观、人物卡矩阵与分场景文风指纹，写作时自动注入。' },
+                      { id: 'outline', label: '02 大纲章节', defaultTab: 'total_outline' as AssetTab, tip: '全书大纲与章节管理\n维护天地双线总纲、分卷细纲、章节列表及黄金三章商业诊断。' },
+                      { id: 'guard', label: '03 防崩大盘', defaultTab: 'lorebook' as AssetTab, tip: '长篇防吃书监控大盘\n维护动态世界书图谱、主角数值/底牌硬账本与节奏/伏笔数据大盘。' },
                     ].map((s) => {
                       const active = stage === s.id;
                       return (
@@ -1181,6 +1333,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                           onClick={() => {
                             if (!active) setTab(s.defaultTab);
                           }}
+                          data-tip={s.tip}
                           className={`rounded-md px-2.5 py-1 text-[11px] transition cursor-pointer ${
                             active
                               ? 'bg-slate-900 text-slate-100 font-semibold shadow-xs border border-slate-800'
@@ -2091,15 +2244,56 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                       </button>
                     )}
                     {tab === 'world_bible' && (
-                      <button
-                        type="button"
-                        onClick={handleAuditWorld}
-                        disabled={generating}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-400 hover:bg-rose-500/20 transition cursor-pointer"
+                      <>
+                        <button
+                          type="button"
+                          onClick={handleAuditWorld}
+                          disabled={generating}
+                          data-tip={"毒舌编辑排雷 (10问)\n用 T1 架构模型按起点/番茄商业签书标准，从金手指漏洞、战力崩坏、毒点雷区等 10 个维度深挖世界观隐患，结果自动存档并支持查看历次版本。"}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-400 hover:bg-rose-500/20 transition cursor-pointer"
+                        >
+                          <ShieldAlert className="w-3.5 h-3.5" />
+                          编辑排雷(10问)
+                        </button>
+                        {!auditResult && auditHistory.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveAuditHistId(auditHistory[0].id);
+                              setAuditResult(auditHistory[0].content);
+                            }}
+                            data-tip="打开已存档的历次排雷 10 问报告"
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:border-slate-700 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            排雷历史({auditHistory.length})
+                          </button>
+                        )}
+                      </>
+                    )}
+                    {assetSnapshots.length > 0 && (
+                      <select
+                        value=""
+                        onChange={(e) => {
+                          const picked = assetSnapshots.find((s) => String(s.id) === e.target.value);
+                          if (!picked || !project) return;
+                          if (!window.confirm(`确定将「${ASSET_META[tab].label}」恢复为 ${picked.created_at.replace('T', ' ').slice(5, 16)} 的覆盖前备份吗？（恢复后请点击保存）`)) {
+                            return;
+                          }
+                          setProject({ ...project, [tab]: picked.content });
+                          setDirtyTabs((prev) => ({ ...prev, [tab]: true }));
+                          showToast('已载入覆盖前历史快照，请确认后点击「保存」');
+                        }}
+                        data-tip={"设定覆盖前历史快照\n每次 AI 重新生成设定前会自动备份旧版本，随时可在此下拉恢复。"}
+                        className="rounded-lg border border-slate-800 bg-slate-900 px-2 py-1.5 text-xs text-slate-300 cursor-pointer max-w-[140px]"
                       >
-                        <ShieldAlert className="w-3.5 h-3.5" />
-                        编辑排雷(10问)
-                      </button>
+                        <option value="">历史快照 ({assetSnapshots.length})</option>
+                        {assetSnapshots.map((s) => (
+                          <option key={s.id} value={String(s.id)}>
+                            {s.created_at.replace('T', ' ').slice(5, 16)} · 恢复旧版
+                          </option>
+                        ))}
+                      </select>
                     )}
                     <button
                       type="button"
@@ -2139,38 +2333,89 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                   </div>
                 )}
 
-                <div className="flex-1 flex gap-3 overflow-hidden">
-                  {assetViewMode === 'visual' ? (
-                    <MarkdownViewer content={project[tab] || ''} />
-                  ) : (
-                    <textarea
-                      value={project[tab] || ''}
-                      onChange={(e) => {
-                        setProject({ ...project, [tab]: e.target.value });
-                        setDirtyTabs((prev) => ({ ...prev, [tab]: true }));
-                      }}
-                      placeholder={`这里将保存《${project.title}》的${ASSET_META[tab].label}（支持 Markdown），可点击右上角 AI 一键生成，也可手动编辑。`}
-                      className="flex-1 h-full rounded-xl border border-slate-800 bg-slate-900 p-5 text-[13px] text-slate-200 font-mono leading-7 resize-none"
-                    />
-                  )}
+                <div className="flex-1 flex overflow-hidden">
+                  <div className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
+                    {assetViewMode === 'visual' ? (
+                      <MarkdownViewer content={project[tab] || ''} />
+                    ) : (
+                      <textarea
+                        value={project[tab] || ''}
+                        onChange={(e) => {
+                          setProject({ ...project, [tab]: e.target.value });
+                          setDirtyTabs((prev) => ({ ...prev, [tab]: true }));
+                        }}
+                        placeholder={`这里将保存《${project.title}》的${ASSET_META[tab].label}（支持 Markdown），可点击右上角 AI 一键生成，也可手动编辑。`}
+                        className="flex-1 h-full rounded-xl border border-slate-800 bg-slate-900 p-5 text-[13px] text-slate-200 font-mono leading-7 resize-none"
+                      />
+                    )}
+                  </div>
                   {tab === 'world_bible' && auditResult && (
-                    <div className="w-96 rounded-xl border border-slate-800 bg-slate-900 p-4 overflow-y-auto space-y-2.5">
-                      <div className="flex items-center justify-between text-xs font-semibold text-rose-400">
-                        <span>毒舌编辑排雷报告</span>
-                        <button onClick={() => setAuditResult('')} className="text-slate-400 hover:text-slate-100 cursor-pointer">
-                          关闭
-                        </button>
+                    <>
+                      <div
+                        onMouseDown={startDragAuditWidth}
+                        onDoubleClick={() => {
+                          setAuditPanelWidth(400);
+                          try {
+                            localStorage.setItem('moshu:auditPanelWidth', '400');
+                          } catch {}
+                        }}
+                        data-tip={"左右拖拽调整排雷报告宽度\n双击恢复默认宽度。"}
+                        className="nf-resizer mx-1.5"
+                      />
+                      <div
+                        style={{ width: auditPanelWidth }}
+                        className="shrink-0 rounded-xl border border-slate-800 bg-slate-900 p-4 overflow-y-auto space-y-2.5"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-xs font-semibold text-rose-400">
+                          <span>毒舌编辑排雷报告</span>
+                          <button onClick={() => setAuditResult('')} className="text-slate-400 hover:text-slate-100 cursor-pointer">
+                            收起
+                          </button>
+                        </div>
+                        {auditHistory.length > 0 && (
+                          <AiHistoryBar
+                            compact
+                            label="排雷记录"
+                            items={auditHistory}
+                            activeId={activeAuditHistId}
+                            onSelect={(item) => {
+                              setActiveAuditHistId(item.id);
+                              setAuditResult(item.content);
+                            }}
+                            onDelete={async (item) => {
+                              try {
+                                await aiHistoryApi.remove(item.id);
+                                const next = auditHistory.filter((x) => x.id !== item.id);
+                                setAuditHistory(next);
+                                if (activeAuditHistId === item.id) {
+                                  if (next.length > 0) {
+                                    setActiveAuditHistId(next[0].id);
+                                    setAuditResult(next[0].content);
+                                  } else {
+                                    setActiveAuditHistId(null);
+                                    setAuditResult('');
+                                  }
+                                }
+                              } catch {
+                                // ignore
+                              }
+                            }}
+                          />
+                        )}
+                        <div className="text-xs text-slate-300 whitespace-pre-wrap leading-relaxed">
+                          {auditResult}
+                        </div>
                       </div>
-                      <div className="text-xs text-slate-300 whitespace-pre-wrap leading-relaxed">
-                        {auditResult}
-                      </div>
-                    </div>
+                    </>
                   )}
                 </div>
               </div>
             ) : (
-              <div className="flex-1 grid grid-cols-12 overflow-hidden">
-                <div className="col-span-4 border-r border-slate-800 bg-slate-900/40 p-4 flex flex-col gap-3 overflow-y-auto">
+              <div className="flex-1 flex overflow-hidden">
+                <div
+                  style={{ width: chaptersListWidth }}
+                  className="shrink-0 border-r border-slate-800 bg-slate-900/40 p-4 flex flex-col gap-3 overflow-y-auto"
+                >
                   {radar && (radar.warnings.length > 0 || radar.open_foreshadows.length > 0) && (
                     <div className="rounded-xl border border-slate-800 bg-slate-900 p-3 text-[11px] space-y-1.5">
                       <div className="flex items-center gap-1.5 font-semibold text-slate-200">
@@ -2185,25 +2430,48 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                           • 未回收伏笔 ({radar.open_foreshadows.length})：{radar.open_foreshadows.map((f) => f.name).join('、')}
                         </div>
                       )}
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          setGenerating(true);
-                          try {
-                            const rep = await sceneApi.golden3Diagnostic(project.id);
-                            setGolden3(rep);
-                          } catch (err) {
-                            showToast((err as Error).message);
-                          } finally {
-                            setGenerating(false);
-                          }
-                        }}
-                        disabled={generating}
-                        className="mt-1 inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-950 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-slate-700 cursor-pointer"
-                      >
-                        <Award className="w-3 h-3" />
-                        黄金三章商业对标诊断
-                      </button>
+                      <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setGenerating(true);
+                            try {
+                              const rep = await sceneApi.golden3Diagnostic(project.id);
+                              setGolden3(rep);
+                              void loadProjectAiHistories(project.id, 'golden_3');
+                            } catch (err) {
+                              showToast((err as Error).message);
+                            } finally {
+                              setGenerating(false);
+                            }
+                          }}
+                          disabled={generating}
+                          data-tip={"黄金三章商业对标诊断\n对照起点/番茄前 1 万字留存标准，逐章诊断第 1~3 章开篇切入、危机感、金手指兑现与章末钩子，结果自动存档。"}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-950 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-slate-700 cursor-pointer"
+                        >
+                          <Award className="w-3 h-3" />
+                          黄金三章商业对标诊断
+                        </button>
+                        {golden3History.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              try {
+                                const parsed = JSON.parse(golden3History[0].content) as Golden3Report;
+                                setActiveGolden3HistId(golden3History[0].id);
+                                setGolden3(parsed);
+                              } catch {
+                                // ignore
+                              }
+                            }}
+                            data-tip="查看历次黄金三章商业对标诊断报告"
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-950 px-2 py-1 text-[11px] text-slate-400 hover:text-slate-100 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            历史({golden3History.length})
+                          </button>
+                        )}
+                      </div>
                     </div>
                   )}
                   <div className="flex gap-1.5">
@@ -2260,8 +2528,19 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                     })}
                   </div>
                 </div>
+                <div
+                  onMouseDown={startDragChaptersWidth}
+                  onDoubleClick={() => {
+                    setChaptersListWidth(320);
+                    try {
+                      localStorage.setItem('moshu:chaptersListWidth', '320');
+                    } catch {}
+                  }}
+                  data-tip={"左右拖拽调整章节列表宽度\n双击恢复默认宽度。"}
+                  className="nf-resizer"
+                />
 
-                <div className="col-span-8 p-5 flex flex-col gap-3.5 overflow-hidden bg-slate-950">
+                <div className="flex-1 min-w-0 p-5 flex flex-col gap-3.5 overflow-hidden bg-slate-950">
                   {selectedChapter ? (
                     <>
                       <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
@@ -2547,8 +2826,37 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
           maxWidthClass="max-w-3xl"
           heightClass="max-h-[85vh]"
           title="2026 商业包装三件套（书名 / 简介 / S级关系校验）"
-          bodyClassName="flex-1 overflow-y-auto p-5"
+          bodyClassName="flex-1 overflow-y-auto p-5 space-y-3"
         >
+          {packagingHistory.length > 0 && (
+            <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2">
+              <AiHistoryBar
+                label="包装历史"
+                items={packagingHistory}
+                activeId={activePackagingHistId}
+                onSelect={(item) => {
+                  setActivePackagingHistId(item.id);
+                  setPackagingResult(item.content);
+                }}
+                onDelete={async (item) => {
+                  try {
+                    await aiHistoryApi.remove(item.id);
+                    const next = packagingHistory.filter((x) => x.id !== item.id);
+                    setPackagingHistory(next);
+                    if (activePackagingHistId === item.id) {
+                      if (next.length > 0) {
+                        setActivePackagingHistId(next[0].id);
+                        setPackagingResult(next[0].content);
+                      } else {
+                        setActivePackagingHistId(null);
+                        setPackagingResult(null);
+                      }
+                    }
+                  } catch {}
+                }}
+              />
+            </div>
+          )}
           <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
             <MarkdownViewer content={packagingResult} />
           </div>
@@ -2564,6 +2872,37 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
           title="黄金三章商业对标诊断报告"
           bodyClassName="flex-1 overflow-y-auto p-5 space-y-4"
         >
+          {golden3History.length > 0 && (
+            <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2">
+              <AiHistoryBar
+                label="诊断历史"
+                items={golden3History}
+                activeId={activeGolden3HistId}
+                onSelect={(item) => {
+                  try {
+                    setActiveGolden3HistId(item.id);
+                    setGolden3(JSON.parse(item.content) as Golden3Report);
+                  } catch {}
+                }}
+                onDelete={async (item) => {
+                  try {
+                    await aiHistoryApi.remove(item.id);
+                    const next = golden3History.filter((x) => x.id !== item.id);
+                    setGolden3History(next);
+                    if (activeGolden3HistId === item.id) {
+                      if (next.length > 0) {
+                        setActiveGolden3HistId(next[0].id);
+                        setGolden3(JSON.parse(next[0].content) as Golden3Report);
+                      } else {
+                        setActiveGolden3HistId(null);
+                        setGolden3(null);
+                      }
+                    }
+                  } catch {}
+                }}
+              />
+            </div>
+          )}
           <div className="grid grid-cols-3 gap-3 text-center">
             <div className="rounded-xl bg-slate-950 border border-slate-800 p-3">
               <div className="text-[11px] text-slate-400">前3章总字数</div>

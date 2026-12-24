@@ -8,11 +8,12 @@ Provides durable task tracking across restarts for:
 """
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime
 import json
 import logging
 import uuid
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Set
 
 from ..database import db_session
 
@@ -311,3 +312,27 @@ def spawn_tracked_task(
 
     track_background_task(_wrapped(), name=f"tracked:{task_type}:{tid}")
     return rec
+
+
+@asynccontextmanager
+async def tracked_task_context(
+    *,
+    task_type: str,
+    title: str,
+    detail: str = "任务执行中...",
+    done_detail: str = "任务已完成",
+) -> AsyncIterator[str]:
+    """Track any foreground/streaming async operation in the unified Task Center automatically."""
+    rec = create_task(task_type=task_type, title=title, detail=detail, progress=15)
+    tid = rec["id"]
+    try:
+        yield tid
+        if not is_cancelled(tid):
+            complete_task(tid, detail=done_detail)
+    except asyncio.CancelledError:
+        cancel_task(tid)
+        raise
+    except Exception as exc:
+        fail_task(tid, str(exc))
+        raise
+

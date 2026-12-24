@@ -1,12 +1,17 @@
 import { useEffect, useState } from 'react';
 import { AlertTriangle, Bot, Check, ShieldCheck } from 'lucide-react';
+import { AiHistoryBar } from './ui/AiHistoryBar';
 import { ModalShell } from './ui/ModalShell';
 import { computeCharDiff } from '../utils/diff';
-import type { DirectorReport } from '../types';
+import type { AiGenerationHistoryItem, DirectorReport } from '../types';
 
 interface Props {
   report: DirectorReport;
   draftText: string;
+  historyItems?: AiGenerationHistoryItem[];
+  activeHistoryId?: number | null;
+  onSelectHistory?: (item: AiGenerationHistoryItem) => void;
+  onDeleteHistory?: (item: AiGenerationHistoryItem) => void;
   onApplyFullText: (text: string, toastMsg: string) => void;
   onReplaceExcerpt: (original: string, revised: string) => boolean;
   onShowToast: (msg: string) => void;
@@ -16,6 +21,10 @@ interface Props {
 export function DirectorReportModal({
   report,
   draftText,
+  historyItems = [],
+  activeHistoryId = null,
+  onSelectHistory,
+  onDeleteHistory,
   onApplyFullText,
   onReplaceExcerpt,
   onShowToast,
@@ -48,6 +57,17 @@ export function DirectorReportModal({
       }
       bodyClassName="flex-1 overflow-y-auto p-5 space-y-4"
     >
+          {historyItems.length > 0 && onSelectHistory && (
+            <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 flex items-center justify-between gap-2">
+              <AiHistoryBar
+                items={historyItems}
+                activeId={activeHistoryId}
+                label="审稿历史"
+                onSelect={onSelectHistory}
+                onDelete={onDeleteHistory}
+              />
+            </div>
+          )}
           <div className="rounded-lg border border-slate-800 bg-slate-950 px-3.5 py-2.5 text-[11px] text-slate-400">
             审稿提示：AI 评分存在讨好与热点滞后盲区，仅供参考；若投稿严打 AI 的商业平台，建议仅用本工具做拆书、大纲与排雷，正文坚持手写。
           </div>

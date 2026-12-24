@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import '../models/app_models.dart';
 import 'desktop_bridge_store.dart';
 import 'local_db_service.dart';
+import 'mobile_intel_log_service.dart';
 
 class ObjectStorageService {
   ObjectStorageService._();
@@ -14,6 +15,8 @@ class ObjectStorageService {
   static const String cloudSyncKey = 'sync/moshu_cloud_sync.json';
   static const String ragSyncKey = 'sync/moshu_rag_sync.json.gz';
   static const String ragJsonKey = 'rag/moshu_rag_library.json';
+  static const String deconstructCacheSyncKey = 'sync/moshu_deconstruct_cache.json.gz';
+  static const String usageSyncKey = 'sync/moshu_usage_sync.json.gz';
 
   /// Incremented whenever background startup cloud pull completes so mounted screens refresh automatically.
   final ValueNotifier<int> syncRevision = ValueNotifier<int>(0);
@@ -62,6 +65,12 @@ class ObjectStorageService {
           try {
             await pullRagLibraryFromCloud(s, db);
           } catch (_) {}
+          try {
+            await pullDeconstructCacheFromCloud(s);
+          } catch (_) {}
+          try {
+            await pullLlmUsageFromCloud(s);
+          } catch (_) {}
         }()
             .timeout(timeout);
         syncRevision.value++;
@@ -106,6 +115,12 @@ class ObjectStorageService {
         await pushWorkspaceToCloud(s, db);
         try {
           await pushRagLibraryToCloud(s, db);
+        } catch (_) {}
+        try {
+          await pushDeconstructCacheToCloud(s);
+        } catch (_) {}
+        try {
+          await pushLlmUsageToCloud(s);
         } catch (_) {}
       }()
           .timeout(timeout);
@@ -313,11 +328,16 @@ class ObjectStorageService {
   }
 
   /// Lossless Schema v4 Read-Modify-Write merger with deletion tombstone propagation:
-  /// preserves desktop/web-only tables while removing items covered by newer tombstones.
+  /// preserves desktop/web-only tables while bidirectionally merging projects, chapters,
+  /// book deconstruction reports, wind reports & rank lists without regressing newer/deeper items.
   static Map<String, dynamic> mergeWorkspacePayload(
     Map<String, dynamic>? existingRemote,
     List<Map<String, dynamic>> localEntries, {
     List<Map<String, dynamic>> localTombstones = const [],
+    List<Map<String, dynamic>> localBookReports = const [],
+    List<Map<String, dynamic>> localWindReports = const [],
+    List<Map<String, dynamic>> localRankLists = const [],
+    List<Map<String, dynamic>> localAiHistory = const [],
   }) {
     final merged = existingRemote != null
         ? Map<String, dynamic>.from(existingRemote)
@@ -532,38 +552,165 @@ class ObjectStorageService {
       }
     }
 
-    // Prune tombstoned global collections in remote bundle so deletions propagate to cloud
-    if (merged['book_deconstruct_reports'] is List) {
-      merged['book_deconstruct_reports'] = (merged['book_deconstruct_reports'] as List).where((raw) {
-        if (raw is! Map) return true;
-        final bkey = (raw['book_key'] ?? '').toString().trim();
-        if (bkey.isEmpty) return true;
-        return !LocalDbService.isTombstoned(tombMap, 'book_report', bkey, raw['updated_at'] ?? raw['created_at']);
-      }).toList();
+    // Bidirectionally merge & tombstone-prune global discovery collections so mobile edits/scrapes upload cleanly
+    final remoteReportsRaw = (merged['book_deconstruct_reports'] as List?) ?? const [];
+    final reportByKey = <String, Map<String, dynamic>>{};
+    final reportOrder = <String>[];
+    for (final raw in remoteReportsRaw) {
+      if (raw is! Map) continue;
+      final m = Map<String, dynamic>.from(raw);
+      final rawKey = (m['book_key'] ?? '').toString().trim();
+      final plat = (m['platform'] ?? 'custom').toString().trim();
+      final bid = (m['book_id'] ?? '').toString().trim();
+      final title = (m['title'] ?? '').toString().trim();
+      final bkey = rawKey.isNotEmpty
+          ? rawKey
+          : (title.isNotEmpty ? '$plat:${bid.isNotEmpty ? bid : title}' : '');
+      if (bkey.isNotEmpty &&
+          LocalDbService.isTombstoned(tombMap, 'book_report', bkey, m['updated_at'] ?? m['created_at'])) {
+        continue;
+      }
+      final mapKey = bkey.isNotEmpty ? bkey : '__anon_${reportOrder.length}';
+      reportByKey[mapKey] = m;
+      if (!reportOrder.contains(mapKey)) reportOrder.add(mapKey);
     }
-    if (merged['trend_wind_reports'] is List) {
-      merged['trend_wind_reports'] = (merged['trend_wind_reports'] as List).where((raw) {
-        if (raw is! Map) return true;
-        final t = (raw['title'] ?? '').toString().trim();
-        final c = (raw['created_at'] ?? '').toString().trim();
-        final ts = raw['updated_at'] ?? c;
-        if (t.isEmpty) return true;
-        return !LocalDbService.isTombstoned(tombMap, 'wind_report', '$t||$c', ts) &&
-            !LocalDbService.isTombstoned(tombMap, 'wind_report', t, ts);
-      }).toList();
+    for (final raw in localBookReports) {
+      final m = Map<String, dynamic>.from(raw);
+      final bkey = (m['book_key'] ?? '').toString().trim();
+      if (bkey.isEmpty) continue;
+      if (LocalDbService.isTombstoned(tombMap, 'book_report', bkey, m['updated_at'] ?? m['created_at'])) {
+        continue;
+      }
+      tombMap.remove(('book_report', bkey));
+      final ex = reportByKey[bkey];
+      if (ex == null) {
+        reportByKey[bkey] = m;
+        reportOrder.add(bkey);
+      } else if (LocalDbService.shouldReplaceBookReport(
+        inStatus: m['status'],
+        inChapters: m['chapters_analyzed'],
+        inUpdated: m['updated_at'] ?? m['created_at'],
+        inReportJson: m['report_json'],
+        exStatus: ex['status'],
+        exChapters: ex['chapters_analyzed'],
+        exUpdated: ex['updated_at'] ?? ex['created_at'],
+        exReportJson: ex['report_json'],
+      )) {
+        reportByKey[bkey] = {
+          ...ex,
+          ...m,
+          if (ex['exemplars'] != null && (m['exemplars'] == null || (m['exemplars'] is List && (m['exemplars'] as List).isEmpty)))
+            'exemplars': ex['exemplars'],
+          if (((m['rag_book_id'] as num?)?.toInt() ?? 0) == 0 && ((ex['rag_book_id'] as num?)?.toInt() ?? 0) != 0)
+            'rag_book_id': ex['rag_book_id'],
+          if ((m['created_at'] ?? '').toString().isEmpty && (ex['created_at'] ?? '').toString().isNotEmpty)
+            'created_at': ex['created_at'],
+        };
+      }
     }
-    if (merged['rank_lists'] is List) {
-      merged['rank_lists'] = (merged['rank_lists'] as List).where((raw) {
-        if (raw is! Map) return true;
-        final meta = raw['list'] is Map ? (raw['list'] as Map) : raw;
-        final plat = (meta['platform'] ?? 'custom').toString().trim();
-        final sname = (meta['source_name'] ?? '').toString().trim();
-        final ts = meta['created_at'];
-        if (sname.isEmpty) return true;
-        return !LocalDbService.isTombstoned(tombMap, 'rank_list', '$plat||$sname', ts) &&
-            !LocalDbService.isTombstoned(tombMap, 'rank_list', sname, ts);
-      }).toList();
+    if (existingRemote?.containsKey('book_deconstruct_reports') == true || localBookReports.isNotEmpty) {
+      merged['book_deconstruct_reports'] = [for (final k in reportOrder) reportByKey[k]!];
     }
+
+    final remoteWindsRaw = (merged['trend_wind_reports'] as List?) ?? const [];
+    final windByTitle = <String, Map<String, dynamic>>{};
+    final windOrder = <String>[];
+    for (final raw in remoteWindsRaw) {
+      if (raw is! Map) continue;
+      final m = Map<String, dynamic>.from(raw);
+      final t = (m['title'] ?? '').toString().trim();
+      final c = (m['created_at'] ?? '').toString().trim();
+      final ts = m['updated_at'] ?? c;
+      if (t.isEmpty) continue;
+      if (LocalDbService.isTombstoned(tombMap, 'wind_report', '$t||$c', ts) ||
+          LocalDbService.isTombstoned(tombMap, 'wind_report', t, ts)) {
+        continue;
+      }
+      windByTitle[t] = m;
+      if (!windOrder.contains(t)) windOrder.add(t);
+    }
+    for (final raw in localWindReports) {
+      final m = Map<String, dynamic>.from(raw);
+      final t = (m['title'] ?? '').toString().trim();
+      final c = (m['created_at'] ?? '').toString().trim();
+      final ts = m['updated_at'] ?? c;
+      if (t.isEmpty) continue;
+      if (LocalDbService.isTombstoned(tombMap, 'wind_report', '$t||$c', ts) ||
+          LocalDbService.isTombstoned(tombMap, 'wind_report', t, ts)) {
+        continue;
+      }
+      tombMap.remove(('wind_report', '$t||$c'));
+      tombMap.remove(('wind_report', t));
+      final ex = windByTitle[t];
+      if (ex == null) {
+        windByTitle[t] = m;
+        windOrder.add(t);
+      } else if (_isIncomingNewerOrEqual(ts, ex['updated_at'] ?? ex['created_at'])) {
+        windByTitle[t] = {
+          ...ex,
+          ...m,
+          if (((m['source_list_id'] as num?)?.toInt() ?? 0) == 0 && ((ex['source_list_id'] as num?)?.toInt() ?? 0) != 0)
+            'source_list_id': ex['source_list_id'],
+        };
+      }
+    }
+    if (existingRemote?.containsKey('trend_wind_reports') == true || localWindReports.isNotEmpty) {
+      merged['trend_wind_reports'] = [for (final k in windOrder) windByTitle[k]!];
+    }
+
+    final remoteRanksRaw = (merged['rank_lists'] as List?) ?? const [];
+    final rankByKey = <String, Map<String, dynamic>>{};
+    final rankOrder = <String>[];
+    for (final raw in remoteRanksRaw) {
+      if (raw is! Map) continue;
+      final m = Map<String, dynamic>.from(raw);
+      final meta = m['list'] is Map ? (m['list'] as Map) : m;
+      final plat = (meta['platform'] ?? 'custom').toString().trim();
+      final sname = (meta['source_name'] ?? '').toString().trim();
+      final ts = meta['created_at'];
+      if (sname.isEmpty) continue;
+      if (LocalDbService.isTombstoned(tombMap, 'rank_list', '$plat||$sname', ts) ||
+          LocalDbService.isTombstoned(tombMap, 'rank_list', sname, ts)) {
+        continue;
+      }
+      final rk = '$plat||$sname';
+      rankByKey[rk] = m;
+      if (!rankOrder.contains(rk)) rankOrder.add(rk);
+    }
+    for (final raw in localRankLists) {
+      final m = Map<String, dynamic>.from(raw);
+      final plat = (m['platform'] ?? 'custom').toString().trim();
+      final sname = (m['source_name'] ?? '').toString().trim();
+      final ts = m['created_at'];
+      if (sname.isEmpty) continue;
+      final rk = '$plat||$sname';
+      if (LocalDbService.isTombstoned(tombMap, 'rank_list', rk, ts) ||
+          LocalDbService.isTombstoned(tombMap, 'rank_list', sname, ts)) {
+        continue;
+      }
+      tombMap.remove(('rank_list', rk));
+      tombMap.remove(('rank_list', sname));
+      final ex = rankByKey[rk];
+      if (ex == null) {
+        rankByKey[rk] = m;
+        rankOrder.add(rk);
+      } else {
+        final exMeta = ex['list'] is Map ? (ex['list'] as Map) : ex;
+        final localItems = (m['items'] as List?) ?? const [];
+        if (localItems.isNotEmpty && _isIncomingNewerOrEqual(ts, exMeta['created_at'])) {
+          rankByKey[rk] = {
+            ...ex,
+            ...m,
+            if ((m['trend_report'] ?? '').toString().isEmpty && (ex['trend_report'] ?? '').toString().isNotEmpty)
+              'trend_report': ex['trend_report'],
+          };
+        }
+      }
+    }
+    if (existingRemote?.containsKey('rank_lists') == true || localRankLists.isNotEmpty) {
+      merged['rank_lists'] = [for (final k in rankOrder) rankByKey[k]!];
+    }
+
     if (merged['trope_formulas'] is List) {
       merged['trope_formulas'] = (merged['trope_formulas'] as List).where((raw) {
         if (raw is! Map) return true;
@@ -579,6 +726,37 @@ class ObjectStorageService {
         if (bkey.isEmpty) return true;
         return !LocalDbService.isTombstoned(tombMap, 'competitor_watch', bkey, raw['updated_at'] ?? raw['created_at']);
       }).toList();
+    }
+
+    // Bidirectionally merge durable AI generation history with `ai_history` tombstones
+    final remoteHistRaw = (merged['ai_generation_history'] as List?) ?? const [];
+    final histByUid = <String, Map<String, dynamic>>{};
+    final histOrder = <String>[];
+    for (final raw in remoteHistRaw) {
+      if (raw is! Map) continue;
+      final m = Map<String, dynamic>.from(raw);
+      final ruid = (m['record_uid'] ?? '').toString().trim();
+      if (ruid.isEmpty) continue;
+      if (LocalDbService.isTombstoned(tombMap, 'ai_history', ruid, m['created_at'])) continue;
+      histByUid[ruid] = m;
+      if (!histOrder.contains(ruid)) histOrder.add(ruid);
+    }
+    for (final raw in localAiHistory) {
+      final m = Map<String, dynamic>.from(raw);
+      final ruid = (m['record_uid'] ?? '').toString().trim();
+      if (ruid.isEmpty) continue;
+      if (LocalDbService.isTombstoned(tombMap, 'ai_history', ruid, m['created_at'])) continue;
+      tombMap.remove(('ai_history', ruid));
+      final ex = histByUid[ruid];
+      if (ex == null) {
+        histByUid[ruid] = m;
+        histOrder.add(ruid);
+      } else if (_isIncomingNewerOrEqual(m['created_at'], ex['created_at'])) {
+        histByUid[ruid] = {...ex, ...m};
+      }
+    }
+    if (existingRemote?.containsKey('ai_generation_history') == true || localAiHistory.isNotEmpty) {
+      merged['ai_generation_history'] = [for (final k in histOrder) histByUid[k]!];
     }
 
     merged['schema_version'] = 4;
@@ -632,11 +810,83 @@ class ObjectStorageService {
       });
     }
 
+    final localBookReports = (await db.listBookReports())
+        .map((r) => <String, dynamic>{
+              'book_key': r.bookKey,
+              'platform': r.platform,
+              'book_id': r.bookId,
+              'book_url': r.bookUrl,
+              'title': r.title,
+              'author': r.author,
+              'category': r.category,
+              'cover_url': r.coverUrl,
+              'synopsis': r.synopsis,
+              'stats_text': r.statsText,
+              'tags_json': jsonEncode(r.tags),
+              'chapters_analyzed': r.chaptersAnalyzed,
+              'source_mode': r.sourceMode,
+              'report_json': r.reportJson,
+              'status': r.status,
+              'updated_at': r.updatedAt,
+            })
+        .toList();
+
+    final localWindReports = (await db.listWindReports())
+        .map((w) => <String, dynamic>{
+              'title': w.title,
+              'platform': w.platform,
+              'category_name': w.categoryName,
+              'book_count': w.bookCount,
+              'deconstructed_count': w.deconstructedCount,
+              'report_md': w.reportMd,
+              'created_at': w.createdAt,
+              'updated_at': w.updatedAt,
+            })
+        .toList();
+
+    final localRankLists = <Map<String, dynamic>>[];
+    final rankLists = await db.listRankLists();
+    for (final rl in rankLists.take(40)) {
+      if (rl.id == null) continue;
+      final rItems = await db.listRankItems(rl.id!, fallbackPlatform: rl.platform);
+      localRankLists.add({
+        'source_name': rl.sourceName,
+        'url': rl.sourceUrl,
+        'source_url': rl.sourceUrl,
+        'platform': rl.platform,
+        'top_n': rItems.length,
+        'status_code': 200,
+        'notice': '',
+        'trend_report': '',
+        'created_at': rl.createdAt,
+        'items': rItems
+            .map((it) => <String, dynamic>{
+                  'rank_num': it.rankNum,
+                  'title': it.title,
+                  'author': it.author,
+                  'category': it.category,
+                  'synopsis': it.synopsis,
+                  'book_id': it.bookId,
+                  'book_url': it.bookUrl,
+                  'cover_url': it.coverUrl,
+                  'stats_text': it.statsText,
+                  'detail_json': it.detailJson,
+                  'updated_at': rl.createdAt,
+                })
+            .toList(),
+      });
+    }
+
+    final localAiHistory = await db.listAiHistory(limit: 200);
     final localTombstones = await db.loadSyncTombstones();
     final merged = mergeWorkspacePayload(
       existingRemote,
       entries,
       localTombstones: localTombstones,
+      localBookReports: localBookReports,
+      localWindReports: localWindReports,
+      localRankLists: localRankLists,
+      localAiHistory: localAiHistory,
     );
     final payload = jsonEncode(merged);
     await uploadBytes(
@@ -967,6 +1217,12 @@ class ObjectStorageService {
         await db.upsertRankListsFromCloud(filteredRanks);
       }
     }
+    final rawAiHistory = decoded['ai_generation_history'];
+    if (rawAiHistory is List) {
+      await db.upsertAiHistoryFromCloud(rawAiHistory, tombMap: tombMap);
+    } else if (tombMap.keys.any((k) => k.$1 == 'ai_history')) {
+      await db.upsertAiHistoryFromCloud(const [], tombMap: tombMap);
+    }
     return {
       'projects': pulled,
       'updated_chapters': updatedChapters,
@@ -1083,6 +1339,312 @@ class ObjectStorageService {
       contentType: 'application/json; charset=utf-8',
     );
     return localList.length;
+  }
+
+  /// Sync lightweight AI usage & cost logs (`sync/moshu_usage_sync.json.gz`) with composite-key deduplication.
+  Future<int> pullLlmUsageFromCloud(AppSettings settings) async {
+    final bytes = await downloadBytes(settings: settings, objectKey: usageSyncKey);
+    final decoded = jsonDecode(utf8.decode(_maybeGunzip(bytes)));
+    if (decoded is! Map || decoded['llm_usage_logs'] is! List) return 0;
+    final incoming = decoded['llm_usage_logs'] as List;
+    if (incoming.isEmpty) return 0;
+    final database = await MobileIntelLogService.instance.readyDb();
+    final exRows = await database.query(
+      'llm_usage_logs',
+      columns: ['created_at', 'scene', 'model', 'prompt_tokens', 'completion_tokens', 'latency_ms'],
+    );
+    final seen = <String>{
+      for (final r in exRows)
+        '${r['created_at']}|${r['scene']}|${r['model']}|${r['prompt_tokens']}|${r['completion_tokens']}|${r['latency_ms']}',
+    };
+    int added = 0;
+    final batch = database.batch();
+    for (final raw in incoming) {
+      if (raw is! Map) continue;
+      final createdAt = (raw['created_at'] ?? '').toString().trim();
+      if (createdAt.isEmpty) continue;
+      final sig =
+          '$createdAt|${raw['scene'] ?? ''}|${raw['model'] ?? ''}|${(raw['prompt_tokens'] as num?)?.toInt() ?? 0}|${(raw['completion_tokens'] as num?)?.toInt() ?? 0}|${(raw['latency_ms'] as num?)?.toInt() ?? 0}';
+      if (seen.contains(sig)) continue;
+      seen.add(sig);
+      batch.insert('llm_usage_logs', {
+        'tier': (raw['tier'] ?? 'writer').toString(),
+        'model': (raw['model'] ?? '').toString(),
+        'call_type': (raw['call_type'] ?? 'chat').toString(),
+        'scene': (raw['scene'] ?? '').toString(),
+        'scene_label': (raw['scene_label'] ?? '').toString(),
+        'scene_category': (raw['scene_category'] ?? '').toString(),
+        'scene_detail': (raw['scene_detail'] ?? '').toString(),
+        'latency_ms': (raw['latency_ms'] as num?)?.toInt() ?? 0,
+        'prompt_tokens': (raw['prompt_tokens'] as num?)?.toInt() ?? 0,
+        'completion_tokens': (raw['completion_tokens'] as num?)?.toInt() ?? 0,
+        'cached_tokens': (raw['cached_tokens'] as num?)?.toInt() ?? 0,
+        'cache_creation_tokens': (raw['cache_creation_tokens'] as num?)?.toInt() ?? 0,
+        'reasoning_tokens': (raw['reasoning_tokens'] as num?)?.toInt() ?? 0,
+        'total_tokens': (raw['total_tokens'] as num?)?.toInt() ?? 0,
+        'usage_estimated': (raw['usage_estimated'] as num?)?.toInt() ?? 0,
+        'raw_usage_json': (raw['raw_usage_json'] ?? '').toString(),
+        'ok': raw['ok'] is num ? (raw['ok'] as num).toInt() : 1,
+        'error_msg': (raw['error_msg'] ?? '').toString(),
+        'created_at': createdAt,
+      });
+      added++;
+    }
+    if (added > 0) {
+      await batch.commit(noResult: true);
+    }
+    return added;
+  }
+
+  Future<int> pushLlmUsageToCloud(AppSettings settings) async {
+    try {
+      await pullLlmUsageFromCloud(settings);
+    } catch (e) {
+      if (!isCloudObjectMissingError(e)) rethrow;
+    }
+    final database = await MobileIntelLogService.instance.readyDb();
+    final rows = await database.query(
+      'llm_usage_logs',
+      columns: [
+        'tier', 'model', 'call_type', 'scene', 'scene_label', 'scene_category', 'scene_detail',
+        'latency_ms', 'prompt_tokens', 'completion_tokens', 'cached_tokens',
+        'cache_creation_tokens', 'reasoning_tokens', 'total_tokens',
+        'usage_estimated', 'raw_usage_json', 'ok', 'error_msg', 'created_at',
+      ],
+      orderBy: 'created_at DESC, id DESC',
+      limit: 20000,
+    );
+    final payloadBytes = GZipEncoder().encode(
+      utf8.encode(
+        jsonEncode({
+          'schema_version': 1,
+          'synced_at': DateTime.now().toIso8601String(),
+          'llm_usage_logs': rows,
+        }),
+      ),
+    );
+    await uploadBytes(
+      settings: settings,
+      objectKey: usageSyncKey,
+      data: payloadBytes,
+      contentType: 'application/gzip',
+    );
+    return rows.length;
+  }
+
+  /// Merge scraped deconstruction chapters, book reviews & paragraph comments from `sync/moshu_deconstruct_cache.json.gz`.
+  Future<Map<String, int>> pullDeconstructCacheFromCloud(AppSettings settings) async {
+    final bytes = await downloadBytes(settings: settings, objectKey: deconstructCacheSyncKey);
+    final decoded = jsonDecode(utf8.decode(_maybeGunzip(bytes)));
+    if (decoded is! Map) {
+      return const {'deconstruct_chapters': 0, 'book_reviews': 0, 'para_comments': 0};
+    }
+    return applyDeconstructCachePayload(Map<String, dynamic>.from(decoded));
+  }
+
+  Future<Map<String, int>> applyDeconstructCachePayload(Map<String, dynamic> payload) async {
+    final database = await DesktopBridgeStore.instance.readyDb();
+    final now = DateTime.now().toIso8601String().substring(0, 19);
+    int chCount = 0;
+    int rvCount = 0;
+    int pcCount = 0;
+
+    final rawChs = payload['deconstruct_chapters'];
+    if (rawChs is List) {
+      for (final raw in rawChs) {
+        if (raw is! Map) continue;
+        final bkey = (raw['book_key'] ?? '').toString().trim();
+        final content = (raw['content'] ?? '').toString();
+        if (bkey.isEmpty || content.trim().isEmpty) continue;
+        final chNum = (raw['chapter_num'] as num?)?.toInt() ?? 1;
+        final inCc = (raw['char_count'] as num?)?.toInt() ?? content.length;
+        final createdAt = (raw['created_at'] ?? now).toString();
+        final ex = await database.query(
+          'deconstruct_chapters',
+          columns: ['id', 'char_count', 'created_at'],
+          where: 'book_key = ? AND chapter_num = ?',
+          whereArgs: [bkey, chNum],
+          limit: 1,
+        );
+        if (ex.isEmpty) {
+          await database.insert('deconstruct_chapters', {
+            'book_key': bkey,
+            'chapter_num': chNum,
+            'chapter_id': (raw['chapter_id'] ?? '').toString(),
+            'title': (raw['title'] ?? '第$chNum章').toString(),
+            'content': content,
+            'char_count': inCc,
+            'source_mode': (raw['source_mode'] ?? 'online_free_chapters').toString(),
+            'created_at': createdAt,
+          });
+          chCount++;
+        } else if (inCc > ((ex.first['char_count'] as num?)?.toInt() ?? 0) ||
+            _isIncomingNewerOrEqual(createdAt, ex.first['created_at'])) {
+          await database.update(
+            'deconstruct_chapters',
+            {
+              if ((raw['chapter_id'] ?? '').toString().isNotEmpty) 'chapter_id': raw['chapter_id'].toString(),
+              if ((raw['title'] ?? '').toString().isNotEmpty) 'title': raw['title'].toString(),
+              'content': content,
+              'char_count': inCc,
+              if ((raw['source_mode'] ?? '').toString().isNotEmpty) 'source_mode': raw['source_mode'].toString(),
+              'created_at': createdAt,
+            },
+            where: 'id = ?',
+            whereArgs: [ex.first['id']],
+          );
+          chCount++;
+        }
+      }
+    }
+
+    final rawRvs = payload['book_reviews'];
+    if (rawRvs is List) {
+      for (final raw in rawRvs) {
+        if (raw is! Map) continue;
+        final bkey = (raw['book_key'] ?? '').toString().trim();
+        final rid = (raw['review_id'] ?? '').toString().trim();
+        final content = (raw['content'] ?? '').toString();
+        if (bkey.isEmpty || rid.isEmpty || content.trim().isEmpty) continue;
+        final inLikes = (raw['likes'] as num?)?.toInt() ?? 0;
+        final ex = await database.query(
+          'book_reviews',
+          columns: ['id', 'likes'],
+          where: 'book_key = ? AND review_id = ?',
+          whereArgs: [bkey, rid],
+          limit: 1,
+        );
+        if (ex.isEmpty) {
+          await database.insert('book_reviews', {
+            'book_key': bkey,
+            'platform': (raw['platform'] ?? 'custom').toString(),
+            'review_id': rid,
+            'author': (raw['author'] ?? '').toString(),
+            'rating': (raw['rating'] as num?)?.toDouble() ?? 0.0,
+            'likes': inLikes,
+            'sentiment': (raw['sentiment'] ?? 'neutral').toString(),
+            'title': (raw['title'] ?? '').toString(),
+            'content': content,
+            'created_at': (raw['created_at'] ?? now).toString(),
+          });
+          rvCount++;
+        } else if (inLikes >= ((ex.first['likes'] as num?)?.toInt() ?? 0)) {
+          await database.update(
+            'book_reviews',
+            {
+              'likes': inLikes,
+              'sentiment': (raw['sentiment'] ?? 'neutral').toString(),
+              if ((raw['title'] ?? '').toString().isNotEmpty) 'title': raw['title'].toString(),
+              'content': content,
+            },
+            where: 'id = ?',
+            whereArgs: [ex.first['id']],
+          );
+          rvCount++;
+        }
+      }
+    }
+
+    final rawPcs = payload['chapter_paragraph_comments'];
+    if (rawPcs is List) {
+      for (final raw in rawPcs) {
+        if (raw is! Map) continue;
+        final bkey = (raw['book_key'] ?? '').toString().trim();
+        if (bkey.isEmpty) continue;
+        final chNum = (raw['chapter_num'] as num?)?.toInt() ?? 1;
+        final pIdx = (raw['para_index'] as num?)?.toInt() ?? 0;
+        final inCnt = (raw['comment_count'] as num?)?.toInt() ?? 0;
+        final inUpd = (raw['updated_at'] ?? now).toString();
+        final ex = await database.query(
+          'chapter_paragraph_comments',
+          columns: ['id', 'comment_count', 'updated_at'],
+          where: 'book_key = ? AND chapter_num = ? AND para_index = ?',
+          whereArgs: [bkey, chNum, pIdx],
+          limit: 1,
+        );
+        if (ex.isEmpty) {
+          await database.insert('chapter_paragraph_comments', {
+            'book_key': bkey,
+            'chapter_num': chNum,
+            'chapter_id': (raw['chapter_id'] ?? '').toString(),
+            'para_index': pIdx,
+            'segment_id': (raw['segment_id'] as num?)?.toInt() ?? 0,
+            'comment_count': inCnt,
+            'top_comments_json': (raw['top_comments_json'] ?? '[]').toString(),
+            'sentiment': (raw['sentiment'] ?? 'neutral').toString(),
+            'updated_at': inUpd,
+          });
+          pcCount++;
+        } else if (inCnt > ((ex.first['comment_count'] as num?)?.toInt() ?? 0) ||
+            _isIncomingNewerOrEqual(inUpd, ex.first['updated_at'])) {
+          await database.update(
+            'chapter_paragraph_comments',
+            {
+              if ((raw['chapter_id'] ?? '').toString().isNotEmpty) 'chapter_id': raw['chapter_id'].toString(),
+              'comment_count': inCnt,
+              'top_comments_json': (raw['top_comments_json'] ?? '[]').toString(),
+              'sentiment': (raw['sentiment'] ?? 'neutral').toString(),
+              'updated_at': inUpd,
+            },
+            where: 'id = ?',
+            whereArgs: [ex.first['id']],
+          );
+          pcCount++;
+        }
+      }
+    }
+
+    return {
+      'deconstruct_chapters': chCount,
+      'book_reviews': rvCount,
+      'para_comments': pcCount,
+    };
+  }
+
+  Future<Map<String, int>> pushDeconstructCacheToCloud(AppSettings settings) async {
+    try {
+      await pullDeconstructCacheFromCloud(settings);
+    } catch (e) {
+      if (!isCloudObjectMissingError(e)) rethrow;
+    }
+    final database = await DesktopBridgeStore.instance.readyDb();
+    final chs = await database.query(
+      'deconstruct_chapters',
+      columns: ['book_key', 'chapter_num', 'chapter_id', 'title', 'content', 'char_count', 'source_mode', 'created_at'],
+      orderBy: 'book_key ASC, chapter_num ASC',
+    );
+    final rvs = await database.query(
+      'book_reviews',
+      columns: ['book_key', 'platform', 'review_id', 'author', 'rating', 'likes', 'sentiment', 'title', 'content', 'created_at'],
+      orderBy: 'book_key ASC, likes DESC',
+    );
+    final pcs = await database.query(
+      'chapter_paragraph_comments',
+      columns: ['book_key', 'chapter_num', 'chapter_id', 'para_index', 'segment_id', 'comment_count', 'top_comments_json', 'sentiment', 'updated_at'],
+      orderBy: 'book_key ASC, chapter_num ASC, para_index ASC',
+    );
+    final payloadBytes = GZipEncoder().encode(
+      utf8.encode(
+        jsonEncode({
+          'schema_version': 1,
+          'synced_at': DateTime.now().toIso8601String(),
+          'deconstruct_chapters': chs,
+          'book_reviews': rvs,
+          'chapter_paragraph_comments': pcs,
+        }),
+      ),
+    );
+    await uploadBytes(
+      settings: settings,
+      objectKey: deconstructCacheSyncKey,
+      data: payloadBytes,
+      contentType: 'application/gzip',
+    );
+    return {
+      'deconstruct_chapters': chs.length,
+      'book_reviews': rvs.length,
+      'para_comments': pcs.length,
+    };
   }
 
   Future<int> pullRagLibraryFromCloud(AppSettings settings, LocalDbService db) async {

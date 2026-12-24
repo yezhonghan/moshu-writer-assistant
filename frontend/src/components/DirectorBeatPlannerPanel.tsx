@@ -131,7 +131,7 @@ export function DirectorBeatPlannerPanel({
               type="button"
               onClick={addBeat}
               className="inline-flex items-center gap-0.5 rounded border border-slate-800 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-300 hover:text-slate-100 hover:border-slate-700 cursor-pointer"
-              title="新增分镜拍"
+              data-tip={"新增分镜拍\n在末尾手动追加一拍，可自定义目标、POV 与脱敏止步线。"}
             >
               <Plus className="w-2.5 h-2.5" />
               加拍
@@ -141,6 +141,7 @@ export function DirectorBeatPlannerPanel({
             type="button"
             disabled={generating || rerollingIdx !== null}
             onClick={onClear}
+            data-tip={"清空当前分镜计划\n不影响正文区已写入的文字，清空后可重新规划。"}
             className="text-[10px] text-slate-500 hover:text-slate-200 disabled:opacity-40 cursor-pointer"
           >
             清空
@@ -160,6 +161,7 @@ export function DirectorBeatPlannerPanel({
           <button
             type="button"
             onClick={() => setShowStateLedger((v) => !v)}
+            data-tip={"实时场景状态机\n每写完一拍自动提取在场人物、位置、道具与已曝光信息并注入下一拍，防止人物瞬移或意象复读。"}
             className="w-full flex items-center justify-between text-slate-200 font-semibold cursor-pointer"
           >
             <span className="inline-flex items-center gap-1">
@@ -280,7 +282,7 @@ export function DirectorBeatPlannerPanel({
                         <button
                           type="button"
                           onClick={() => onBestOfNBeat(idx)}
-                          title="Best-of-N 高潮拍并发优选（冷峻压迫 / 强爽爆发 / 悬疑暗涌）并按去AI分排序"
+                          data-tip={"高潮拍并发优选 (Best-of-N)\n用法：同时生成「冷峻压迫 / 强爽爆发 / 悬疑暗涌」3 个版本并按去AI分排序，择优一键替换本拍。"}
                           className="inline-flex items-center gap-0.5 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[10px] text-slate-200 hover:text-slate-100 hover:border-slate-600 cursor-pointer"
                         >
                           <Sparkles className="w-2.5 h-2.5 opacity-80" />
@@ -291,7 +293,7 @@ export function DirectorBeatPlannerPanel({
                         <button
                           type="button"
                           onClick={() => onRerollBeat(idx)}
-                          title="保持认知隔离与前文衔接，原地重写这一拍"
+                          data-tip={"原地重Roll本拍\n保持角色认知隔离与前文衔接，只重新生成这一拍正文并原地替换。"}
                           className="inline-flex items-center gap-0.5 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[10px] text-slate-300 hover:text-slate-100 hover:border-slate-600 cursor-pointer"
                         >
                           <RotateCw className="w-2.5 h-2.5" />
@@ -304,7 +306,7 @@ export function DirectorBeatPlannerPanel({
                     type="button"
                     onClick={() => setExpandedIdx(isExpanded ? null : idx)}
                     className="text-slate-500 hover:text-slate-200 p-0.5 cursor-pointer"
-                    title={isExpanded ? '收起编辑' : '展开编辑认知隔离与止步线'}
+                    data-tip={isExpanded ? '收起本拍编辑面板' : '展开编辑本拍详细参数\n可手动修改视角、主角已知/盲区、脱敏止步线与负向禁区。'}
                   >
                     {isExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
                   </button>

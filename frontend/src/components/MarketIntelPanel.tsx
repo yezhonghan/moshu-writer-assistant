@@ -25,10 +25,12 @@ import {
   TrendingUp,
   Wand2,
 } from 'lucide-react';
-import { api, trendsApi } from '../api';
+import { aiHistoryApi, api, trendsApi } from '../api';
 import { MarkdownViewer } from './MarkdownViewer';
+import { AiHistoryBar } from './ui/AiHistoryBar';
 import { ModalShell } from './ui/ModalShell';
 import type {
+  AiGenerationHistoryItem,
   BenchmarkScoreResult,
   CompetitorWatchItem,
   DailyMarketBriefing,
@@ -139,6 +141,8 @@ export function MarketIntelPanel({ onJumpToSearch, onToast }: MarketIntelPanelPr
   const [scoreOpening, setScoreOpening] = useState('');
   const [scoringMode, setScoringMode] = useState<'fast' | 'llm' | null>(null);
   const [scoreResult, setScoreResult] = useState<BenchmarkScoreResult | null>(null);
+  const [scoreHistory, setScoreHistory] = useState<AiGenerationHistoryItem[]>([]);
+  const [activeScoreHistId, setActiveScoreHistId] = useState<number | null>(null);
 
   // Pitch & Targeted Fusion modals
   const [pitchBusyId, setPitchBusyId] = useState<string | null>(null);
@@ -345,6 +349,33 @@ export function MarketIntelPanel({ onJumpToSearch, onToast }: MarketIntelPanelPr
     }
   };
 
+  const loadScorerHistory = useCallback(async (selectLatest = false) => {
+    try {
+      const res = await aiHistoryApi.list({ kind: 'draft_benchmark', limit: 20 });
+      const items = res.items || [];
+      setScoreHistory(items);
+      if (items.length > 0) {
+        if (selectLatest) {
+          setActiveScoreHistId(items[0].id);
+        } else {
+          setActiveScoreHistId((prev) => prev ?? items[0].id);
+          setScoreResult((prev) => {
+            if (prev) return prev;
+            try {
+              return JSON.parse(items[0].content) as BenchmarkScoreResult;
+            } catch {
+              return prev;
+            }
+          });
+        }
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    void loadScorerHistory(false);
+  }, [loadScorerHistory]);
+
   const handleRunScorer = async (useLlm: boolean) => {
     if (!scoreTitle.trim() && !scoreSynopsis.trim() && !scoreOpening.trim()) {
       setError('请至少填写拟定书名、简介或开篇草稿中的一项');
@@ -362,6 +393,7 @@ export function MarketIntelPanel({ onJumpToSearch, onToast }: MarketIntelPanelPr
         use_llm: useLlm,
       });
       setScoreResult(res);
+      void loadScorerHistory(true);
       onToast(useLlm ? `AI 主编对标诊断完成：综合得分 ${res.total_score}/100` : `零 Token 榜单对标完成：综合得分 ${res.total_score}/100`);
     } catch (err) {
       setError((err as Error).message);
@@ -1393,6 +1425,38 @@ export function MarketIntelPanel({ onJumpToSearch, onToast }: MarketIntelPanelPr
 
             {/* Score Result */}
             <div className="rounded-xl border border-slate-800/80 bg-slate-950/60 p-4 space-y-3">
+              {scoreHistory.length > 0 && (
+                <div className="pb-2 border-b border-slate-800/80">
+                  <AiHistoryBar
+                    compact
+                    label="对标历史"
+                    items={scoreHistory}
+                    activeId={activeScoreHistId}
+                    onSelect={(item) => {
+                      try {
+                        setActiveScoreHistId(item.id);
+                        setScoreResult(JSON.parse(item.content) as BenchmarkScoreResult);
+                      } catch {}
+                    }}
+                    onDelete={async (item) => {
+                      try {
+                        await aiHistoryApi.remove(item.id);
+                        const next = scoreHistory.filter((x) => x.id !== item.id);
+                        setScoreHistory(next);
+                        if (activeScoreHistId === item.id) {
+                          if (next.length > 0) {
+                            setActiveScoreHistId(next[0].id);
+                            setScoreResult(JSON.parse(next[0].content) as BenchmarkScoreResult);
+                          } else {
+                            setActiveScoreHistId(null);
+                            setScoreResult(null);
+                          }
+                        }
+                      } catch {}
+                    }}
+                  />
+                </div>
+              )}
               {!scoreResult ? (
                 <div className="h-full min-h-60 flex flex-col items-center justify-center text-center text-xs text-slate-500 px-6 gap-2">
                   <Gauge className="w-7 h-7 text-slate-600" />

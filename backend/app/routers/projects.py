@@ -1,9 +1,10 @@
 from datetime import datetime
 import json
 import re
+from typing import Any, Dict, Optional
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..database import db_session
 from ..services.rag_service import decode_text_bytes, split_into_chapters
@@ -114,6 +115,64 @@ def delete_gacha_history(history_id: int):
     return {"ok": True}
 
 
+class AiHistorySaveRequest(BaseModel):
+    kind: str = Field(..., min_length=1)
+    content: Any
+    title: str = ""
+    project_id: Optional[int] = None
+    chapter_id: Optional[int] = None
+    meta: Optional[Dict[str, Any]] = None
+    record_uid: Optional[str] = None
+
+
+@router.get("/ai-history")
+def get_ai_generation_history(
+    kind: str = "",
+    project_id: Optional[int] = None,
+    chapter_id: Optional[int] = None,
+    limit: int = 30,
+):
+    from ..services.ai_history_service import list_ai_history
+
+    return {
+        "items": list_ai_history(
+            kind=kind,
+            project_id=project_id,
+            chapter_id=chapter_id,
+            limit=limit,
+        )
+    }
+
+
+@router.post("/ai-history")
+def create_ai_generation_history(payload: AiHistorySaveRequest):
+    from ..services.ai_history_service import save_ai_history
+
+    try:
+        item = save_ai_history(
+            kind=payload.kind,
+            content=payload.content,
+            title=payload.title,
+            project_id=payload.project_id,
+            chapter_id=payload.chapter_id,
+            meta=payload.meta,
+            record_uid=payload.record_uid,
+        )
+        return {"ok": True, "item": item}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.delete("/ai-history/{history_id}")
+def remove_ai_generation_history(history_id: int):
+    from ..services.ai_history_service import delete_ai_history
+
+    ok = delete_ai_history(history_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="历史记录不存在")
+    return {"ok": True}
+
+
 @router.get("/{project_id}")
 def get_project(project_id: int):
     with db_session() as conn:
@@ -221,30 +280,54 @@ async def generate_asset(project_id: int, payload: AssetGenerateRequest):
         "total_outline": "project.generate_total_outline",
         "volume_outlines": "project.generate_volume_outlines",
     }
+    asset_label_map = {
+        "world_bible": "世界观设定集",
+        "character_matrix": "人物卡矩阵",
+        "total_outline": "全书总纲",
+        "volume_outlines": "分卷大纲",
+    }
     asset_scene = asset_scene_map.get(payload.asset_type, "project.generate_asset")
+    asset_label = asset_label_map.get(payload.asset_type, payload.asset_type)
+    prev_asset_text = str(project.get(payload.asset_type) or "").strip()
 
     async def event_stream():
+        from ..services.ai_history_service import save_ai_history
+        from ..services.task_manager import tracked_task_context
+
         full_text = []
         try:
-            async for token in stream_chat_completion(
-                messages,
-                temperature=0.75,
-                tier="architect",
-                scene=asset_scene,
-                scene_detail=f"《{project['title']}》{payload.asset_type}"[:80],
+            async with tracked_task_context(
+                task_type="project_asset",
+                title=f"生成{asset_label}：《{project['title']}》",
+                detail=f"正在流式生成{asset_label}...",
+                done_detail=f"{asset_label}已生成并落盘",
             ):
-                full_text.append(token)
-                yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
+                async for token in stream_chat_completion(
+                    messages,
+                    temperature=0.75,
+                    tier="architect",
+                    scene=asset_scene,
+                    scene_detail=f"《{project['title']}》{payload.asset_type}"[:80],
+                ):
+                    full_text.append(token)
+                    yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
 
-            final_content = "".join(full_text)
-            now = datetime.now().isoformat(timespec="seconds")
-            with db_session() as conn:
-                conn.execute(
-                    f"UPDATE projects SET {payload.asset_type} = ?, updated_at = ? WHERE id = ?",
-                    (final_content, now, project_id),
-                )
-            sync_project_markdown(project_id)
-            yield f"data: {json.dumps({'type': 'done', 'content': final_content}, ensure_ascii=False)}\n\n"
+                final_content = "".join(full_text)
+                if prev_asset_text and prev_asset_text != final_content.strip():
+                    save_ai_history(
+                        kind=f"asset_snapshot:{payload.asset_type}",
+                        content=prev_asset_text,
+                        title=f"覆盖前备份 · {asset_label}",
+                        project_id=project_id,
+                    )
+                now = datetime.now().isoformat(timespec="seconds")
+                with db_session() as conn:
+                    conn.execute(
+                        f"UPDATE projects SET {payload.asset_type} = ?, updated_at = ? WHERE id = ?",
+                        (final_content, now, project_id),
+                    )
+                sync_project_markdown(project_id)
+                yield f"data: {json.dumps({'type': 'done', 'content': final_content}, ensure_ascii=False)}\n\n"
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)}, ensure_ascii=False)}\n\n"
 
@@ -262,18 +345,37 @@ async def audit_world(project_id: int, payload: WorldAuditRequest):
     messages = build_world_audit_messages(project, payload.extra_focus)
 
     async def event_stream():
+        from ..services.ai_history_service import save_ai_history
+        from ..services.task_manager import tracked_task_context
+
         full_text = []
         try:
-            async for token in stream_chat_completion(
-                messages,
-                temperature=0.7,
-                tier="architect",
-                scene="project.audit_world",
-                scene_detail=f"《{project['title']}》"[:80],
+            async with tracked_task_context(
+                task_type="world_audit",
+                title=f"编辑排雷(10问)：《{project['title']}》",
+                detail="正在执行商业世界观 10 问排雷审计...",
+                done_detail="排雷 10 问已完成并存入历史",
             ):
-                full_text.append(token)
-                yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
-            yield f"data: {json.dumps({'type': 'done', 'content': ''.join(full_text)}, ensure_ascii=False)}\n\n"
+                async for token in stream_chat_completion(
+                    messages,
+                    temperature=0.7,
+                    tier="architect",
+                    scene="project.audit_world",
+                    scene_detail=f"《{project['title']}》"[:80],
+                ):
+                    full_text.append(token)
+                    yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
+                final_audit = "".join(full_text).strip()
+                saved_rec = None
+                if final_audit:
+                    saved_rec = save_ai_history(
+                        kind="world_audit",
+                        content=final_audit,
+                        title=f"排雷10问 · 《{project['title']}》",
+                        project_id=project_id,
+                        meta={"extra_focus": (payload.extra_focus or "")[:120]},
+                    )
+                yield f"data: {json.dumps({'type': 'done', 'content': final_audit, 'history_item': saved_rec}, ensure_ascii=False)}\n\n"
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)}, ensure_ascii=False)}\n\n"
 
@@ -283,44 +385,61 @@ async def audit_world(project_id: int, payload: WorldAuditRequest):
 @router.post("/{project_id}/extract-style")
 async def extract_style(project_id: int, payload: StyleExtractRequest):
     with db_session() as conn:
-        row = conn.execute("SELECT id, style_fingerprint FROM projects WHERE id = ?", (project_id,)).fetchone()
+        row = conn.execute("SELECT id, title, style_fingerprint FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="小说项目不存在")
         existing_raw = row["style_fingerprint"] or ""
+        proj_title = str(row["title"] or "")
 
     scene_type = (payload.scene_type or "all").strip()
     messages = build_style_extract_messages(payload.samples, scene_type=scene_type)
 
     async def event_stream():
+        from ..services.ai_history_service import save_ai_history
+        from ..services.task_manager import tracked_task_context
+
         full_text = []
         try:
-            async for token in stream_chat_completion(
-                messages,
-                temperature=0.5,
-                tier="architect",
-                scene="project.extract_style",
-                scene_detail=f"场景:{scene_type}",
+            async with tracked_task_context(
+                task_type="extract_style",
+                title=f"提取文风指纹：《{proj_title}》({scene_type})",
+                detail="正在从标杆样本拆解量化文风指纹...",
+                done_detail="文风指纹已提取并落盘",
             ):
-                full_text.append(token)
-                yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
-            final_content = "".join(full_text)
-            if scene_type == "all":
-                scenes = parse_multi_scene_extraction(final_content)
-            elif scene_type in STYLE_SCENE_KEYS:
-                scenes = parse_style_fingerprint(existing_raw)
-                scenes[scene_type] = final_content.strip()
-            else:
-                scenes = parse_style_fingerprint(existing_raw)
-                scenes["global"] = final_content.strip()
-            serialized = serialize_style_fingerprint(scenes)
-            now = datetime.now().isoformat(timespec="seconds")
-            with db_session() as conn:
-                conn.execute(
-                    "UPDATE projects SET style_fingerprint = ?, updated_at = ? WHERE id = ?",
-                    (serialized, now, project_id),
-                )
-            sync_project_markdown(project_id)
-            yield f"data: {json.dumps({'type': 'done', 'content': serialized, 'scenes': scenes}, ensure_ascii=False)}\n\n"
+                async for token in stream_chat_completion(
+                    messages,
+                    temperature=0.5,
+                    tier="architect",
+                    scene="project.extract_style",
+                    scene_detail=f"场景:{scene_type}",
+                ):
+                    full_text.append(token)
+                    yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
+                final_content = "".join(full_text)
+                if existing_raw.strip():
+                    save_ai_history(
+                        kind="asset_snapshot:style_fingerprint",
+                        content=existing_raw,
+                        title=f"覆盖前备份 · 文风指纹 ({scene_type})",
+                        project_id=project_id,
+                    )
+                if scene_type == "all":
+                    scenes = parse_multi_scene_extraction(final_content)
+                elif scene_type in STYLE_SCENE_KEYS:
+                    scenes = parse_style_fingerprint(existing_raw)
+                    scenes[scene_type] = final_content.strip()
+                else:
+                    scenes = parse_style_fingerprint(existing_raw)
+                    scenes["global"] = final_content.strip()
+                serialized = serialize_style_fingerprint(scenes)
+                now = datetime.now().isoformat(timespec="seconds")
+                with db_session() as conn:
+                    conn.execute(
+                        "UPDATE projects SET style_fingerprint = ?, updated_at = ? WHERE id = ?",
+                        (serialized, now, project_id),
+                    )
+                sync_project_markdown(project_id)
+                yield f"data: {json.dumps({'type': 'done', 'content': serialized, 'scenes': scenes}, ensure_ascii=False)}\n\n"
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)}, ensure_ascii=False)}\n\n"
 
@@ -911,14 +1030,22 @@ async def extract_entities_from_assets(project_id: int):
 {cm_ctx or '（无）'}""",
         },
     ]
-    raw = await chat_completion(
-        messages,
-        temperature=0.2,
-        tier="fast",
-        json_mode=True,
-        scene="project.extract_from_assets",
-        scene_detail=f"《{proj['title']}》"[:60],
-    )
+    from ..services.task_manager import tracked_task_context
+
+    async with tracked_task_context(
+        task_type="extract_entities",
+        title=f"提取世界书实体与账本：《{proj['title']}》",
+        detail="正在从世界观与人物卡提取初始实体、关系边与主角硬账本...",
+        done_detail="初始实体图谱与硬账本提取完成",
+    ):
+        raw = await chat_completion(
+            messages,
+            temperature=0.2,
+            tier="fast",
+            json_mode=True,
+            scene="project.extract_from_assets",
+            scene_detail=f"《{proj['title']}》"[:60],
+        )
     parsed = parse_json_robust(raw, expect_array=False)
     if isinstance(parsed, list):
         parsed = {"entities": parsed, "relations": [], "ledger_items": []}
@@ -1053,7 +1180,36 @@ async def extract_entities_from_assets(project_id: int):
 
 @router.post("/{project_id}/chapters/{chapter_id}/close-loop")
 async def close_loop_chapter(project_id: int, chapter_id: int):
+    from ..services.task_manager import tracked_task_context, update_task
+
+    with db_session() as conn:
+        ch = conn.execute(
+            "SELECT chapter_num, title, content FROM chapters WHERE id = ? AND project_id = ?",
+            (chapter_id, project_id),
+        ).fetchone()
+        if not ch:
+            raise HTTPException(status_code=404, detail="章节不存在")
+        if not (ch["content"] or "").strip():
+            raise HTTPException(status_code=400, detail="章节正文为空")
+        ch_num = ch["chapter_num"]
+        ch_title = ch["title"]
+
+    async with tracked_task_context(
+        task_type="close_loop",
+        title=f"写后闭环审计：第{ch_num}章《{ch_title}》",
+        detail="正在进行吃书审计、摘要提炼与图谱/账本同步...",
+        done_detail="闭环审计已完成并存档",
+    ) as tid:
+        res = await _close_loop_chapter_impl(project_id, chapter_id)
+        score = (res.get("de_ai_report") or {}).get("score", 100)
+        issues_cnt = len(res.get("consistency_issues") or [])
+        update_task(tid, progress=95, detail=f"闭环审计完成（去AI {score} 分 · 发现 {issues_cnt} 处逻辑提示）")
+        return res
+
+
+async def _close_loop_chapter_impl(project_id: int, chapter_id: int):
     import asyncio
+    from ..services.ai_history_service import save_ai_history
     from ..services.moshu_service import build_close_loop_audit_messages, run_de_ai_check
     from ..services.llm_service import chat_completion_json
     from ..services.memory_service import maybe_rollup_volume_memory
@@ -1136,7 +1292,6 @@ async def close_loop_chapter(project_id: int, chapter_id: int):
                     ename_key = str(eu["name"]).strip()
                     prev_eu = merged_entities.get(ename_key)
                     if prev_eu:
-                        # Non-destructive merge: preserve earlier non-empty description/status if later segment omits it
                         merged_entities[ename_key] = {
                             **prev_eu,
                             **{k: v for k, v in eu.items() if str(v or "").strip()},
@@ -1396,7 +1551,7 @@ async def close_loop_chapter(project_id: int, chapter_id: int):
 
         track_background_task(maybe_rollup_volume_memory(project_id), name=f"volume_rollup:{project_id}")
 
-    return {
+    result_payload = {
         "de_ai_report": de_ai_report,
         "summary": summary_text,
         "consistency_issues": consistency_issues,
@@ -1406,6 +1561,18 @@ async def close_loop_chapter(project_id: int, chapter_id: int):
         "applied_entities_count": applied_entities_count,
         "applied_relations_count": applied_relations_count,
     }
+    try:
+        save_ai_history(
+            kind="close_loop",
+            content=result_payload,
+            title=f"闭环审计 · 第{ch['chapter_num']}章 (去AI {de_ai_report.get('score', 100)}分)",
+            project_id=project_id,
+            chapter_id=chapter_id,
+            meta={"de_ai_score": de_ai_report.get("score", 100), "issues_count": len(consistency_issues)},
+        )
+    except Exception:
+        pass
+    return result_payload
 
 
 @router.get("/{project_id}/chapters/{chapter_id}/versions")
@@ -1676,14 +1843,23 @@ async def golden_3_diagnostic(project_id: int):
 {combined[:6000]}""",
         },
     ]
-    report = await chat_completion(
-        prompt,
-        temperature=0.4,
-        tier="architect",
-        scene="project.golden_3_diagnostic",
-        scene_detail=f"《{proj['title']}》"[:60],
-    )
-    return {
+    from ..services.ai_history_service import save_ai_history
+    from ..services.task_manager import tracked_task_context
+
+    async with tracked_task_context(
+        task_type="golden_3",
+        title=f"黄金三章诊断：《{proj['title']}》",
+        detail="正在对标起点/番茄留存标准诊断前 3 章...",
+        done_detail="黄金三章诊断已完成并存档",
+    ):
+        report = await chat_completion(
+            prompt,
+            temperature=0.4,
+            tier="architect",
+            scene="project.golden_3_diagnostic",
+            scene_detail=f"《{proj['title']}》"[:60],
+        )
+    result_obj = {
         "metrics": {
             "total_chars": len(combined),
             "dialogue_ratio": metrics["dialogue_ratio"],
@@ -1694,6 +1870,16 @@ async def golden_3_diagnostic(project_id: int):
         },
         "report": report,
     }
+    try:
+        save_ai_history(
+            kind="golden_3",
+            content=result_obj,
+            title=f"黄金三章诊断 · 《{proj['title']}》({len(combined)}字)",
+            project_id=project_id,
+        )
+    except Exception:
+        pass
+    return result_obj
 
 
 @router.get("/{project_id}/export-epub")
@@ -1959,13 +2145,31 @@ async def generate_packaging(project_id: int):
 - 检验当前核心设定是否“改变了人与人之间的关系（利益/竞争/情绪）”；若偏孤狼埋头升级，给出 2 条“增加人际关系冲突”的微调建议。""",
         },
     ]
-    result = await chat_completion(
-        prompt,
-        temperature=0.75,
-        tier="architect",
-        scene="project.generate_packaging",
-        scene_detail=f"《{proj['title']}》"[:60],
-    )
+    from ..services.ai_history_service import save_ai_history
+    from ..services.task_manager import tracked_task_context
+
+    async with tracked_task_context(
+        task_type="packaging",
+        title=f"商业书名简介包装：《{proj['title']}》",
+        detail="正在生成 5 个直白吸睛书名与 3 版商业简介...",
+        done_detail="商业包装方案已生成并存档",
+    ):
+        result = await chat_completion(
+            prompt,
+            temperature=0.75,
+            tier="architect",
+            scene="project.generate_packaging",
+            scene_detail=f"《{proj['title']}》"[:60],
+        )
+    try:
+        save_ai_history(
+            kind="packaging",
+            content=result,
+            title=f"书名简介包装 · 《{proj['title']}》",
+            project_id=project_id,
+        )
+    except Exception:
+        pass
     return {"packaging": result}
 
 
@@ -1994,27 +2198,43 @@ async def revise_asset(project_id: int, payload: AssetReviseRequest):
     ]
 
     async def event_stream():
+        from ..services.ai_history_service import save_ai_history
+        from ..services.task_manager import tracked_task_context
+
         full_text = []
         try:
-            async for token in stream_chat_completion(
-                messages,
-                temperature=0.65,
-                tier="architect",
-                scene="project.revise_asset",
-                scene_detail=f"《{row['title']}》{payload.asset_type}"[:80],
+            async with tracked_task_context(
+                task_type="revise_asset",
+                title=f"定向修订设定：《{row['title']}》({payload.asset_type})",
+                detail="正在根据修改意见修订设定文档...",
+                done_detail="设定文档修订完成并已保存旧版快照",
             ):
-                full_text.append(token)
-                yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
-            final_content = "".join(full_text)
-            now = datetime.now().isoformat(timespec="seconds")
-            if payload.asset_type in ("world_bible", "character_matrix", "total_outline", "volume_outlines", "style_fingerprint"):
-                with db_session() as conn:
-                    conn.execute(
-                        f"UPDATE projects SET {payload.asset_type} = ?, updated_at = ? WHERE id = ?",
-                        (final_content, now, project_id),
-                    )
-                sync_project_markdown(project_id)
-            yield f"data: {json.dumps({'type': 'done', 'content': final_content}, ensure_ascii=False)}\n\n"
+                async for token in stream_chat_completion(
+                    messages,
+                    temperature=0.65,
+                    tier="architect",
+                    scene="project.revise_asset",
+                    scene_detail=f"《{row['title']}》{payload.asset_type}"[:80],
+                ):
+                    full_text.append(token)
+                    yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
+                final_content = "".join(full_text)
+                now = datetime.now().isoformat(timespec="seconds")
+                if payload.asset_type in ("world_bible", "character_matrix", "total_outline", "volume_outlines", "style_fingerprint"):
+                    if (payload.current_content or "").strip() and payload.current_content.strip() != final_content.strip():
+                        save_ai_history(
+                            kind=f"asset_snapshot:{payload.asset_type}",
+                            content=payload.current_content.strip(),
+                            title=f"修订前备份 · {payload.asset_type}",
+                            project_id=project_id,
+                        )
+                    with db_session() as conn:
+                        conn.execute(
+                            f"UPDATE projects SET {payload.asset_type} = ?, updated_at = ? WHERE id = ?",
+                            (final_content, now, project_id),
+                        )
+                    sync_project_markdown(project_id)
+                yield f"data: {json.dumps({'type': 'done', 'content': final_content}, ensure_ascii=False)}\n\n"
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)}, ensure_ascii=False)}\n\n"
 
@@ -2201,21 +2421,29 @@ async def gacha_proposals(payload: GachaProposalsRequest):
         },
     ]
 
-    raw = await chat_completion(
-        messages,
-        temperature=0.85,
-        tier="architect",
-        scene="project.gacha_generate",
-        scene_detail=f"{genre_hint} ({count}张)"[:60],
-    )
-    if not raw or not raw.strip():
+    from ..services.task_manager import tracked_task_context
+
+    async with tracked_task_context(
+        task_type="gacha",
+        title=f"灵感抽卡：{payload.genre.strip() or '不限题材'} ({count}套)",
+        detail="正在结合最新市场风向推演立项灵感卡...",
+        done_detail=f"已生成 {count} 套立项灵感卡",
+    ):
         raw = await chat_completion(
             messages,
             temperature=0.85,
-            tier="writer",
+            tier="architect",
             scene="project.gacha_generate",
             scene_detail=f"{genre_hint} ({count}张)"[:60],
         )
+        if not raw or not raw.strip():
+            raw = await chat_completion(
+                messages,
+                temperature=0.85,
+                tier="writer",
+                scene="project.gacha_generate",
+                scene_detail=f"{genre_hint} ({count}张)"[:60],
+            )
     data = _repair_and_parse_json_obj(raw)
     if not isinstance(data, dict):
         raise HTTPException(status_code=400, detail="未能解析出抽卡方案，请重试")
@@ -2281,21 +2509,29 @@ async def refine_gacha_proposals(payload: GachaRefineRequest):
         },
     ]
 
-    raw = await chat_completion(
-        messages,
-        temperature=0.7,
-        tier="architect",
-        scene="project.gacha_refine",
-        scene_detail=instruction[:60],
-    )
-    if not raw or not raw.strip():
+    from ..services.task_manager import tracked_task_context
+
+    async with tracked_task_context(
+        task_type="gacha_refine",
+        title=f"灵感抽卡二次迭代 ({len(targets)}套)",
+        detail=f"按指令迭代：{instruction[:40]}",
+        done_detail="灵感方案迭代已完成",
+    ):
         raw = await chat_completion(
             messages,
             temperature=0.7,
-            tier="writer",
+            tier="architect",
             scene="project.gacha_refine",
             scene_detail=instruction[:60],
         )
+        if not raw or not raw.strip():
+            raw = await chat_completion(
+                messages,
+                temperature=0.7,
+                tier="writer",
+                scene="project.gacha_refine",
+                scene_detail=instruction[:60],
+            )
     data = _repair_and_parse_json_obj(raw)
     if not isinstance(data, dict) or not isinstance(data.get("proposals"), list) or not data["proposals"]:
         raise HTTPException(status_code=400, detail="二次调整方案解析失败，请重试")
@@ -2373,25 +2609,44 @@ async def refine_project_asset(project_id: int, payload: RefineAssetRequest):
         },
     ]
 
-    refined = await chat_completion(
-        messages,
-        temperature=0.5,
-        tier="architect",
-        scene="project.refine_asset",
-        scene_detail=f"《{proj['title']}》{field_label}"[:80],
-    )
-    if not refined or not refined.strip():
+    from ..services.ai_history_service import save_ai_history
+    from ..services.task_manager import tracked_task_context
+
+    async with tracked_task_context(
+        task_type="refine_asset",
+        title=f"微调{field_label}：《{proj['title']}》",
+        detail=f"按指令微调：{instruction[:40]}",
+        done_detail=f"{field_label}微调完成并已保存覆盖前快照",
+    ):
         refined = await chat_completion(
             messages,
             temperature=0.5,
-            tier="writer",
+            tier="architect",
             scene="project.refine_asset",
             scene_detail=f"《{proj['title']}》{field_label}"[:80],
         )
+        if not refined or not refined.strip():
+            refined = await chat_completion(
+                messages,
+                temperature=0.5,
+                tier="writer",
+                scene="project.refine_asset",
+                scene_detail=f"《{proj['title']}》{field_label}"[:80],
+            )
     if not refined or not refined.strip():
         raise HTTPException(status_code=400, detail="模型返回内容为空，请重试")
 
     cleaned = re.sub(r"<think>[\s\S]*?</think>", "", refined, flags=re.IGNORECASE).strip()
+    if payload.field in ("world_bible", "character_matrix", "total_outline", "volume_outlines") and base_content != cleaned:
+        try:
+            save_ai_history(
+                kind=f"asset_snapshot:{payload.field}",
+                content=base_content,
+                title=f"微调前备份 · {field_label}",
+                project_id=project_id,
+            )
+        except Exception:
+            pass
     now = datetime.now().isoformat(timespec="seconds")
     with db_session() as conn:
         conn.execute(
@@ -2459,14 +2714,22 @@ async def architect_commit(payload: ArchitectChatRequest):
         },
         {"role": "user", "content": transcript},
     ]
-    raw = await chat_completion(
-        prompt,
-        temperature=0.35,
-        tier="architect",
-        json_mode=True,
-        scene="project.gacha_crystallize",
-        scene_detail=payload.genre.strip()[:40] or "对话立项",
-    )
+    from ..services.task_manager import tracked_task_context
+
+    async with tracked_task_context(
+        task_type="architect_commit",
+        title=f"对话立项建库：{payload.genre.strip() or '新书项目'}",
+        detail="正在将策划讨论结晶为世界观、人物卡、总纲与黄金三章...",
+        done_detail="新书立项档案已建库",
+    ):
+        raw = await chat_completion(
+            prompt,
+            temperature=0.35,
+            tier="architect",
+            json_mode=True,
+            scene="project.gacha_crystallize",
+            scene_detail=payload.genre.strip()[:40] or "对话立项",
+        )
     data = parse_json_robust(raw, expect_array=False)
     if not isinstance(data, dict):
         raise HTTPException(status_code=400, detail="未能从对话中提取出立项 JSON")

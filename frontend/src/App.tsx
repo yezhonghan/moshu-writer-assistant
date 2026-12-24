@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useState } from 'react';
 import { BookMarked, Command, Compass, Feather, Loader2, Moon, Settings, Sun } from 'lucide-react';
 import { api } from './api';
 import { TaskCenterButton } from './components/TaskCenterDrawer';
+import { GlobalTooltip } from './components/ui/GlobalTooltip';
 import { WriterWorkbench } from './components/WriterWorkbench';
 import { ToastViewport } from './utils/toast';
 
@@ -227,6 +228,7 @@ export default function App() {
           <TaskCenterButton />
           <button
             onClick={() => setCmdOpen(true)}
+            data-tip={"全局快捷命令面板 (Ctrl+K)\n快速切换工作区、开关禅模式、切换明暗主题或打开新书立项向导。"}
             className="hidden md:inline-flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-400 hover:text-slate-100 hover:border-slate-700 transition cursor-pointer"
           >
             <Command className="w-3 h-3" />
@@ -236,7 +238,7 @@ export default function App() {
 
           <button
             onClick={toggleTheme}
-            title={theme === 'light' ? '切换至墨夜深色主题' : '切换至素纸浅色主题'}
+            data-tip={theme === 'light' ? '切换至墨夜深色主题\n适合夜间长时间码字护眼。' : '切换至素纸浅色主题\n还原纸质稿纸阅读观感。'}
             className="inline-flex items-center justify-center w-8 h-8 rounded-lg border border-slate-800 bg-slate-950 text-slate-400 hover:text-slate-100 hover:border-slate-700 transition cursor-pointer"
           >
             {theme === 'light' ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
@@ -313,6 +315,7 @@ export default function App() {
         </div>
       )}
       <ToastViewport />
+      <GlobalTooltip />
     </div>
   );
 }

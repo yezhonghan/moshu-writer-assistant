@@ -78,9 +78,11 @@ class _MainWorkspacePageState extends State<MainWorkspacePage> with WidgetsBindi
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      unawaited(ObjectStorageService.instance.autoPullOnStartup(LocalDbService.instance));
-    });
+    if (!Platform.environment.containsKey('FLUTTER_TEST')) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        unawaited(ObjectStorageService.instance.autoPullOnStartup(LocalDbService.instance));
+      });
+    }
   }
 
   @override
@@ -91,7 +93,8 @@ class _MainWorkspacePageState extends State<MainWorkspacePage> with WidgetsBindi
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
+    if (!Platform.environment.containsKey('FLUTTER_TEST') &&
+        (state == AppLifecycleState.paused || state == AppLifecycleState.detached)) {
       unawaited(ObjectStorageService.instance.autoPushOnShutdown(LocalDbService.instance));
     }
   }

@@ -594,6 +594,22 @@ def init_db() -> None:
                 PRIMARY KEY (entity_type, entity_key)
             );
             CREATE INDEX IF NOT EXISTS idx_sync_tombstones_deleted ON sync_tombstones(deleted_at DESC);
+
+            CREATE TABLE IF NOT EXISTS ai_generation_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                record_uid TEXT UNIQUE NOT NULL,
+                project_id INTEGER DEFAULT 0,
+                project_title TEXT DEFAULT '',
+                chapter_id INTEGER DEFAULT 0,
+                chapter_num INTEGER DEFAULT 0,
+                kind TEXT NOT NULL,
+                title TEXT DEFAULT '',
+                content TEXT NOT NULL,
+                meta_json TEXT DEFAULT '{}',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_ai_gen_hist_lookup ON ai_generation_history(kind, project_id, chapter_id, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_ai_gen_hist_created ON ai_generation_history(created_at DESC);
             """
         )
 

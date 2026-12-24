@@ -919,6 +919,8 @@ extension MobileIntelUsageExt on MobileIntelLogService {
   Future<({String filename, String contentType, String content})> exportLlmUsage({
     String fmt = 'csv',
     int? days,
+    String startDate = '',
+    String endDate = '',
     String model = '',
     String scene = '',
     String category = '',
@@ -930,6 +932,8 @@ extension MobileIntelUsageExt on MobileIntelLogService {
     final db = await readyDb();
     final (whereSql, args) = _buildUsageFilter(
       days: days,
+      startDate: startDate,
+      endDate: endDate,
       model: model,
       scene: scene,
       category: category,
