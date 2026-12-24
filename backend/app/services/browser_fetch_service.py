@@ -59,23 +59,27 @@ _DEFAULT_READY_JS = (
 
 
 def find_local_browser() -> Optional[str]:
-    """Locate Microsoft Edge or Google Chrome executable on Windows / macOS / Linux."""
+    """Locate Google Chrome or Microsoft Edge executable on Windows / macOS / Linux.
+
+    Prefer Chrome over Edge on Windows because Edge's WindowTabManager can register
+    even `--headless=new` tabs into Windows 11 Alt+Tab when not explicitly disabled.
+    """
     candidates = [
-        # Windows Edge
-        os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
-        os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"),
-        # Windows Chrome
+        # Windows Chrome (preferred: never registers headless tabs into Windows Alt+Tab)
         os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
         os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
         os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe"),
+        # Windows Edge fallback
+        os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
+        os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"),
         # macOS
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
     ]
     for path in candidates:
         if path and os.path.isfile(path):
             return path
-    for name in ("msedge", "microsoft-edge", "google-chrome", "chromium", "chromium-browser", "chrome"):
+    for name in ("google-chrome", "chromium", "chromium-browser", "chrome", "msedge", "microsoft-edge"):
         found = shutil.which(name)
         if found:
             return found
@@ -359,10 +363,45 @@ class _WinJobObject:
             pass
 
 
-def _try_cdp_browser_close(port: int) -> None:
-    """Ask the headless browser to exit gracefully via Browser.close so profile locks release cleanly."""
+def _win_hidden_startupinfo() -> Optional[Any]:
+    """Return a Windows STARTUPINFO configured to keep child browser windows hidden."""
+    if os.name != "nt":
+        return None
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
+    si.wShowWindow = 0  # SW_HIDE
+    return si
+
+
+def _try_cdp_close_all_tabs(port: int) -> None:
+    """Best-effort close open page targets so Windows Alt+Tab unregisters them cleanly before exit."""
     if port <= 0:
         return
+    try:
+        status, targets = _cdp_local_request(port, "/json/list", timeout=1.0)
+        if status != 200 or not isinstance(targets, list):
+            return
+        for target in targets[:16]:
+            if not isinstance(target, dict):
+                continue
+            if target.get("type") != "page":
+                continue
+            tid = str(target.get("id") or "").strip()
+            if not tid:
+                continue
+            try:
+                _cdp_local_request(port, f"/json/close/{tid}", timeout=0.6)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _try_cdp_browser_close(port: int) -> None:
+    """Close open CDP tabs and ask the headless browser to exit gracefully via Browser.close."""
+    if port <= 0:
+        return
+    _try_cdp_close_all_tabs(port)
     try:
         status, ver = _cdp_local_request(port, "/json/version", timeout=1.2)
         if status != 200 or not isinstance(ver, dict):
@@ -389,7 +428,7 @@ def _kill_process_tree(
         _try_cdp_browser_close(port)
         if proc is not None and proc.poll() is None:
             try:
-                proc.wait(timeout=1.5)
+                proc.wait(timeout=3.0)
             except Exception:
                 pass
 
@@ -569,7 +608,8 @@ class _PersistentBrowserDaemon:
                 "--disable-sync",
                 "--metrics-recording-only",
                 "--disable-blink-features=AutomationControlled",
-                "--disable-features=msEdgeStartupBoost,msEdgeEnableNurturingFramework,OptimizationHints,Translate",
+                "--disable-features=msWindowTabManagerPublic,msWindowTabManager,msEdgeStartupBoost,msEdgeEnableNurturingFramework,OptimizationHints,Translate",
+                "--window-position=-32000,-32000",
                 "--window-size=1440,2200",
                 "--lang=zh-CN",
                 "about:blank",
@@ -581,6 +621,7 @@ class _PersistentBrowserDaemon:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 creationflags=creationflags,
+                startupinfo=_win_hidden_startupinfo(),
             )
             job.assign_process(proc)
             self._proc = proc
@@ -1115,8 +1156,9 @@ def _sync_browser_dump_dom_cli(
                 "--disable-crash-reporter",
                 "--no-crash-upload",
                 "--disable-blink-features=AutomationControlled",
-                "--disable-features=msEdgeStartupBoost,msEdgeEnableNurturingFramework,OptimizationHints,Translate",
+                "--disable-features=msWindowTabManagerPublic,msWindowTabManager,msEdgeStartupBoost,msEdgeEnableNurturingFramework,OptimizationHints,Translate",
                 "--blink-settings=imagesEnabled=false",
+                "--window-position=-32000,-32000",
                 "--window-size=1440,2200",
                 "--lang=zh-CN",
                 f"--virtual-time-budget={int(virtual_time_budget_ms)}",
@@ -1130,6 +1172,7 @@ def _sync_browser_dump_dom_cli(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 creationflags=creationflags,
+                startupinfo=_win_hidden_startupinfo(),
             )
             job.assign_process(proc)
             stdout_b, stderr_b = proc.communicate(timeout=timeout_sec)

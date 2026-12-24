@@ -1296,8 +1296,11 @@ class TestEvolution40Suite(IsolatedDbTestCase):
 
         fake_jobs = []
         created_procs = []
+        spawned_cmds = []
 
         def _fake_popen(*args, **kwargs):
+            if args:
+                spawned_cmds.append(list(args[0]))
             p = _FakeProc(50000 + len(created_procs))
             created_procs.append(p)
             return p
@@ -1326,6 +1329,10 @@ class TestEvolution40Suite(IsolatedDbTestCase):
             self.assertEqual(len(created_procs), 1)
             self.assertEqual(len(fake_jobs), 1)
             self.assertEqual(fake_jobs[0].assigned, [50000])
+            self.assertTrue(
+                any("msWindowTabManagerPublic" in arg and "msWindowTabManager" in arg for arg in spawned_cmds[0]),
+                f"Expected Edge Alt+Tab WindowTabManager to be disabled in launch args: {spawned_cmds[0]}",
+            )
             profile_path = daemon._profile_dir
             self.assertTrue(profile_path and Path(profile_path).exists())
 
