@@ -1,8 +1,10 @@
 import 'dart:convert';
 import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:http/http.dart' as http;
 import '../models/app_models.dart';
+import 'desktop_bridge_store.dart';
 import 'local_db_service.dart';
 
 class ObjectStorageService {
@@ -12,6 +14,109 @@ class ObjectStorageService {
   static const String cloudSyncKey = 'sync/moshu_cloud_sync.json';
   static const String ragSyncKey = 'sync/moshu_rag_sync.json.gz';
   static const String ragJsonKey = 'rag/moshu_rag_library.json';
+
+  /// Incremented whenever background startup cloud pull completes so mounted screens refresh automatically.
+  final ValueNotifier<int> syncRevision = ValueNotifier<int>(0);
+
+  bool _autoPushInFlight = false;
+  Future<bool>? _autoPullFuture;
+  DateTime? _lastAutoPushAt;
+
+  static bool isCloudObjectMissingError(Object err) {
+    final low = err.toString().toLowerCase();
+    return low.contains('(404)') ||
+        low.contains(' 404') ||
+        low.contains('nosuchkey') ||
+        low.contains('not_found') ||
+        low.contains('object not found') ||
+        low.contains('the specified key does not exist');
+  }
+
+  static bool isConfigured(AppSettings settings) {
+    final ep = settings.objEndpoint.trim();
+    final bucket = settings.objBucket.trim();
+    final ak = settings.objAccessKey.trim();
+    final sk = settings.objSecretKey.trim();
+    if (ep.isEmpty || bucket.isEmpty || ak.isEmpty) return false;
+    if (settings.objProvider == 'supabase_storage') {
+      return true;
+    }
+    return sk.isNotEmpty;
+  }
+
+  /// Auto-pull from cloud object storage silently in background (fails softly if offline).
+  Future<bool> autoPullOnStartup(
+    LocalDbService db, {
+    Duration timeout = const Duration(seconds: 15),
+  }) {
+    final existing = _autoPullFuture;
+    if (existing != null) return existing;
+    final fut = () async {
+      try {
+        final s = await db.getSettings();
+        if (!s.autoCloudSync || !isConfigured(s)) return false;
+        await () async {
+          // Core bundle (`sync/moshu_cloud_sync.json`) already contains projects, chapters,
+          // deconstruction reports, wind reports, rank lists & tombstones, so download it once only.
+          await pullWorkspaceFromCloud(s, db);
+          try {
+            await pullRagLibraryFromCloud(s, db);
+          } catch (_) {}
+        }()
+            .timeout(timeout);
+        syncRevision.value++;
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }();
+    _autoPullFuture = fut;
+    fut.whenComplete(() {
+      if (identical(_autoPullFuture, fut)) _autoPullFuture = null;
+    });
+    return fut;
+  }
+
+  /// Auto-push full workspace + RAG library silently when app backgrounds / closes.
+  /// Waits briefly if startup silent pull is still in flight; aborts push on timeout to protect cloud.
+  Future<bool> autoPushOnShutdown(
+    LocalDbService db, {
+    Duration timeout = const Duration(seconds: 18),
+    bool force = false,
+  }) async {
+    if (_autoPushInFlight) return false;
+    final now = DateTime.now();
+    if (!force && _lastAutoPushAt != null && now.difference(_lastAutoPushAt!).inSeconds < 12) {
+      return false;
+    }
+    _autoPushInFlight = true;
+    try {
+      final pullFut = _autoPullFuture;
+      if (pullFut != null) {
+        try {
+          await pullFut.timeout(const Duration(seconds: 6));
+        } catch (_) {
+          // Startup pull still running past wait budget: abort shutdown push to avoid race or stale overwrite.
+          return false;
+        }
+      }
+      final s = await db.getSettings();
+      if (!s.autoCloudSync || !isConfigured(s)) return false;
+      await () async {
+        await pushWorkspaceToCloud(s, db);
+        try {
+          await pushRagLibraryToCloud(s, db);
+        } catch (_) {}
+      }()
+          .timeout(timeout);
+      _lastAutoPushAt = DateTime.now();
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      _autoPushInFlight = false;
+    }
+  }
 
   Future<List<int>> downloadBytesWithFallback({
     required AppSettings settings,
@@ -207,19 +312,35 @@ class ObjectStorageService {
     return bytes;
   }
 
-  /// Lossless Schema v4 Read-Modify-Write merger: preserves desktop/web-only tables
-  /// (`entities`, `entity_snapshots`, `relations`, `ledger`, `ledger_transactions`,
-  /// `author_exemplars`, `character_voices`, `chapter_scenes`, `chapter_versions`,
-  /// `trope_formulas`, `rank_lists`, `book_deconstruct_reports` + `exemplars`, `trend_wind_reports`,
-  /// `gacha_history`, `fusion_history`) as well as chapter V4 fields (`story_day`, `story_location`,
-  /// `content_hash`) and remote-only projects & chapters.
+  /// Lossless Schema v4 Read-Modify-Write merger with deletion tombstone propagation:
+  /// preserves desktop/web-only tables while removing items covered by newer tombstones.
   static Map<String, dynamic> mergeWorkspacePayload(
     Map<String, dynamic>? existingRemote,
-    List<Map<String, dynamic>> localEntries,
-  ) {
+    List<Map<String, dynamic>> localEntries, {
+    List<Map<String, dynamic>> localTombstones = const [],
+  }) {
     final merged = existingRemote != null
         ? Map<String, dynamic>.from(existingRemote)
         : <String, dynamic>{};
+
+    // Merge remote & local deletion tombstones (latest deleted_at wins per (entity_type, entity_key))
+    final tombMap = <(String, String), String>{};
+    final cutoff = DateTime.now().subtract(const Duration(days: 90)).toIso8601String().substring(0, 19);
+    void ingestTombList(dynamic rawList) {
+      if (rawList is! List) return;
+      for (final item in rawList) {
+        if (item is! Map) continue;
+        final et = (item['entity_type'] ?? '').toString().trim();
+        final ek = (item['entity_key'] ?? '').toString().trim();
+        final dt = LocalDbService.normSyncTs(item['deleted_at']);
+        if (et.isEmpty || ek.isEmpty || dt.isEmpty || dt.compareTo(cutoff) < 0) continue;
+        final prev = tombMap[(et, ek)] ?? '';
+        if (dt.compareTo(prev) > 0) tombMap[(et, ek)] = dt;
+      }
+    }
+
+    ingestTombList(existingRemote?['tombstones']);
+    ingestTombList(localTombstones);
 
     final remoteProjectsRaw = (merged['projects'] as List?) ?? const [];
     final remoteByTitle = <String, Map<String, dynamic>>{};
@@ -242,6 +363,12 @@ class ObjectStorageService {
       final localProj = Map<String, dynamic>.from((localEntry['project'] as Map?) ?? const {});
       final title = (localProj['title'] ?? '').toString();
       if (title.isEmpty) continue;
+      final localProjTs = localProj['updated_at'] ?? localProj['created_at'];
+      if (LocalDbService.isTombstoned(tombMap, 'project', title, localProjTs)) {
+        handledTitles.add(title);
+        continue;
+      }
+      tombMap.remove(('project', title));
       handledTitles.add(title);
 
       final remoteEntry = remoteByTitle[title];
@@ -250,6 +377,11 @@ class ObjectStorageService {
         for (final lc in (localEntry['chapters'] as List?) ?? const []) {
           if (lc is! Map) continue;
           final chMap = Map<String, dynamic>.from(lc);
+          final cNum = (chMap['chapter_num'] as num?)?.toInt() ?? 1;
+          if (LocalDbService.isTombstoned(tombMap, 'chapter', '$title::$cNum', chMap['updated_at'])) {
+            continue;
+          }
+          tombMap.remove(('chapter', '$title::$cNum'));
           final cStr = (chMap['content'] ?? '').toString();
           final rawH = (chMap['content_hash'] ?? '').toString().trim();
           chMap['content_hash'] = rawH.isNotEmpty ? rawH : Chapter.computeContentHash(cStr);
@@ -261,11 +393,34 @@ class ObjectStorageService {
         continue;
       }
 
-      // Preserve all desktop/web-only per-project tables
-      // (`entities`, `entity_snapshots`, `relations`, `ledger`, `ledger_transactions`, `author_exemplars`, `character_voices`, etc.)
+      // Preserve all desktop/web-only per-project tables and compare updated_at so stale mobile metadata never clobbers newer cloud edits
       final combinedEntry = Map<String, dynamic>.from(remoteEntry);
       final remoteProj = Map<String, dynamic>.from((remoteEntry['project'] as Map?) ?? const {});
-      combinedEntry['project'] = {...remoteProj, ...localProj};
+      final localProjNewer = _isIncomingNewerOrEqual(localProj['updated_at'], remoteProj['updated_at']);
+      if (localProjNewer) {
+        combinedEntry['project'] = {...remoteProj, ...localProj};
+      } else {
+        final mergedProj = <String, dynamic>{...localProj, ...remoteProj};
+        for (final fk in const [
+          'logline',
+          'world_bible',
+          'character_matrix',
+          'total_outline',
+          'volume_outlines',
+          'style_fingerprint',
+        ]) {
+          final remVal = (remoteProj[fk] ?? '').toString().trim();
+          final locVal = (localProj[fk] ?? '').toString().trim();
+          if (remVal.isEmpty && locVal.isNotEmpty) {
+            mergedProj[fk] = localProj[fk];
+          }
+        }
+        if (((remoteProj['benchmark_report_id'] as num?)?.toInt() ?? 0) == 0 &&
+            ((localProj['benchmark_report_id'] as num?)?.toInt() ?? 0) != 0) {
+          mergedProj['benchmark_report_id'] = localProj['benchmark_report_id'];
+        }
+        combinedEntry['project'] = mergedProj;
+      }
 
       // Merge chapters by chapter_num while preserving remote scenes, versions & V4 chapter metadata
       final remoteChByNum = <int, Map<String, dynamic>>{};
@@ -282,6 +437,10 @@ class ObjectStorageService {
         final localCh = Map<String, dynamic>.from(lc);
         final cNum = (localCh['chapter_num'] as num?)?.toInt() ?? 1;
         seenChNums.add(cNum);
+        if (LocalDbService.isTombstoned(tombMap, 'chapter', '$title::$cNum', localCh['updated_at'])) {
+          continue;
+        }
+        tombMap.remove(('chapter', '$title::$cNum'));
         final localContent = (localCh['content'] ?? '').toString();
         final localHashRaw = (localCh['content_hash'] ?? '').toString().trim();
         final effHash = localHashRaw.isNotEmpty ? localHashRaw : Chapter.computeContentHash(localContent);
@@ -292,15 +451,31 @@ class ObjectStorageService {
         if (remoteCh != null) {
           final remoteDay = (remoteCh['story_day'] ?? '').toString();
           final remoteLoc = (remoteCh['story_location'] ?? '').toString();
-          mergedChapters.add({
-            ...remoteCh,
-            ...localCh,
-            'story_day': localDay.isNotEmpty ? localDay : remoteDay,
-            'story_location': localLoc.isNotEmpty ? localLoc : remoteLoc,
-            'content_hash': effHash,
-            if (remoteCh['scenes'] != null) 'scenes': remoteCh['scenes'],
-            if (remoteCh['versions'] != null) 'versions': remoteCh['versions'],
-          });
+          final remoteContent = (remoteCh['content'] ?? '').toString();
+          final remoteHashRaw = (remoteCh['content_hash'] ?? '').toString().trim();
+          final remoteEffHash = remoteHashRaw.isNotEmpty ? remoteHashRaw : Chapter.computeContentHash(remoteContent);
+          final localChNewer = _isIncomingNewerOrEqual(localCh['updated_at'], remoteCh['updated_at']);
+          if (localChNewer || remoteContent.trim().isEmpty) {
+            mergedChapters.add({
+              ...remoteCh,
+              ...localCh,
+              'story_day': localDay.isNotEmpty ? localDay : remoteDay,
+              'story_location': localLoc.isNotEmpty ? localLoc : remoteLoc,
+              'content_hash': effHash,
+              if (remoteCh['scenes'] != null) 'scenes': remoteCh['scenes'],
+              if (remoteCh['versions'] != null) 'versions': remoteCh['versions'],
+            });
+          } else {
+            mergedChapters.add({
+              ...localCh,
+              ...remoteCh,
+              'story_day': remoteDay.isNotEmpty ? remoteDay : localDay,
+              'story_location': remoteLoc.isNotEmpty ? remoteLoc : localLoc,
+              'content_hash': remoteEffHash,
+              if (remoteCh['scenes'] != null) 'scenes': remoteCh['scenes'],
+              if (remoteCh['versions'] != null) 'versions': remoteCh['versions'],
+            });
+          }
         } else {
           mergedChapters.add({
             ...localCh,
@@ -312,6 +487,9 @@ class ObjectStorageService {
       }
       for (final kv in remoteChByNum.entries) {
         if (!seenChNums.contains(kv.key)) {
+          if (LocalDbService.isTombstoned(tombMap, 'chapter', '$title::${kv.key}', kv.value['updated_at'])) {
+            continue;
+          }
           mergedChapters.add(kv.value);
         }
       }
@@ -328,21 +506,120 @@ class ObjectStorageService {
       mergedProjects.add(combinedEntry);
     }
 
-    // Retain remote-only projects so mobile never deletes desktop-only works
+    // Retain remote-only projects unless explicitly tombstoned
     for (final title in remoteOrder) {
       if (!handledTitles.contains(title)) {
         final rem = remoteByTitle[title];
-        if (rem != null) mergedProjects.add(rem);
+        if (rem != null) {
+          final remProj = rem['project'] is Map ? Map<String, dynamic>.from(rem['project'] as Map) : const <String, dynamic>{};
+          if (LocalDbService.isTombstoned(tombMap, 'project', title, remProj['updated_at'] ?? remProj['created_at'])) {
+            continue;
+          }
+          // Also prune individually tombstoned chapters inside remote-only project
+          final remChs = (rem['chapters'] as List?) ?? const [];
+          final keptChs = <dynamic>[];
+          for (final rc in remChs) {
+            if (rc is Map) {
+              final cNum = (rc['chapter_num'] as num?)?.toInt();
+              if (cNum != null && LocalDbService.isTombstoned(tombMap, 'chapter', '$title::$cNum', rc['updated_at'])) {
+                continue;
+              }
+            }
+            keptChs.add(rc);
+          }
+          mergedProjects.add({...rem, 'chapters': keptChs});
+        }
       }
+    }
+
+    // Prune tombstoned global collections in remote bundle so deletions propagate to cloud
+    if (merged['book_deconstruct_reports'] is List) {
+      merged['book_deconstruct_reports'] = (merged['book_deconstruct_reports'] as List).where((raw) {
+        if (raw is! Map) return true;
+        final bkey = (raw['book_key'] ?? '').toString().trim();
+        if (bkey.isEmpty) return true;
+        return !LocalDbService.isTombstoned(tombMap, 'book_report', bkey, raw['updated_at'] ?? raw['created_at']);
+      }).toList();
+    }
+    if (merged['trend_wind_reports'] is List) {
+      merged['trend_wind_reports'] = (merged['trend_wind_reports'] as List).where((raw) {
+        if (raw is! Map) return true;
+        final t = (raw['title'] ?? '').toString().trim();
+        final c = (raw['created_at'] ?? '').toString().trim();
+        final ts = raw['updated_at'] ?? c;
+        if (t.isEmpty) return true;
+        return !LocalDbService.isTombstoned(tombMap, 'wind_report', '$t||$c', ts) &&
+            !LocalDbService.isTombstoned(tombMap, 'wind_report', t, ts);
+      }).toList();
+    }
+    if (merged['rank_lists'] is List) {
+      merged['rank_lists'] = (merged['rank_lists'] as List).where((raw) {
+        if (raw is! Map) return true;
+        final meta = raw['list'] is Map ? (raw['list'] as Map) : raw;
+        final plat = (meta['platform'] ?? 'custom').toString().trim();
+        final sname = (meta['source_name'] ?? '').toString().trim();
+        final ts = meta['created_at'];
+        if (sname.isEmpty) return true;
+        return !LocalDbService.isTombstoned(tombMap, 'rank_list', '$plat||$sname', ts) &&
+            !LocalDbService.isTombstoned(tombMap, 'rank_list', sname, ts);
+      }).toList();
+    }
+    if (merged['trope_formulas'] is List) {
+      merged['trope_formulas'] = (merged['trope_formulas'] as List).where((raw) {
+        if (raw is! Map) return true;
+        final t = (raw['title'] ?? '').toString().trim();
+        if (t.isEmpty) return true;
+        return !LocalDbService.isTombstoned(tombMap, 'trope_formula', t, raw['created_at']);
+      }).toList();
+    }
+    if (merged['competitor_watchlist'] is List) {
+      merged['competitor_watchlist'] = (merged['competitor_watchlist'] as List).where((raw) {
+        if (raw is! Map) return true;
+        final bkey = (raw['book_key'] ?? '').toString().trim();
+        if (bkey.isEmpty) return true;
+        return !LocalDbService.isTombstoned(tombMap, 'competitor_watch', bkey, raw['updated_at'] ?? raw['created_at']);
+      }).toList();
     }
 
     merged['schema_version'] = 4;
     merged['synced_at'] = DateTime.now().toIso8601String();
     merged['projects'] = mergedProjects;
+    merged['tombstones'] = tombMap.entries
+        .map((e) => {
+              'entity_type': e.key.$1,
+              'entity_key': e.key.$2,
+              'deleted_at': e.value,
+            })
+        .toList();
     return merged;
   }
 
   Future<int> pushWorkspaceToCloud(AppSettings settings, LocalDbService db) async {
+    // Read-Modify-Write: download existing remote bundle first to preserve schema v3/v4 tables
+    // and apply remote deletion tombstones before exporting local rows.
+    Map<String, dynamic>? existingRemote;
+    try {
+      final rawBytes = await downloadBytes(
+        settings: settings,
+        objectKey: cloudSyncKey,
+      );
+      final decoded = jsonDecode(utf8.decode(_maybeGunzip(rawBytes)));
+      if (decoded is Map<String, dynamic>) {
+        existingRemote = decoded;
+        if (decoded['tombstones'] is List && (decoded['tombstones'] as List).isNotEmpty) {
+          final mergedTombs = await db.mergeIncomingTombstones(decoded['tombstones']);
+          await db.applyCoreTombstonesToLocalDb(mergedTombs);
+        }
+      }
+    } catch (e) {
+      // Only treat explicit 404 / NoSuchKey as first-time empty cloud; abort push on network/auth errors
+      // so desktop-only tables and remote projects are never accidentally wiped.
+      if (!isCloudObjectMissingError(e)) {
+        rethrow;
+      }
+      existingRemote = null;
+    }
+
     final projects = await db.listProjects();
     final entries = <Map<String, dynamic>>[];
     for (final p in projects) {
@@ -355,23 +632,12 @@ class ObjectStorageService {
       });
     }
 
-    // Read-Modify-Write: download existing remote bundle first to preserve schema v3/v4 tables
-    Map<String, dynamic>? existingRemote;
-    try {
-      final rawBytes = await downloadBytes(
-        settings: settings,
-        objectKey: cloudSyncKey,
-      );
-      final decoded = jsonDecode(utf8.decode(_maybeGunzip(rawBytes)));
-      if (decoded is Map<String, dynamic>) {
-        existingRemote = decoded;
-      }
-    } catch (_) {
-      // First-time cloud sync or file not created yet
-      existingRemote = null;
-    }
-
-    final merged = mergeWorkspacePayload(existingRemote, entries);
+    final localTombstones = await db.loadSyncTombstones();
+    final merged = mergeWorkspacePayload(
+      existingRemote,
+      entries,
+      localTombstones: localTombstones,
+    );
     final payload = jsonEncode(merged);
     await uploadBytes(
       settings: settings,
@@ -382,16 +648,75 @@ class ObjectStorageService {
     return projects.length;
   }
 
-  Future<int> pullWorkspaceFromCloud(AppSettings settings, LocalDbService db) async {
-    final bytes = await downloadBytes(
-      settings: settings,
-      objectKey: cloudSyncKey,
+  static String _normIsoTs(Object? raw) {
+    final s = (raw ?? '').toString().trim();
+    if (s.length >= 19 && s[4] == '-' && s[7] == '-') {
+      return s.substring(0, 19).replaceFirst(' ', 'T');
+    }
+    return s;
+  }
+
+  static bool _isIncomingNewerOrEqual(Object? incomingTs, Object? localTs) {
+    final inc = _normIsoTs(incomingTs);
+    final loc = _normIsoTs(localTs);
+    if (loc.isEmpty) return true;
+    if (inc.isEmpty) return false;
+    return inc.compareTo(loc) >= 0;
+  }
+
+  Future<void> _saveConflictSnapshotDedup(
+    int chapterId,
+    String label,
+    String content,
+    String createdAt,
+  ) async {
+    if (content.trim().isEmpty) return;
+    try {
+      final rawDb = await DesktopBridgeStore.instance.readyDb();
+      final existing = await rawDb.query(
+        'chapter_versions',
+        columns: ['content'],
+        where: 'chapter_id = ?',
+        whereArgs: [chapterId],
+        orderBy: 'id DESC',
+        limit: 12,
+      );
+      final targetHash = Chapter.computeContentHash(content);
+      for (final r in existing) {
+        if (Chapter.computeContentHash((r['content'] ?? '').toString()) == targetHash) {
+          return;
+        }
+      }
+      await rawDb.insert('chapter_versions', {
+        'chapter_id': chapterId,
+        'label': label,
+        'content': content,
+        'created_at': createdAt,
+      });
+    } catch (_) {}
+  }
+
+  /// Apply a decoded `sync/moshu_cloud_sync.json` bundle incrementally into local SQLite.
+  /// Compares `updated_at` and `content_hash` so newer local edits are never silently clobbered
+  /// and divergent chapters preserve conflict snapshots into `chapter_versions`.
+  Future<Map<String, int>> applyWorkspaceBundle(
+    Map<String, dynamic> decoded,
+    LocalDbService db, {
+    bool respectLocalTombstones = true,
+  }) async {
+    final tombMap = await db.mergeIncomingTombstones(
+      decoded['tombstones'],
+      respectLocalTombstones: respectLocalTombstones,
     );
-    final decoded = jsonDecode(utf8.decode(_maybeGunzip(bytes))) as Map<String, dynamic>;
+    final tombDeleted = await db.applyCoreTombstonesToLocalDb(tombMap);
+
     final entries = (decoded['projects'] as List?) ?? [];
     final localProjects = await db.listProjects();
     final localByTitle = {for (final p in localProjects) p.title: p};
     int pulled = 0;
+    int updatedChapters = 0;
+    int skippedChapters = 0;
+    int conflictsPreserved = 0;
 
     for (final raw in entries) {
       if (raw is! Map) continue;
@@ -400,6 +725,13 @@ class ObjectStorageService {
       final title = (pMap['title'] ?? '').toString();
       if (title.isEmpty) continue;
       final now = DateTime.now().toIso8601String().substring(0, 19);
+      final inProjUpd = (pMap['updated_at'] ?? pMap['created_at'] ?? now).toString();
+      if (LocalDbService.isTombstoned(tombMap, 'project', title, inProjUpd)) {
+        continue;
+      }
+      if (tombMap.containsKey(('project', title))) {
+        await db.clearSyncTombstone('project', title);
+      }
 
       final existing = localByTitle[title];
       int localPid;
@@ -417,26 +749,51 @@ class ObjectStorageService {
             styleFingerprint: (pMap['style_fingerprint'] ?? '').toString(),
             benchmarkReportId: (pMap['benchmark_report_id'] as num?)?.toInt() ?? 0,
             createdAt: (pMap['created_at'] ?? now).toString(),
-            updatedAt: (pMap['updated_at'] ?? now).toString(),
+            updatedAt: inProjUpd,
           ),
         );
         localPid = created.id!;
       } else {
-        await db.updateProject(
-          existing.copyWith(
-            genre: (pMap['genre'] ?? existing.genre).toString(),
-            logline: (pMap['logline'] ?? existing.logline).toString(),
-            outlineStyle: (pMap['outline_style'] ?? existing.outlineStyle).toString(),
-            worldBible: (pMap['world_bible'] ?? existing.worldBible).toString(),
-            characterMatrix: (pMap['character_matrix'] ?? existing.characterMatrix).toString(),
-            totalOutline: (pMap['total_outline'] ?? existing.totalOutline).toString(),
-            volumeOutlines: (pMap['volume_outlines'] ?? existing.volumeOutlines).toString(),
-            styleFingerprint: (pMap['style_fingerprint'] ?? existing.styleFingerprint).toString(),
-            benchmarkReportId: (pMap['benchmark_report_id'] as num?)?.toInt() ?? existing.benchmarkReportId,
-            updatedAt: now,
-          ),
-        );
         localPid = existing.id!;
+        if (_isIncomingNewerOrEqual(inProjUpd, existing.updatedAt)) {
+          await db.updateProject(
+            existing.copyWith(
+              genre: (pMap['genre'] ?? existing.genre).toString(),
+              logline: (pMap['logline'] ?? existing.logline).toString(),
+              outlineStyle: (pMap['outline_style'] ?? existing.outlineStyle).toString(),
+              worldBible: (pMap['world_bible'] ?? existing.worldBible).toString(),
+              characterMatrix: (pMap['character_matrix'] ?? existing.characterMatrix).toString(),
+              totalOutline: (pMap['total_outline'] ?? existing.totalOutline).toString(),
+              volumeOutlines: (pMap['volume_outlines'] ?? existing.volumeOutlines).toString(),
+              styleFingerprint: (pMap['style_fingerprint'] ?? existing.styleFingerprint).toString(),
+              benchmarkReportId: (pMap['benchmark_report_id'] as num?)?.toInt() ?? existing.benchmarkReportId,
+              updatedAt: inProjUpd,
+            ),
+          );
+        } else {
+          // Preserve newer local metadata; backfill only empty fields from remote
+          await db.updateProject(
+            existing.copyWith(
+              logline: existing.logline.isNotEmpty ? existing.logline : (pMap['logline'] ?? '').toString(),
+              worldBible: existing.worldBible.isNotEmpty ? existing.worldBible : (pMap['world_bible'] ?? '').toString(),
+              characterMatrix: existing.characterMatrix.isNotEmpty
+                  ? existing.characterMatrix
+                  : (pMap['character_matrix'] ?? '').toString(),
+              totalOutline:
+                  existing.totalOutline.isNotEmpty ? existing.totalOutline : (pMap['total_outline'] ?? '').toString(),
+              volumeOutlines: existing.volumeOutlines.isNotEmpty
+                  ? existing.volumeOutlines
+                  : (pMap['volume_outlines'] ?? '').toString(),
+              styleFingerprint: existing.styleFingerprint.isNotEmpty
+                  ? existing.styleFingerprint
+                  : (pMap['style_fingerprint'] ?? '').toString(),
+              benchmarkReportId: existing.benchmarkReportId != 0
+                  ? existing.benchmarkReportId
+                  : ((pMap['benchmark_report_id'] as num?)?.toInt() ?? 0),
+              updatedAt: existing.updatedAt,
+            ),
+          );
+        }
       }
 
       final localChs = await db.listChapters(localPid);
@@ -446,60 +803,123 @@ class ObjectStorageService {
         if (rc is! Map) continue;
         final cNum = (rc['chapter_num'] as num?)?.toInt() ?? 1;
         final exCh = localByNum[cNum];
+        final inTitle = (rc['title'] ?? '第$cNum章').toString();
+        final inOutline = (rc['outline'] ?? '').toString();
+        final inContent = (rc['content'] ?? '').toString();
+        final inSummary = (rc['summary'] ?? '').toString();
+        final inDay = (rc['story_day'] ?? '').toString();
+        final inLoc = (rc['story_location'] ?? '').toString();
+        final inUpd = (rc['updated_at'] ?? now).toString();
+        final chTombKey = '$title::$cNum';
+        if (LocalDbService.isTombstoned(tombMap, 'chapter', chTombKey, inUpd)) {
+          skippedChapters++;
+          continue;
+        }
+        if (tombMap.containsKey(('chapter', chTombKey))) {
+          await db.clearSyncTombstone('chapter', chTombKey);
+        }
+        final rawHash = (rc['content_hash'] ?? '').toString().trim();
+        final inHash = rawHash.isNotEmpty ? rawHash : Chapter.computeContentHash(inContent);
+
         if (exCh == null) {
-          final contentStr = (rc['content'] ?? '').toString();
-          final rawHash = (rc['content_hash'] ?? '').toString().trim();
           await db.createChapter(
             Chapter(
               projectId: localPid,
               chapterNum: cNum,
-              title: (rc['title'] ?? '第$cNum章').toString(),
-              outline: (rc['outline'] ?? '').toString(),
-              content: contentStr,
-              summary: (rc['summary'] ?? '').toString(),
-              storyDay: (rc['story_day'] ?? '').toString(),
-              storyLocation: (rc['story_location'] ?? '').toString(),
-              contentHash: rawHash.isNotEmpty ? rawHash : Chapter.computeContentHash(contentStr),
-              updatedAt: now,
+              title: inTitle,
+              outline: inOutline,
+              content: inContent,
+              summary: inSummary,
+              storyDay: inDay,
+              storyLocation: inLoc,
+              contentHash: inHash,
+              updatedAt: inUpd,
             ),
           );
+          updatedChapters++;
         } else {
-          final contentStr = (rc['content'] ?? exCh.content).toString();
-          final rawHash = (rc['content_hash'] ?? '').toString().trim();
-          await db.updateChapter(
-            exCh.copyWith(
-              title: (rc['title'] ?? exCh.title).toString(),
-              outline: (rc['outline'] ?? exCh.outline).toString(),
-              content: contentStr,
-              summary: (rc['summary'] ?? exCh.summary).toString(),
-              storyDay: (rc['story_day'] ?? exCh.storyDay).toString(),
-              storyLocation: (rc['story_location'] ?? exCh.storyLocation).toString(),
-              contentHash: rawHash.isNotEmpty ? rawHash : Chapter.computeContentHash(contentStr),
-              updatedAt: now,
-            ),
-          );
+          final localHash = exCh.contentHash.isNotEmpty
+              ? exCh.contentHash
+              : Chapter.computeContentHash(exCh.content);
+          final sameMeta = exCh.title == inTitle &&
+              exCh.outline == inOutline &&
+              exCh.summary == inSummary &&
+              exCh.storyDay == inDay &&
+              exCh.storyLocation == inLoc;
+          if (localHash == inHash && sameMeta) {
+            skippedChapters++;
+          } else if (exCh.content.trim().isNotEmpty && inContent.trim().isNotEmpty && localHash != inHash) {
+            if (_isIncomingNewerOrEqual(inUpd, exCh.updatedAt)) {
+              if (exCh.id != null) {
+                await _saveConflictSnapshotDedup(exCh.id!, '[同步冲突保留 · $now]', exCh.content, now);
+                conflictsPreserved++;
+              }
+              await db.updateChapter(
+                exCh.copyWith(
+                  title: inTitle,
+                  outline: inOutline,
+                  content: inContent,
+                  summary: inSummary,
+                  storyDay: inDay,
+                  storyLocation: inLoc,
+                  contentHash: inHash,
+                  updatedAt: inUpd,
+                ),
+              );
+              updatedChapters++;
+            } else {
+              if (exCh.id != null) {
+                await _saveConflictSnapshotDedup(exCh.id!, '[远端冲突备份 · $now]', inContent, now);
+                conflictsPreserved++;
+              }
+              skippedChapters++;
+            }
+          } else if (_isIncomingNewerOrEqual(inUpd, exCh.updatedAt) || exCh.content.trim().isEmpty) {
+            final effContent = inContent.isNotEmpty ? inContent : exCh.content;
+            await db.updateChapter(
+              exCh.copyWith(
+                title: inTitle,
+                outline: inOutline.isNotEmpty ? inOutline : exCh.outline,
+                content: effContent,
+                summary: inSummary.isNotEmpty ? inSummary : exCh.summary,
+                storyDay: inDay.isNotEmpty ? inDay : exCh.storyDay,
+                storyLocation: inLoc.isNotEmpty ? inLoc : exCh.storyLocation,
+                contentHash: inContent.isNotEmpty ? inHash : localHash,
+                updatedAt: inUpd,
+              ),
+            );
+            updatedChapters++;
+          } else {
+            skippedChapters++;
+          }
         }
       }
       final vmList = (raw['volume_memories'] as List?) ?? [];
       if (vmList.isNotEmpty) {
-        final parsedVms = <VolumeMemory>[];
+        final existingVms = await db.listVolumeMemories(localPid);
+        final mergedVmMap = <String, VolumeMemory>{
+          for (final vm in existingVms) '${vm.volumeIndex}:${vm.chapterStart}:${vm.chapterEnd}': vm,
+        };
         for (final rvm in vmList) {
           if (rvm is! Map) continue;
           final summary = (rvm['summary'] ?? '').toString().trim();
           if (summary.isEmpty) continue;
-          parsedVms.add(
-            VolumeMemory(
-              projectId: localPid,
-              volumeIndex: (rvm['volume_index'] as num?)?.toInt() ?? 1,
-              chapterStart: (rvm['chapter_start'] as num?)?.toInt() ?? 1,
-              chapterEnd: (rvm['chapter_end'] as num?)?.toInt() ?? 1,
-              summary: summary,
-              openForeshadows: (rvm['open_foreshadows'] ?? '').toString(),
-              updatedAt: (rvm['updated_at'] ?? now).toString(),
-            ),
+          final cand = VolumeMemory(
+            projectId: localPid,
+            volumeIndex: (rvm['volume_index'] as num?)?.toInt() ?? 1,
+            chapterStart: (rvm['chapter_start'] as num?)?.toInt() ?? 1,
+            chapterEnd: (rvm['chapter_end'] as num?)?.toInt() ?? 1,
+            summary: summary,
+            openForeshadows: (rvm['open_foreshadows'] ?? '').toString(),
+            updatedAt: (rvm['updated_at'] ?? now).toString(),
           );
+          final k = '${cand.volumeIndex}:${cand.chapterStart}:${cand.chapterEnd}';
+          final prev = mergedVmMap[k];
+          if (prev == null || _isIncomingNewerOrEqual(cand.updatedAt, prev.updatedAt)) {
+            mergedVmMap[k] = cand;
+          }
         }
-        await db.replaceVolumeMemories(localPid, parsedVms);
+        await db.replaceVolumeMemories(localPid, mergedVmMap.values.toList());
       }
       pulled++;
     }
@@ -507,13 +927,63 @@ class ObjectStorageService {
     // Also pull synced commercial book deconstruction reports & trend wind reports from core cloud bundle
     final rawReports = decoded['book_deconstruct_reports'];
     if (rawReports is List && rawReports.isNotEmpty) {
-      await db.upsertBookReportsFromCloud(rawReports);
+      final filteredReports = rawReports.where((r) {
+        if (r is! Map) return false;
+        final bkey = (r['book_key'] ?? '').toString().trim();
+        return bkey.isEmpty || !LocalDbService.isTombstoned(tombMap, 'book_report', bkey, r['updated_at'] ?? r['created_at']);
+      }).toList();
+      if (filteredReports.isNotEmpty) {
+        await db.upsertBookReportsFromCloud(filteredReports);
+      }
     }
     final rawWinds = decoded['trend_wind_reports'];
     if (rawWinds is List && rawWinds.isNotEmpty) {
-      await db.upsertWindReportsFromCloud(rawWinds);
+      final filteredWinds = rawWinds.where((w) {
+        if (w is! Map) return false;
+        final t = (w['title'] ?? '').toString().trim();
+        final c = (w['created_at'] ?? '').toString().trim();
+        final ts = w['updated_at'] ?? c;
+        return t.isEmpty ||
+            (!LocalDbService.isTombstoned(tombMap, 'wind_report', '$t||$c', ts) &&
+                !LocalDbService.isTombstoned(tombMap, 'wind_report', t, ts));
+      }).toList();
+      if (filteredWinds.isNotEmpty) {
+        await db.upsertWindReportsFromCloud(filteredWinds);
+      }
     }
-    return pulled;
+    final rawRanks = decoded['rank_lists'];
+    if (rawRanks is List && rawRanks.isNotEmpty) {
+      final filteredRanks = rawRanks.where((rl) {
+        if (rl is! Map) return false;
+        final meta = rl['list'] is Map ? (rl['list'] as Map) : rl;
+        final plat = (meta['platform'] ?? 'custom').toString().trim();
+        final sname = (meta['source_name'] ?? '').toString().trim();
+        final ts = meta['created_at'];
+        return sname.isEmpty ||
+            (!LocalDbService.isTombstoned(tombMap, 'rank_list', '$plat||$sname', ts) &&
+                !LocalDbService.isTombstoned(tombMap, 'rank_list', sname, ts));
+      }).toList();
+      if (filteredRanks.isNotEmpty) {
+        await db.upsertRankListsFromCloud(filteredRanks);
+      }
+    }
+    return {
+      'projects': pulled,
+      'updated_chapters': updatedChapters,
+      'skipped_chapters': skippedChapters,
+      'conflicts_preserved': conflictsPreserved,
+      'tombstones_deleted': tombDeleted,
+    };
+  }
+
+  Future<int> pullWorkspaceFromCloud(AppSettings settings, LocalDbService db) async {
+    final bytes = await downloadBytes(
+      settings: settings,
+      objectKey: cloudSyncKey,
+    );
+    final decoded = jsonDecode(utf8.decode(_maybeGunzip(bytes))) as Map<String, dynamic>;
+    final stats = await applyWorkspaceBundle(decoded, db);
+    return stats['projects'] ?? 0;
   }
 
   Future<String> uploadSingleRagBook(AppSettings settings, LocalDbService db, int bookId) async {
@@ -529,6 +999,32 @@ class ObjectStorageService {
   }
 
   Future<int> pushRagLibraryToCloud(AppSettings settings, LocalDbService db) async {
+    // Download remote gzip bundle first so remote tombstones are merged & tombstoned books are pruned
+    Map<String, dynamic>? remoteRagJson;
+    try {
+      final remoteGz = await downloadBytes(
+        settings: settings,
+        objectKey: ragSyncKey,
+      );
+      final decoded = jsonDecode(utf8.decode(_maybeGunzip(remoteGz)));
+      if (decoded is Map) {
+        remoteRagJson = Map<String, dynamic>.from(decoded);
+      }
+    } catch (e) {
+      // Only treat explicit 404 / NoSuchKey as no remote RAG bundle yet; rethrow on network/auth errors.
+      if (!isCloudObjectMissingError(e)) {
+        rethrow;
+      }
+      remoteRagJson = null;
+    }
+
+    final tombMap = await db.mergeIncomingTombstones(
+      remoteRagJson?['tombstones'],
+      respectLocalTombstones: true,
+      entityTypes: const ['rag_book'],
+    );
+    await db.applyRagTombstonesToLocalDb(tombMap);
+
     final books = await db.listRagBooks();
     final localList = <Map<String, dynamic>>[];
     final localTitles = <String>{};
@@ -540,31 +1036,32 @@ class ObjectStorageService {
       }
     }
 
-    // Also read-modify-write the desktop/web gzipped RAG bundle (`sync/moshu_rag_sync.json.gz`)
     final mergedForV3 = <Map<String, dynamic>>[...localList];
-    try {
-      final remoteGz = await downloadBytes(
-        settings: settings,
-        objectKey: ragSyncKey,
-      );
-      final remoteJson = jsonDecode(utf8.decode(_maybeGunzip(remoteGz)));
-      if (remoteJson is Map && remoteJson['rag_books'] is List) {
-        for (final rb in remoteJson['rag_books'] as List) {
-          if (rb is Map) {
-            final t = (rb['book'] is Map ? rb['book']['title'] : rb['title'])?.toString() ?? '';
-            if (t.isNotEmpty && !localTitles.contains(t)) {
-              mergedForV3.add(Map<String, dynamic>.from(rb));
-            }
+    if (remoteRagJson != null && remoteRagJson['rag_books'] is List) {
+      for (final rb in remoteRagJson['rag_books'] as List) {
+        if (rb is Map) {
+          final bObj = rb['book'] is Map ? (rb['book'] as Map) : rb;
+          final t = (bObj['title'] ?? '').toString();
+          if (t.isNotEmpty &&
+              !localTitles.contains(t) &&
+              !LocalDbService.isTombstoned(tombMap, 'rag_book', t, bObj['created_at'])) {
+            mergedForV3.add(Map<String, dynamic>.from(rb));
           }
         }
       }
-    } catch (_) {
-      // No existing gzip bundle yet
     }
 
+    final ragTombstones = await db.loadSyncTombstones(entityTypes: const ['rag_book']);
     final nowIso = DateTime.now().toIso8601String();
     final gzPayloadBytes = GZipEncoder().encode(
-      utf8.encode(jsonEncode({'schema_version': 3, 'synced_at': nowIso, 'rag_books': mergedForV3})),
+      utf8.encode(
+        jsonEncode({
+          'schema_version': 3,
+          'synced_at': nowIso,
+          'rag_books': mergedForV3,
+          'tombstones': ragTombstones,
+        }),
+      ),
     );
     await uploadBytes(
       settings: settings,
@@ -574,7 +1071,11 @@ class ObjectStorageService {
     );
 
     // Keep RAG JSON key in sync
-    final legacyPayload = jsonEncode({'synced_at': nowIso, 'books': mergedForV3});
+    final legacyPayload = jsonEncode({
+      'synced_at': nowIso,
+      'books': mergedForV3,
+      'tombstones': ragTombstones,
+    });
     await uploadBytes(
       settings: settings,
       objectKey: ragJsonKey,
@@ -620,17 +1121,50 @@ class ObjectStorageService {
       final decoded = jsonDecode(utf8.decode(_maybeGunzip(coreBytes)));
       if (decoded is Map<String, dynamic>) {
         anySucceeded = true;
+        final tombMap = await db.mergeIncomingTombstones(decoded['tombstones']);
+        await db.applyCoreTombstonesToLocalDb(tombMap);
         final rawReports = decoded['book_deconstruct_reports'];
         if (rawReports is List && rawReports.isNotEmpty) {
-          bookReports = await db.upsertBookReportsFromCloud(rawReports);
+          final keptReports = rawReports.where((r) {
+            if (r is! Map) return false;
+            final bkey = (r['book_key'] ?? '').toString().trim();
+            return bkey.isEmpty ||
+                !LocalDbService.isTombstoned(tombMap, 'book_report', bkey, r['updated_at'] ?? r['created_at']);
+          }).toList();
+          if (keptReports.isNotEmpty) {
+            bookReports = await db.upsertBookReportsFromCloud(keptReports);
+          }
         }
         final rawWinds = decoded['trend_wind_reports'];
         if (rawWinds is List && rawWinds.isNotEmpty) {
-          windReports = await db.upsertWindReportsFromCloud(rawWinds);
+          final keptWinds = rawWinds.where((w) {
+            if (w is! Map) return false;
+            final t = (w['title'] ?? '').toString().trim();
+            final c = (w['created_at'] ?? '').toString().trim();
+            final ts = w['updated_at'] ?? c;
+            return t.isEmpty ||
+                (!LocalDbService.isTombstoned(tombMap, 'wind_report', '$t||$c', ts) &&
+                    !LocalDbService.isTombstoned(tombMap, 'wind_report', t, ts));
+          }).toList();
+          if (keptWinds.isNotEmpty) {
+            windReports = await db.upsertWindReportsFromCloud(keptWinds);
+          }
         }
         final rawRanks = decoded['rank_lists'];
         if (rawRanks is List && rawRanks.isNotEmpty) {
-          rankLists = await db.upsertRankListsFromCloud(rawRanks);
+          final keptRanks = rawRanks.where((rl) {
+            if (rl is! Map) return false;
+            final meta = rl['list'] is Map ? (rl['list'] as Map) : rl;
+            final plat = (meta['platform'] ?? 'custom').toString().trim();
+            final sname = (meta['source_name'] ?? '').toString().trim();
+            final ts = meta['created_at'];
+            return sname.isEmpty ||
+                (!LocalDbService.isTombstoned(tombMap, 'rank_list', '$plat||$sname', ts) &&
+                    !LocalDbService.isTombstoned(tombMap, 'rank_list', sname, ts));
+          }).toList();
+          if (keptRanks.isNotEmpty) {
+            rankLists = await db.upsertRankListsFromCloud(keptRanks);
+          }
         }
       }
     } catch (e) {

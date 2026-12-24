@@ -171,12 +171,19 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
     _titleCtrl.addListener(_markDirtyForAutoSave);
     _outlineCtrl.addListener(_markDirtyForAutoSave);
     _draftCtrl.addListener(_markDirtyForAutoSave);
+    ObjectStorageService.instance.syncRevision.addListener(_onCloudSyncUpdated);
     final pending = _pendingFlush;
     if (pending != null) {
       pending.whenComplete(() {
         if (mounted) _loadProjects();
       });
     } else {
+      _loadProjects();
+    }
+  }
+
+  void _onCloudSyncUpdated() {
+    if (mounted && !_dirty && !_generating) {
       _loadProjects();
     }
   }
@@ -214,6 +221,7 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
 
   @override
   void dispose() {
+    ObjectStorageService.instance.syncRevision.removeListener(_onCloudSyncUpdated);
     _streamSub?.cancel();
     _autoSaveTimer?.cancel();
     if (_dirty &&
@@ -528,6 +536,13 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
         : _styleScene;
     final sampling = WebnovelEngine.getSceneSamplingParams(effectiveScene);
 
+    final genScene = switch (_mode) {
+      'expand_outline' => 'writer.generate_expand_outline',
+      'continue' => 'writer.generate_continue',
+      'beat_sheet' => 'writer.generate_beat_sheet',
+      'rewrite' => 'writer.generate_rewrite',
+      _ => 'writer.generate',
+    };
     final estMaxTokens = (_targetWords * 1.8).round().clamp(400, 16000);
     _streamSub = _llm
         .streamChatCompletion(
@@ -538,6 +553,8 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
           maxTokens: estMaxTokens,
           frequencyPenalty: sampling['frequency_penalty'],
           presencePenalty: sampling['presence_penalty'],
+          scene: genScene,
+          sceneDetail: '$_mode ($effectiveScene)',
         )
         .listen(
       (token) {

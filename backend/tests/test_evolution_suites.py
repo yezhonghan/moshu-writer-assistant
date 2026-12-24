@@ -107,15 +107,94 @@ class TestEvolution2Stages2To4(IsolatedDbTestCase):
         self.assertIn("信息差反杀", patterns)
 
     def test_llm_usage_observability_summary(self):
-        from app.services.llm_service import _record_llm_usage, clear_llm_metrics, get_llm_metrics_summary
+        from app.services.llm_service import (
+            _extract_usage_details,
+            _record_llm_usage,
+            clear_llm_metrics,
+            export_llm_usage_logs,
+            get_llm_metrics_summary,
+            llm_scene_scope,
+        )
 
-        _record_llm_usage(tier="writer", model="deepseek-chat", call_type="stream", latency_ms=1200, prompt_tokens=2000, completion_tokens=500, cached_tokens=1500, ok=True)
-        _record_llm_usage(tier="architect", model="deepseek-reasoner", call_type="json", latency_ms=2800, prompt_tokens=1000, completion_tokens=300, cached_tokens=0, ok=True)
+        # Verify multi-provider usage extraction (OpenAI / DeepSeek / DashScope / Anthropic-compat / reasoning)
+        pt, ct, cached_t, cc_t, reas_t, tot_t, has_real = _extract_usage_details(
+            {
+                "prompt_tokens": 2000,
+                "completion_tokens": 500,
+                "prompt_tokens_details": {"cached_tokens": 1500, "cache_creation_tokens": 120},
+                "completion_tokens_details": {"reasoning_tokens": 180},
+            }
+        )
+        self.assertEqual((pt, ct, cached_t, cc_t, reas_t, tot_t, has_real), (2000, 500, 1500, 120, 180, 2500, True))
+        # DeepSeek prompt_cache_miss_tokens fallback & DashScope nested cache_creation
+        pt_ds, ct_ds, cached_ds, cc_ds, _, _, _ = _extract_usage_details(
+            {
+                "prompt_tokens": 4000,
+                "completion_tokens": 300,
+                "prompt_cache_miss_tokens": 1000,
+                "prompt_tokens_details": {"cache_creation": {"ephemeral_5m_input_tokens": 256}},
+            }
+        )
+        self.assertEqual((pt_ds, ct_ds, cached_ds, cc_ds), (4000, 300, 3000, 256))
+
+        _record_llm_usage(
+            tier="writer",
+            model="deepseek-chat",
+            call_type="stream",
+            scene="writer.director_beat_expand",
+            scene_detail="第1/3拍 (battle)",
+            latency_ms=1200,
+            prompt_tokens=2000,
+            completion_tokens=500,
+            cached_tokens=1500,
+            cache_creation_tokens=100,
+            reasoning_tokens=0,
+            ok=True,
+        )
+        with llm_scene_scope("deconstruct.book_dna", "《测试书》前10章"):
+            _record_llm_usage(
+                tier="architect",
+                model="deepseek-reasoner",
+                call_type="json",
+                latency_ms=2800,
+                prompt_tokens=1000,
+                completion_tokens=300,
+                cached_tokens=0,
+                reasoning_tokens=210,
+                ok=True,
+            )
+
         summary = get_llm_metrics_summary(limit=50)
         self.assertEqual(summary["total_calls"], 2)
         self.assertEqual(summary["total_prompt_tokens"], 3000)
         self.assertEqual(summary["total_cached_tokens"], 1500)
+        self.assertEqual(summary["total_cache_creation_tokens"], 100)
+        self.assertEqual(summary["total_reasoning_tokens"], 210)
+        self.assertEqual(summary["total_tokens"], 3800)
         self.assertAlmostEqual(summary["cache_hit_ratio"], 0.5, places=3)
+        self.assertEqual(len(summary["by_model"]), 2)
+        self.assertEqual(len(summary["by_scene"]), 2)
+        self.assertEqual(len(summary["by_day"]), 1)
+
+        # Filtering by scene & model
+        filtered = get_llm_metrics_summary(limit=50, scene="deconstruct.book_dna")
+        self.assertEqual(filtered["total_calls"], 1)
+        self.assertEqual(filtered["items"][0]["scene_label"], "全书爆款DNA合成")
+        self.assertEqual(filtered["items"][0]["scene_detail"], "《测试书》前10章")
+
+        # Export CSV & JSON
+        csv_bytes, csv_mime, csv_name = export_llm_usage_logs(fmt="csv", model="deepseek-chat")
+        self.assertIn("text/csv", csv_mime)
+        self.assertTrue(csv_name.endswith(".csv"))
+        csv_text = csv_bytes.decode("utf-8-sig")
+        self.assertIn("deepseek-chat", csv_text)
+        self.assertIn("导演全章分拍扩写", csv_text)
+        self.assertNotIn("deepseek-reasoner", csv_text)
+
+        json_bytes, json_mime, _ = export_llm_usage_logs(fmt="json")
+        self.assertIn("application/json", json_mime)
+        self.assertIn("deconstruct.book_dna", json_bytes.decode("utf-8"))
+
         self.assertEqual(clear_llm_metrics(), 2)
         self.assertEqual(get_llm_metrics_summary(limit=50)["total_calls"], 0)
 
@@ -1878,3 +1957,416 @@ class TestEvolution40Suite(IsolatedDbTestCase):
         self.assertIsNotNone(pf_task)
         self.assertEqual(pf_task["task_type"], "export_comments_prefetch")
         self.assertIn("全部章节段评", pf_task["title"])
+
+    def test_multivariate_pricing_thinking_routing_and_cloud_sync_helpers(self):
+        from app.services.cloud_sync_service import (
+            _is_cloud_object_missing_error,
+            is_auto_cloud_sync_enabled,
+            is_object_storage_configured,
+        )
+        from app.services.llm_service import (
+            DEFAULT_LLM_PRICING_RULES,
+            _is_reasoning_model,
+            _record_llm_usage,
+            _resolve_thinking_control,
+            clear_llm_metrics,
+            evaluate_call_cost_rmb,
+            get_llm_metrics_summary,
+            load_llm_pricing_rules,
+            reset_llm_pricing_rules,
+            save_llm_pricing_rules,
+        )
+
+        # 1. DeepSeek peak vs off-peak (workday 10:30 peak vs workday 21:00 & weekend off-peak 50%)
+        peak_c, peak_cs, peak_op, peak_m, peak_badge = evaluate_call_cost_rmb(
+            model="deepseek-flash",
+            prompt_tokens=1_000_000,
+            cached_tokens=500_000,
+            cache_creation_tokens=0,
+            completion_tokens=1_000_000,
+            reasoning_tokens=0,
+            created_at="2026-12-24T10:30:00",  # Thursday peak
+            rules=DEFAULT_LLM_PRICING_RULES,
+        )
+        self.assertTrue(peak_m)
+        # 0.5M * 2.0 + 0.5M * 0.04 + 1M * 8.0 = 9.02
+        self.assertAlmostEqual(peak_c, 9.02, places=4)
+        self.assertAlmostEqual(peak_cs, 0.98, places=4)
+        self.assertAlmostEqual(peak_op, 0.0, places=4)
+        self.assertIn("高峰时段", peak_badge)
+
+        off_c, off_cs, off_op, off_m, off_badge = evaluate_call_cost_rmb(
+            model="deepseek-flash",
+            prompt_tokens=1_000_000,
+            cached_tokens=500_000,
+            cache_creation_tokens=0,
+            completion_tokens=1_000_000,
+            reasoning_tokens=0,
+            created_at="2026-12-24T21:00:00",  # Thursday off-peak
+            rules=DEFAULT_LLM_PRICING_RULES,
+        )
+        self.assertTrue(off_m)
+        # 0.5M * 1.0 + 0.5M * 0.02 + 1M * 4.0 = 4.51
+        self.assertAlmostEqual(off_c, 4.51, places=4)
+        self.assertAlmostEqual(off_cs, 0.49, places=4)
+        self.assertAlmostEqual(off_op, 4.51, places=4)
+        self.assertIn("空闲时段", off_badge)
+
+        # Weekend daytime is also off-peak
+        wknd_c, _, wknd_op, _, wknd_badge = evaluate_call_cost_rmb(
+            model="deepseek-v4-pro",
+            prompt_tokens=1_000_000,
+            cached_tokens=0,
+            cache_creation_tokens=0,
+            completion_tokens=1_000_000,
+            reasoning_tokens=0,
+            created_at="2026-12-26T10:00:00",  # Saturday
+            rules=DEFAULT_LLM_PRICING_RULES,
+        )
+        # Off-peak: 4.5 + 13.5 = 18.0 (peak would be 9 + 27 = 36.0)
+        self.assertAlmostEqual(wknd_c, 18.0, places=4)
+        self.assertAlmostEqual(wknd_op, 18.0, places=4)
+        self.assertIn("空闲时段", wknd_badge)
+
+        # 2. Qwen-Flash context-length tiers (<=128K vs 128K-256K vs 256K-1M) + cache creation
+        q_small_c, _, _, _, q_small_badge = evaluate_call_cost_rmb(
+            model="qwen-flash",
+            prompt_tokens=50_000,
+            cached_tokens=0,
+            cache_creation_tokens=10_000,
+            completion_tokens=10_000,
+            reasoning_tokens=0,
+            created_at="2026-12-24T10:00:00",
+            rules=DEFAULT_LLM_PRICING_RULES,
+        )
+        # (50K * 0.15 + 10K * 0.188 + 10K * 1.5) / 1M = 0.02438
+        self.assertAlmostEqual(q_small_c, 0.02438, places=6)
+        self.assertIn("≤128K", q_small_badge)
+
+        q_mid_c, _, _, _, q_mid_badge = evaluate_call_cost_rmb(
+            model="qwen-flash",
+            prompt_tokens=200_000,
+            cached_tokens=0,
+            cache_creation_tokens=0,
+            completion_tokens=10_000,
+            reasoning_tokens=0,
+            created_at="2026-12-24T10:00:00",
+            rules=DEFAULT_LLM_PRICING_RULES,
+        )
+        # 128K-256K tier: (200K * 0.30 + 10K * 3.0) / 1M = 0.09
+        self.assertAlmostEqual(q_mid_c, 0.09, places=6)
+        self.assertIn("128K–256K", q_mid_badge)
+
+        # 3. Custom cross-midnight off-peak + USD currency + independent reasoningPer1M + DB persistence
+        custom_rules = [
+            {
+                "pattern": "my-usd-model",
+                "label": "Custom USD",
+                "currency": "USD",
+                "inputPer1M": 1.0,
+                "cachedPer1M": 0.2,
+                "cacheCreationPer1M": 0.5,
+                "outputPer1M": 2.0,
+                "reasoningPer1M": 4.0,
+                "peakSchedule": {
+                    "enabled": True,
+                    "mode": "custom_offpeak_window",
+                    "offPeakStart": "22:00",
+                    "offPeakEnd": "06:00",
+                    "offPeakRates": {
+                        "inputPer1M": 0.5,
+                        "cachedPer1M": 0.1,
+                        "cacheCreationPer1M": 0.25,
+                        "outputPer1M": 1.0,
+                        "reasoningPer1M": 2.0,
+                    },
+                },
+            }
+        ]
+        save_llm_pricing_rules(custom_rules)
+        loaded = load_llm_pricing_rules()
+        self.assertEqual(loaded[0]["pattern"], "my-usd-model")
+        usd_c, _, usd_op, usd_m, usd_b = evaluate_call_cost_rmb(
+            model="my-usd-model",
+            prompt_tokens=1_000_000,
+            cached_tokens=0,
+            cache_creation_tokens=0,
+            completion_tokens=1_000_000,
+            reasoning_tokens=500_000,
+            created_at="2026-12-24T23:30:00",  # Inside 22:00~06:00 off-peak
+            rules=loaded,
+        )
+        self.assertTrue(usd_m)
+        # Off-peak USD: (1M*0.5 + 0.5M*1.0 + 0.5M*2.0) = $2.0 * 7.2 = 14.4 RMB; peak would be 28.8
+        self.assertAlmostEqual(usd_c, 14.4, places=4)
+        self.assertAlmostEqual(usd_op, 14.4, places=4)
+        self.assertIn("空闲时段", usd_b)
+
+        reset_llm_pricing_rules()
+        restored = load_llm_pricing_rules()
+        self.assertTrue(any(r["pattern"] == "deepseek-flash" for r in restored))
+
+        # Verify summary includes exact per-call evaluated cost & badge
+        clear_llm_metrics()
+        _record_llm_usage(
+            tier="architect",
+            model="deepseek-flash",
+            call_type="chat",
+            latency_ms=1000,
+            prompt_tokens=100_000,
+            completion_tokens=10_000,
+            cached_tokens=50_000,
+            ok=True,
+        )
+        summ = get_llm_metrics_summary(limit=10)
+        self.assertGreater(summ["estimated_cost_rmb"], 0.0)
+        self.assertTrue(summ["items"][0]["pricing_matched"])
+        self.assertTrue(summ["items"][0]["pricing_badge"] in ("高峰时段", "空闲时段"))
+        clear_llm_metrics()
+
+        # 4. Thinking mode routing across tiers
+        auto_cfg = {
+            "architect_thinking_mode": "auto",
+            "writer_thinking_mode": "auto",
+            "fast_thinking_mode": "auto",
+        }
+        eb_arch, act_arch = _resolve_thinking_control("deepseek-flash", "architect", auto_cfg)
+        self.assertEqual(eb_arch, {"thinking": {"type": "enabled"}})
+        self.assertTrue(act_arch)
+        eb_w, act_w = _resolve_thinking_control("deepseek-v4-flash", "writer", auto_cfg)
+        self.assertEqual(eb_w, {"thinking": {"type": "disabled"}})
+        self.assertFalse(act_w)
+        eb_f, act_f = _resolve_thinking_control("deepseek-v4-pro", "fast", auto_cfg)
+        self.assertEqual(eb_f, {"thinking": {"type": "disabled"}})
+        self.assertFalse(act_f)
+        # Legacy aliases do not inject extra_body under auto
+        self.assertEqual(_resolve_thinking_control("deepseek-chat", "writer", auto_cfg), (None, None))
+        self.assertEqual(_resolve_thinking_control("deepseek-reasoner", "architect", auto_cfg), (None, None))
+        # Qwen explicit toggle uses enable_thinking
+        eb_q_on, act_q_on = _resolve_thinking_control("qwen-flash", "architect", {"architect_thinking_mode": "enabled"})
+        self.assertEqual(eb_q_on, {"enable_thinking": True})
+        self.assertTrue(act_q_on)
+        eb_q_off, act_q_off = _resolve_thinking_control("qwen3-max", "writer", {"writer_thinking_mode": "disabled"})
+        self.assertEqual(eb_q_off, {"enable_thinking": False})
+        self.assertFalse(act_q_off)
+        # default never injects
+        self.assertEqual(_resolve_thinking_control("deepseek-flash", "architect", {"architect_thinking_mode": "default"}), (None, None))
+        # _is_reasoning_model honors thinking_override
+        self.assertFalse(_is_reasoning_model("deepseek-flash", thinking_override=False))
+        self.assertTrue(_is_reasoning_model("qwen-flash", thinking_override=True))
+
+        # 5. Auto cloud sync configuration detection
+        self.assertFalse(is_object_storage_configured({"obj_provider": "s3", "obj_endpoint": "", "obj_bucket": "b"}))
+        self.assertTrue(
+            is_object_storage_configured(
+                {
+                    "obj_provider": "s3",
+                    "obj_endpoint": "https://oss.example.com",
+                    "obj_bucket": "moshu",
+                    "obj_access_key": "ak",
+                    "obj_secret_key": "sk",
+                }
+            )
+        )
+        self.assertTrue(
+            is_object_storage_configured(
+                {
+                    "obj_provider": "supabase_storage",
+                    "obj_endpoint": "https://xxx.supabase.co",
+                    "obj_bucket": "moshu",
+                    "obj_access_key": "service_key",
+                    "obj_secret_key": "",
+                }
+            )
+        )
+        self.assertFalse(
+            is_object_storage_configured(
+                {
+                    "obj_provider": "supabase_storage",
+                    "obj_endpoint": "https://xxx.supabase.co",
+                    "obj_bucket": "moshu",
+                    "obj_access_key": "",
+                    "obj_secret_key": "only_secret",
+                }
+            )
+        )
+        self.assertTrue(is_auto_cloud_sync_enabled({}))
+        self.assertFalse(is_auto_cloud_sync_enabled({"auto_cloud_sync": "false"}))
+        self.assertTrue(_is_cloud_object_missing_error(RuntimeError("对象存储下载失败 (404): NoSuchKey")))
+        self.assertFalse(_is_cloud_object_missing_error(RuntimeError("对象存储下载失败 (403): AccessDenied")))
+        self.assertFalse(_is_cloud_object_missing_error(TimeoutError("network timed out")))
+
+        # 6. Malformed numeric strings in pricing rules never raise 500
+        dirty_rules = [
+            {
+                "pattern": "dirty-model",
+                "label": "Dirty",
+                "currency": "CNY",
+                "inputPer1M": "bad",
+                "cachedPer1M": "",
+                "outputPer1M": "2.0",
+                "reasoningPer1M": "oops",
+                "contextTiers": [
+                    {
+                        "label": "T1",
+                        "maxPromptTokens": "",
+                        "inputPer1M": "not-a-num",
+                        "cachedPer1M": None,
+                        "outputPer1M": "2.0",
+                    }
+                ],
+            }
+        ]
+        dc, _, _, dm, _ = evaluate_call_cost_rmb(
+            model="dirty-model",
+            prompt_tokens=1000,
+            cached_tokens=0,
+            cache_creation_tokens=0,
+            completion_tokens=1_000_000,
+            reasoning_tokens=0,
+            created_at="2026-12-24T10:00:00",
+            rules=dirty_rules,
+        )
+        self.assertTrue(dm)
+        self.assertAlmostEqual(dc, 2.0, places=4)
+
+        # 7. Settings export/import always includes & restores llm_pricing_rules_json (even when redacted)
+        from app.routers.settings import SettingsImportRequest, export_all_settings, import_all_settings
+
+        exported_plain = export_all_settings(redact_secrets=False)
+        self.assertIn("llm_pricing_rules_json", exported_plain["settings"])
+        self.assertIn("deepseek-flash", exported_plain["settings"]["llm_pricing_rules_json"])
+
+        exported_redacted = export_all_settings(redact_secrets=True)
+        self.assertIn("deepseek-flash", exported_redacted["settings"]["llm_pricing_rules_json"])
+
+        custom_pricing_json = json.dumps(
+            [{"pattern": "imported-demo", "label": "Imported", "currency": "CNY", "inputPer1M": 3.0, "cachedPer1M": 0.3, "outputPer1M": 6.0}],
+            ensure_ascii=False,
+        )
+        import_all_settings(SettingsImportRequest(settings={"llm_pricing_rules_json": custom_pricing_json}))
+        self.assertEqual(load_llm_pricing_rules()[0]["pattern"], "imported-demo")
+        reset_llm_pricing_rules()
+
+    def test_cloud_sync_deletion_tombstones_lifecycle(self):
+        from app.database import db_session
+        from app.routers.projects import (
+            ChapterCreate,
+            ProjectCreate,
+            ProjectUpdate,
+            create_chapter,
+            create_project,
+            delete_chapter,
+            delete_project,
+            update_project,
+        )
+        from app.routers.rag import delete_book
+        from app.services.cloud_sync_service import (
+            apply_core_sync_payload,
+            apply_rag_sync_payload,
+            build_core_sync_payload,
+            build_rag_sync_payload,
+            export_local_full_backup_gz,
+            import_local_full_backup,
+        )
+
+        # 1. Create project A (2 chapters), project B (1 chapter), and a RAG book
+        p_a = create_project(ProjectCreate(title="墓碑测试主书", genre="玄幻", logline="主书梗"))
+        p_b = create_project(ProjectCreate(title="墓碑待删副书", genre="都市", logline="副书梗"))
+        c1 = create_chapter(p_a["id"], ChapterCreate(chapter_num=1, title="第1章 保留", content="保留正文。"))
+        c2 = create_chapter(p_a["id"], ChapterCreate(chapter_num=2, title="第2章 待删", content="待删正文。"))
+        c_b1 = create_chapter(p_b["id"], ChapterCreate(chapter_num=1, title="副书第1章", content="副书旧章正文。"))
+        self.assertIsNotNone(c_b1["id"])
+        with db_session() as conn:
+            rag_id = conn.execute(
+                """
+                INSERT INTO rag_books (title, author, file_name, total_chunks, total_chars, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                ("墓碑待删参考书", "作者", "ref.txt", 1, 10, "2026-12-20T10:00:00"),
+            ).lastrowid
+            conn.execute(
+                "INSERT INTO rag_chunks (book_id, chapter_title, chunk_index, content, tokens, char_count) VALUES (?, ?, ?, ?, ?, ?)",
+                (rag_id, "第1章", 0, "参考书正文内容", "参考书 正文 内容", 7),
+            )
+
+        # Snapshot "old cloud" before deletions (like what remote object storage currently has)
+        old_cloud_core = build_core_sync_payload()
+        old_cloud_rag = build_rag_sync_payload()
+        local_backup_gz = export_local_full_backup_gz()
+
+        # 2. Delete project B (cascades chapter tombstone), chapter 2 of project A, and the RAG book locally
+        delete_project(p_b["id"])
+        delete_chapter(p_a["id"], c2["id"])
+        delete_book(int(rag_id))
+
+        # 3. Pre-pulling old cloud payload MUST NOT resurrect deleted project B, chapter 2, or RAG book
+        core_res = apply_core_sync_payload(old_cloud_core)
+        rag_res = apply_rag_sync_payload(old_cloud_rag)
+        self.assertGreaterEqual(core_res["projects_skipped_count"], 1)
+        self.assertEqual(rag_res["rag_books_count"], 0)
+
+        # 4. Next pushed payload omits deleted items and carries project + cascaded chapter + rag tombstones
+        new_cloud_core = build_core_sync_payload()
+        new_cloud_rag = build_rag_sync_payload()
+        pushed_titles = [e["project"]["title"] for e in new_cloud_core["projects"]]
+        self.assertIn("墓碑测试主书", pushed_titles)
+        self.assertNotIn("墓碑待删副书", pushed_titles)
+        a_entry = next(e for e in new_cloud_core["projects"] if e["project"]["title"] == "墓碑测试主书")
+        self.assertEqual([ch["chapter_num"] for ch in a_entry["chapters"]], [1])
+        self.assertEqual([rb["book"]["title"] for rb in new_cloud_rag["rag_books"]], [])
+        tomb_keys = {(t["entity_type"], t["entity_key"]) for t in new_cloud_core["tombstones"]}
+        self.assertIn(("project", "墓碑待删副书"), tomb_keys)
+        self.assertIn(("chapter", "墓碑待删副书::1"), tomb_keys)
+        self.assertIn(("chapter", "墓碑测试主书::2"), tomb_keys)
+        self.assertIn(("rag_book", "墓碑待删参考书"), tomb_keys)
+
+        # 5. Restoring from local backup MUST automatically clear local tombstones for restored items
+        import_local_full_backup(local_backup_gz)
+        with db_session() as conn:
+            rem_tombs = {
+                (r["entity_type"], r["entity_key"])
+                for r in conn.execute("SELECT entity_type, entity_key FROM sync_tombstones").fetchall()
+            }
+            self.assertNotIn(("project", "墓碑待删副书"), rem_tombs)
+            self.assertNotIn(("chapter", "墓碑待删副书::1"), rem_tombs)
+            self.assertNotIn(("chapter", "墓碑测试主书::2"), rem_tombs)
+            self.assertNotIn(("rag_book", "墓碑待删参考书"), rem_tombs)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM projects WHERE title = ?", ("墓碑待删副书",)).fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM rag_books WHERE title = ?", ("墓碑待删参考书",)).fetchone()[0], 1)
+
+        # Applying newer cloud tombstones from another device deletes restored items cleanly
+        pull_other_core = apply_core_sync_payload(new_cloud_core)
+        pull_other_rag = apply_rag_sync_payload(new_cloud_rag)
+        self.assertGreaterEqual(pull_other_core["tombstones_deleted_count"], 2)
+        self.assertGreaterEqual(pull_other_rag["rag_deleted_count"], 1)
+        with db_session() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM projects WHERE title = ?", ("墓碑待删副书",)).fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM rag_books WHERE title = ?", ("墓碑待删参考书",)).fetchone()[0], 0)
+
+        # 6. Recreating same-named project clears project tombstone, but cascaded chapter tombstone blocks old chapters
+        recreated = create_project(ProjectCreate(title="墓碑待删副书", genre="都市", logline="重生新版"))
+        self.assertIsNotNone(recreated["id"])
+        apply_core_sync_payload(old_cloud_core)
+        with db_session() as conn:
+            recreated_chs = conn.execute(
+                "SELECT chapter_num FROM chapters WHERE project_id = ?",
+                (recreated["id"],),
+            ).fetchall()
+            self.assertEqual(len(recreated_chs), 0)
+        after_recreate = build_core_sync_payload()
+        self.assertIn("墓碑待删副书", [e["project"]["title"] for e in after_recreate["projects"]])
+        self.assertNotIn(
+            ("project", "墓碑待删副书"),
+            {(t["entity_type"], t["entity_key"]) for t in after_recreate["tombstones"]},
+        )
+
+        # 7. Renaming a project writes tombstones for old title & its chapters so old name won't duplicate
+        update_project(p_a["id"], ProjectUpdate(title="墓碑测试主书_改名"))
+        after_rename = build_core_sync_payload()
+        rename_tombs = {(t["entity_type"], t["entity_key"]) for t in after_rename["tombstones"]}
+        self.assertIn(("project", "墓碑测试主书"), rename_tombs)
+        self.assertIn(("chapter", "墓碑测试主书::1"), rename_tombs)
+        self.assertIsNotNone(c1["id"])
+
+

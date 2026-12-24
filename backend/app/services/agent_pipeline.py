@@ -225,7 +225,13 @@ async def _reverify_logic_ooc_patches(
     ]
 
     try:
-        raw = await chat_completion(prompt, temperature=0.2, tier="fast", json_mode=True)
+        raw = await chat_completion(
+            prompt,
+            temperature=0.2,
+            tier="fast",
+            json_mode=True,
+            scene="director.post_patch_verify",
+        )
         if isinstance(raw, Exception):
             raise raw
         rep = _parse_json_obj(raw, {"persisting": []})
@@ -539,9 +545,9 @@ async def run_director_pipeline(
         ]
 
         results = await asyncio.gather(
-            chat_completion(critic_prompt, temperature=0.2, tier="architect", json_mode=True),
-            chat_completion(reader_prompt, temperature=0.3, tier="writer", json_mode=True),
-            chat_completion(voice_prompt, temperature=0.25, tier="fast", json_mode=True),
+            chat_completion(critic_prompt, temperature=0.2, tier="architect", json_mode=True, scene="director.critic_audit", scene_detail=seg_label.strip() or "全章"),
+            chat_completion(reader_prompt, temperature=0.3, tier="writer", json_mode=True, scene="director.reader_audit", scene_detail=seg_label.strip() or "全章"),
+            chat_completion(voice_prompt, temperature=0.25, tier="fast", json_mode=True, scene="director.voice_audit", scene_detail=seg_label.strip() or "全章"),
             return_exceptions=True,
         )
         if all(isinstance(r, Exception) for r in results):
@@ -714,7 +720,12 @@ async def run_director_pipeline(
 {text}""",
                 },
             ]
-            patch_data = await chat_completion_json(patch_prompt, temperature=0.52, tier="writer")
+            patch_data = await chat_completion_json(
+                patch_prompt,
+                temperature=0.52,
+                tier="writer",
+                scene="director.surgical_patch",
+            )
             raw_patches = _ensure_dict_list(patch_data.get("patches") if isinstance(patch_data, dict) else [])
 
             candidate_text, candidate_patches = apply_non_overlapping_surgical_patches(text, raw_patches)

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:archive/archive.dart';
@@ -270,6 +271,7 @@ class LocalDesktopBridgeServer {
     }
     final uri = Uri.parse(base.endsWith('/embeddings') ? base : '$base/embeddings');
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+    final sw = Stopwatch()..start();
     try {
       final hReq = await client.postUrl(uri);
       hReq.headers.contentType = ContentType.json;
@@ -278,18 +280,60 @@ class LocalDesktopBridgeServer {
       final hRes = await hReq.close().timeout(const Duration(seconds: 20));
       final txt = await utf8.decodeStream(hRes);
       if (hRes.statusCode >= 400) {
-        return {'ok': false, 'model': model, 'reply': 'HTTP ${hRes.statusCode}: ${txt.length > 160 ? txt.substring(0, 160) : txt}'};
+        final err = 'HTTP ${hRes.statusCode}: ${txt.length > 160 ? txt.substring(0, 160) : txt}';
+        unawaited(_intelLogs.recordLlmUsage(
+          tier: 'embedding',
+          model: model,
+          callType: 'embedding',
+          latencyMs: sw.elapsedMilliseconds,
+          scene: 'settings.embedding_test',
+          sceneDetail: 'E1向量接口测试',
+          ok: false,
+          errorMsg: err,
+        ));
+        return {'ok': false, 'model': model, 'reply': err};
       }
       final parsed = jsonDecode(txt);
       int dim = 0;
-      if (parsed is Map && parsed['data'] is List && (parsed['data'] as List).isNotEmpty) {
-        final first = (parsed['data'] as List).first;
-        if (first is Map && first['embedding'] is List) {
-          dim = (first['embedding'] as List).length;
+      int pt = 0;
+      int tot = 0;
+      if (parsed is Map) {
+        if (parsed['data'] is List && (parsed['data'] as List).isNotEmpty) {
+          final first = (parsed['data'] as List).first;
+          if (first is Map && first['embedding'] is List) {
+            dim = (first['embedding'] as List).length;
+          }
+        }
+        if (parsed['usage'] is Map) {
+          final u = parsed['usage'] as Map;
+          pt = (u['prompt_tokens'] as num?)?.toInt() ?? 0;
+          tot = (u['total_tokens'] as num?)?.toInt() ?? pt;
         }
       }
+      unawaited(_intelLogs.recordLlmUsage(
+        tier: 'embedding',
+        model: model,
+        callType: 'embedding',
+        latencyMs: sw.elapsedMilliseconds,
+        promptTokens: pt > 0 ? pt : 5,
+        totalTokens: tot > 0 ? tot : (pt > 0 ? pt : 5),
+        usageEstimated: pt <= 0,
+        scene: 'settings.embedding_test',
+        sceneDetail: 'E1向量接口测试',
+        ok: true,
+      ));
       return {'ok': true, 'model': model, 'reply': '向量接口连通成功（维度 $dim）'};
     } catch (e) {
+      unawaited(_intelLogs.recordLlmUsage(
+        tier: 'embedding',
+        model: model,
+        callType: 'embedding',
+        latencyMs: sw.elapsedMilliseconds,
+        scene: 'settings.embedding_test',
+        sceneDetail: 'E1向量接口测试',
+        ok: false,
+        errorMsg: e.toString(),
+      ));
       return {'ok': false, 'model': model, 'reply': e.toString()};
     } finally {
       client.close(force: true);
@@ -312,6 +356,9 @@ class LocalDesktopBridgeServer {
         'fast_llm_base_url': s.fastBaseUrl,
         'fast_llm_api_key': s.fastApiKey,
         'fast_llm_model': s.fastModel,
+        'architect_thinking_mode': s.architectThinkingMode,
+        'writer_thinking_mode': s.writerThinkingMode,
+        'fast_thinking_mode': s.fastThinkingMode,
         'embedding_mode': (await _db.getSettingValue('embedding_mode')) ?? 'local_hybrid',
         'embedding_base_url': (await _db.getSettingValue('embedding_base_url')) ?? 'https://api.openai.com/v1',
         'embedding_api_key': (await _db.getSettingValue('embedding_api_key')) ?? '',
@@ -346,6 +393,9 @@ class LocalDesktopBridgeServer {
         'fast_llm_base_url': updated.fastBaseUrl,
         'fast_llm_api_key': updated.fastApiKey,
         'fast_llm_model': updated.fastModel,
+        'architect_thinking_mode': updated.architectThinkingMode,
+        'writer_thinking_mode': updated.writerThinkingMode,
+        'fast_thinking_mode': updated.fastThinkingMode,
         'embedding_mode': (await _db.getSettingValue('embedding_mode')) ?? 'local_hybrid',
         'embedding_base_url': (await _db.getSettingValue('embedding_base_url')) ?? 'https://api.openai.com/v1',
         'embedding_api_key': (await _db.getSettingValue('embedding_api_key')) ?? '',
@@ -395,22 +445,73 @@ class LocalDesktopBridgeServer {
       return true;
     }
 
+    if (path == '/api/settings/llm-metrics/export' && m == 'GET') {
+      final qp = req.uri.queryParameters;
+      final fmt = (qp['format'] ?? 'csv').trim().toLowerCase();
+      final days = int.tryParse(qp['days'] ?? '');
+      final exp = await _intelLogs.exportLlmUsage(
+        fmt: fmt == 'json' ? 'json' : 'csv',
+        days: days,
+        model: qp['model'] ?? '',
+        scene: qp['scene'] ?? '',
+        category: qp['category'] ?? '',
+        tier: qp['tier'] ?? '',
+        status: qp['status'] ?? '',
+        q: qp['q'] ?? '',
+      );
+      res.statusCode = 200;
+      res.headers.set('Content-Type', exp.contentType);
+      res.headers.set('Content-Disposition', 'attachment; filename="${exp.filename}"');
+      res.add(utf8.encode(exp.content));
+      await res.close();
+      return true;
+    }
+
     if (path == '/api/settings/llm-metrics') {
+      final qp = req.uri.queryParameters;
       if (m == 'GET') {
-        await BridgeHttp.sendJson(res, {
-          'total_calls': 0,
-          'success_calls': 0,
-          'failed_calls': 0,
-          'total_prompt_tokens': 0,
-          'total_completion_tokens': 0,
-          'avg_latency_ms': 0,
-          'by_tier': <dynamic>[],
-          'recent': <dynamic>[],
-        });
+        final limit = int.tryParse(qp['limit'] ?? '100') ?? 100;
+        final offset = int.tryParse(qp['offset'] ?? '0') ?? 0;
+        final days = int.tryParse(qp['days'] ?? '');
+        final summary = await _intelLogs.getLlmMetricsSummary(
+          limit: limit,
+          offset: offset,
+          days: days,
+          startDate: qp['start_date'] ?? '',
+          endDate: qp['end_date'] ?? '',
+          model: qp['model'] ?? '',
+          scene: qp['scene'] ?? '',
+          category: qp['category'] ?? '',
+          tier: qp['tier'] ?? '',
+          status: qp['status'] ?? '',
+          q: qp['q'] ?? '',
+        );
+        await BridgeHttp.sendJson(res, summary);
         return true;
       }
       if (m == 'DELETE') {
-        await BridgeHttp.sendJson(res, {'ok': true, 'deleted': 0});
+        final keepDays = int.tryParse(qp['keep_days'] ?? '');
+        final deleted = await _intelLogs.clearLlmMetrics(keepDays: keepDays);
+        await BridgeHttp.sendJson(res, {'ok': true, 'deleted': deleted});
+        return true;
+      }
+    }
+
+    if (path == '/api/settings/llm-pricing') {
+      if (m == 'GET') {
+        final rules = await _intelLogs.loadLlmPricingRules();
+        await BridgeHttp.sendJson(res, {'rules': rules});
+        return true;
+      }
+      if (m == 'PUT') {
+        final body = await BridgeHttp.readJsonBody(req);
+        final saved = await _intelLogs.saveLlmPricingRules((body['rules'] as List?) ?? const []);
+        await BridgeHttp.sendJson(res, {'ok': true, 'rules': saved});
+        return true;
+      }
+      if (m == 'DELETE') {
+        final restored = await _intelLogs.resetLlmPricingRules();
+        await BridgeHttp.sendJson(res, {'ok': true, 'rules': restored});
         return true;
       }
     }
@@ -426,6 +527,7 @@ class LocalDesktopBridgeServer {
           'obj_region': s.objRegion,
           'obj_access_key': s.objAccessKey,
           'obj_secret_key': s.objSecretKey,
+          'auto_cloud_sync': s.autoCloudSync ? 'true' : 'false',
         });
         return true;
       }
@@ -439,6 +541,10 @@ class LocalDesktopBridgeServer {
         cur.objRegion = (body['obj_region'] ?? cur.objRegion).toString().trim();
         cur.objAccessKey = (body['obj_access_key'] ?? cur.objAccessKey).toString().trim();
         cur.objSecretKey = (body['obj_secret_key'] ?? cur.objSecretKey).toString().trim();
+        if (body.containsKey('auto_cloud_sync')) {
+          final rawA = (body['auto_cloud_sync'] ?? 'true').toString().trim().toLowerCase();
+          cur.autoCloudSync = rawA != 'false' && rawA != '0' && rawA != 'off';
+        }
         if (cur.storageMode == 'local' && cur.objEndpoint.isNotEmpty && cur.objBucket.isNotEmpty) {
           cur.storageMode = 'object_storage';
         }
@@ -451,6 +557,7 @@ class LocalDesktopBridgeServer {
           'obj_region': cur.objRegion,
           'obj_access_key': cur.objAccessKey,
           'obj_secret_key': cur.objSecretKey,
+          'auto_cloud_sync': cur.autoCloudSync ? 'true' : 'false',
         });
         return true;
       }
@@ -534,6 +641,10 @@ class LocalDesktopBridgeServer {
       map['embedding_base_url'] = (await _db.getSettingValue('embedding_base_url')) ?? 'https://api.openai.com/v1';
       map['embedding_api_key'] = (await _db.getSettingValue('embedding_api_key')) ?? '';
       map['embedding_model'] = (await _db.getSettingValue('embedding_model')) ?? 'text-embedding-3-small';
+      final savedPricing = (await _db.getSettingValue('llm_pricing_rules_json'))?.trim() ?? '';
+      map['llm_pricing_rules_json'] = savedPricing.isNotEmpty
+          ? savedPricing
+          : jsonEncode(await _intelLogs.loadLlmPricingRules());
       if (redact) {
         for (final k in map.keys.toList()) {
           final low = k.toLowerCase();
@@ -557,6 +668,11 @@ class LocalDesktopBridgeServer {
         if (norm.containsKey(ek)) {
           await _db.setSettingValue(ek, norm[ek]!);
         }
+      }
+      if (raw.containsKey('llm_pricing_rules_json')) {
+        final rawPricing = raw['llm_pricing_rules_json'];
+        final pricingStr = rawPricing is List ? jsonEncode(rawPricing) : (rawPricing ?? '').toString().trim();
+        await _db.setSettingValue('llm_pricing_rules_json', pricingStr);
       }
       await BridgeHttp.sendJson(res, {'ok': true, 'settings': s.toSettingsMap()});
       return true;

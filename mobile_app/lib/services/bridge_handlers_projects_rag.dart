@@ -66,6 +66,8 @@ class BridgeProjectsRagHandler {
           ],
           tier: 'fast',
           temperature: 0.25,
+          scene: 'rag.chunk_deep_analyze',
+          sceneDetail: ch.chapterTitle,
         );
         final obj = BridgeHttp.extractJsonObject(raw);
         final summary = (obj['summary'] ?? '').toString().trim().isNotEmpty
@@ -237,6 +239,8 @@ class BridgeProjectsRagHandler {
         ],
         tier: 'architect',
         temperature: 0.85,
+        scene: path.endsWith('refine') ? 'project.gacha_refine' : 'project.gacha_generate',
+        sceneDetail: '${genre.isEmpty ? '不限' : genre} ($count张)',
       );
       final obj = BridgeHttp.extractJsonObject(raw);
       final proposals = (obj['proposals'] as List?) ?? [];
@@ -265,7 +269,14 @@ class BridgeProjectsRagHandler {
         for (final turn in (body['messages'] as List?) ?? const [])
           if (turn is Map) {'role': (turn['role'] ?? 'user').toString(), 'content': (turn['content'] ?? '').toString()},
       ];
-      final reply = await _llm.chatCompletion(settings, msgs, tier: 'architect', temperature: 0.75);
+      final reply = await _llm.chatCompletion(
+        settings,
+        msgs,
+        tier: 'architect',
+        temperature: 0.75,
+        scene: 'project.gacha_consultant',
+        sceneDetail: '立项对话',
+      );
       await BridgeHttp.sendJson(res, {'reply': reply});
       return true;
     }
@@ -288,6 +299,8 @@ class BridgeProjectsRagHandler {
         ],
         tier: 'architect',
         temperature: 0.35,
+        scene: 'project.gacha_crystallize',
+        sceneDetail: '对话立项',
       );
       final data = BridgeHttp.extractJsonObject(raw);
       final now = _store.nowIso();
@@ -460,6 +473,8 @@ class BridgeProjectsRagHandler {
           ],
           tier: 'architect',
           temperature: 0.4,
+          scene: 'project.golden_3_diagnostic',
+          sceneDetail: '《${proj.title}》',
         );
         await BridgeHttp.sendJson(res, {
           'metrics': {
@@ -497,6 +512,8 @@ class BridgeProjectsRagHandler {
           ],
           tier: 'architect',
           temperature: 0.75,
+          scene: 'project.generate_packaging',
+          sceneDetail: '《${proj.title}》',
         );
         await BridgeHttp.sendJson(res, {'packaging': result.trim()});
         return true;
@@ -545,8 +562,28 @@ class BridgeProjectsRagHandler {
             ];
           }
 
+          final streamScene = switch (sub) {
+            'extract-style' => 'project.extract_style',
+            'audit-world' => 'project.audit_world',
+            'generate-chapter-outline' => 'project.generate_chapter_outline',
+            'revise-asset' => 'project.revise_asset',
+            _ => switch (saveField) {
+                'world_bible' => 'project.generate_world_bible',
+                'character_matrix' => 'project.generate_characters',
+                'total_outline' => 'project.generate_total_outline',
+                'volume_outlines' => 'project.generate_volume_outlines',
+                _ => 'project.generate_asset',
+              },
+          };
           final buf = StringBuffer();
-          await for (final tok in _llm.streamChatCompletion(settings, msgs, tier: 'architect', temperature: 0.65)) {
+          await for (final tok in _llm.streamChatCompletion(
+            settings,
+            msgs,
+            tier: 'architect',
+            temperature: 0.65,
+            scene: streamScene,
+            sceneDetail: '《${proj.title}》${saveField ?? styleTarget ?? sub}',
+          )) {
             buf.write(tok);
             await BridgeHttp.sendSseEvent(res, {'type': 'token', 'content': tok});
           }
@@ -596,6 +633,8 @@ class BridgeProjectsRagHandler {
           ],
           tier: 'architect',
           temperature: 0.5,
+          scene: 'project.refine_asset',
+          sceneDetail: '《${proj.title}》$field',
         );
         final now = _store.nowIso();
         await BridgeHttp.sendJson(res, {'ok': true, 'field': field, 'content': out, 'updated_at': now});
@@ -636,6 +675,8 @@ class BridgeProjectsRagHandler {
             ],
             tier: 'architect',
             temperature: 0.6,
+            scene: 'project.batch_chapter_outlines',
+            sceneDetail: '第$start章起共$count章',
           );
           final obj = BridgeHttp.extractJsonObject(raw);
           final list = (obj['chapters'] as List?) ?? [];
@@ -725,6 +766,8 @@ class BridgeProjectsRagHandler {
               ],
               tier: 'fast',
               temperature: 0.3,
+              scene: 'project.chapter_summary',
+              sceneDetail: '第${ch.chapterNum}章',
             );
             final updated = ch.copyWith(summary: sum.trim(), updatedAt: _store.nowIso());
             await _db.updateChapter(updated);
@@ -797,6 +840,8 @@ class BridgeProjectsRagHandler {
                 ],
                 tier: 'fast',
                 temperature: 0.35,
+                scene: 'project.split_scenes',
+                sceneDetail: '第${ch.chapterNum}章',
               );
               final items = BridgeHttp.extractJsonArray(raw);
               final now = _store.nowIso();
@@ -888,6 +933,8 @@ class BridgeProjectsRagHandler {
               ],
               tier: 'writer',
               temperature: 0.25,
+              scene: 'project.close_loop_audit',
+              sceneDetail: '第${ch.chapterNum}章',
             );
             final audit = BridgeHttp.extractJsonObject(raw);
             final summaryText = (audit['summary'] ?? '').toString().trim();
@@ -1003,6 +1050,8 @@ class BridgeProjectsRagHandler {
             ],
             tier: 'fast',
             temperature: 0.2,
+            scene: 'project.extract_from_assets',
+            sceneDetail: '《${proj.title}》',
           );
           final parsed = BridgeHttp.extractJsonObject(raw);
           final existing = await db.query('entities', where: 'project_id = ?', whereArgs: [pid]);
@@ -1562,7 +1611,15 @@ class BridgeProjectsRagHandler {
     }
     if (segs.length == 4 && segs[2] == 'formulas' && m == 'DELETE') {
       final db = await _store.readyDb();
-      await db.delete('trope_formulas', where: 'id = ?', whereArgs: [int.tryParse(segs[3]) ?? 0]);
+      final fid = int.tryParse(segs[3]) ?? 0;
+      final existing = await db.query('trope_formulas', columns: ['title'], where: 'id = ?', whereArgs: [fid], limit: 1);
+      await db.delete('trope_formulas', where: 'id = ?', whereArgs: [fid]);
+      if (existing.isNotEmpty) {
+        final fTitle = (existing.first['title'] ?? '').toString().trim();
+        if (fTitle.isNotEmpty) {
+          await _db.recordSyncTombstone('trope_formula', fTitle);
+        }
+      }
       await BridgeHttp.sendJson(res, {'ok': true});
       return true;
     }
@@ -1596,6 +1653,8 @@ class BridgeProjectsRagHandler {
         ],
         tier: 'fast',
         temperature: 0.35,
+        scene: 'rag.extract_formula',
+        sceneDetail: sourceBook,
       );
       final data = BridgeHttp.extractJsonObject(raw);
       final stepsMd = (data['steps_md'] ?? '').toString().trim();
@@ -1617,6 +1676,7 @@ class BridgeProjectsRagHandler {
         'tags_json': jsonEncode(tags),
         'created_at': now,
       });
+      await _db.clearSyncTombstone('trope_formula', fTitle);
       await BridgeHttp.sendJson(res, {
         'id': id,
         'title': fTitle,
@@ -1668,6 +1728,8 @@ class BridgeProjectsRagHandler {
         ],
         tier: 'architect',
         temperature: 0.75,
+        scene: path.endsWith('refine') ? 'rag.fusion_refine' : 'rag.fuse_books',
+        sceneDetail: focus.isNotEmpty ? focus : '多书融合',
       );
       final obj = BridgeHttp.extractJsonObject(raw);
       final proposals = (obj['proposals'] as List?) ?? [];
@@ -1716,6 +1778,8 @@ class BridgeProjectsRagHandler {
           ],
           tier: 'architect',
           temperature: 0.45,
+          scene: 'rag.book_report',
+          sceneDetail: '书库#$bid',
         );
         final rep = BridgeHttp.extractJsonObject(raw);
         await _db.updateBookReport(bid, jsonEncode(rep));
@@ -2098,6 +2162,18 @@ class BridgeProjectsRagHandler {
           );
         }
 
+        final streamWriterScene = switch (path) {
+          '/api/writer/de-ai-rewrite' => 'writer.de_ai_rewrite',
+          '/api/writer/slash-beat' => 'writer.slash_beat',
+          '/api/writer/expand-beat' => 'writer.expand_beat',
+          _ => switch ((body['mode'] ?? 'expand_outline').toString()) {
+              'expand_outline' => 'writer.generate_expand_outline',
+              'continue' => 'writer.generate_continue',
+              'beat_sheet' => 'writer.generate_beat_sheet',
+              'rewrite' => 'writer.generate_rewrite',
+              _ => 'writer.generate',
+            },
+        };
         final buf = StringBuffer();
         await for (final tok in _llm.streamChatCompletion(
           settings,
@@ -2107,6 +2183,8 @@ class BridgeProjectsRagHandler {
           maxTokens: maxTokens,
           frequencyPenalty: frequencyPenalty,
           presencePenalty: presencePenalty,
+          scene: streamWriterScene,
+          sceneDetail: (body['mode'] ?? path.split('/').last).toString(),
         )) {
           buf.write(tok);
           await BridgeHttp.sendSseEvent(res, {'type': 'token', 'content': tok});
@@ -2138,6 +2216,8 @@ class BridgeProjectsRagHandler {
         ],
         tier: 'writer',
         temperature: 0.7,
+        scene: 'writer.inline_action',
+        sceneDetail: act,
       );
       await BridgeHttp.sendJson(res, {'variants': [out.trim()], 'action': act});
       return true;
@@ -2154,6 +2234,7 @@ class BridgeProjectsRagHandler {
         ],
         tier: 'fast',
         temperature: 0.7,
+        scene: 'writer.ghost_complete',
       );
       await BridgeHttp.sendJson(res, {'suggestion': out.trim()});
       return true;
@@ -2183,6 +2264,7 @@ class BridgeProjectsRagHandler {
         ],
         tier: 'architect',
         temperature: 0.45,
+        scene: 'writer.plan_beats',
       );
       final obj = BridgeHttp.extractJsonObject(raw);
       await BridgeHttp.sendJson(res, {
@@ -2234,6 +2316,8 @@ class BridgeProjectsRagHandler {
         ],
         tier: 'writer',
         temperature: 0.82,
+        scene: 'writer.dialogue_theater',
+        sceneDetail: chars.join('、'),
       );
       final clean = ThinkTagStreamFilter.stripAll(raw).trim();
       final rep = WebnovelEngine.runDeAiCheck(clean);
@@ -2295,6 +2379,8 @@ class BridgeProjectsRagHandler {
           ],
           tier: 'writer',
           temperature: temp,
+          scene: 'writer.beat_variants',
+          sceneDetail: label,
         );
         final clean = ThinkTagStreamFilter.stripAll(raw).trim();
         final rep = WebnovelEngine.runDeAiCheck(clean);
@@ -2354,6 +2440,8 @@ class BridgeProjectsRagHandler {
         ],
         tier: 'writer',
         temperature: 0.35,
+        scene: 'director.surgical_patch',
+        sceneDetail: proj != null ? '《${proj.title}》三席审稿' : '三席审稿',
       );
       final parsed = BridgeHttp.extractJsonObject(raw);
       final rawScores = parsed['scores'] is Map ? Map<String, dynamic>.from(parsed['scores'] as Map) : <String, dynamic>{};

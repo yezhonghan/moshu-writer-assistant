@@ -1723,9 +1723,21 @@ async def score_draft_against_market(
 ## 4. 前 3 章最需要立刻补强的一个商业钩子""",
             },
         ]
-        ai_review_md = await chat_completion(prompt, temperature=0.5, tier="architect")
+        ai_review_md = await chat_completion(
+            prompt,
+            temperature=0.5,
+            tier="architect",
+            scene="trends.draft_benchmark",
+            scene_detail=plat,
+        )
         if not ai_review_md or not ai_review_md.strip():
-            ai_review_md = await chat_completion(prompt, temperature=0.5, tier="writer")
+            ai_review_md = await chat_completion(
+                prompt,
+                temperature=0.5,
+                tier="writer",
+                scene="trends.draft_benchmark",
+                scene_detail=plat,
+            )
 
     return {
         "ok": True,
@@ -1841,6 +1853,9 @@ def add_competitor_watch(
                     now,
                 ),
             ).lastrowid
+        from .cloud_sync_service import clear_sync_tombstone
+
+        clear_sync_tombstone(conn, "competitor_watch", book_key)
         row = conn.execute("SELECT * FROM competitor_watchlist WHERE id = ?", (wid,)).fetchone()
     d = dict(row)
     d["history"] = json.loads(d.pop("history_json", "[]") or "[]")
@@ -1848,8 +1863,13 @@ def add_competitor_watch(
 
 
 def remove_competitor_watch(watch_id: int) -> bool:
+    from .cloud_sync_service import record_sync_tombstone
+
     with db_session() as conn:
+        row = conn.execute("SELECT book_key FROM competitor_watchlist WHERE id = ?", (watch_id,)).fetchone()
         cur = conn.execute("DELETE FROM competitor_watchlist WHERE id = ?", (watch_id,))
+        if row and row["book_key"]:
+            record_sync_tombstone(conn, "competitor_watch", str(row["book_key"]))
     return cur.rowcount > 0
 
 
@@ -2164,9 +2184,21 @@ async def fuse_drought_with_top_books(topic_id: str, extra_focus: str = "") -> D
 }}""",
         },
     ]
-    raw = await chat_completion(prompt, temperature=0.65, tier="architect")
+    raw = await chat_completion(
+        prompt,
+        temperature=0.65,
+        tier="architect",
+        scene="trends.drought_fusion",
+        scene_detail=t_title[:60],
+    )
     if not raw or not raw.strip():
-        raw = await chat_completion(prompt, temperature=0.65, tier="writer")
+        raw = await chat_completion(
+            prompt,
+            temperature=0.65,
+            tier="writer",
+            scene="trends.drought_fusion",
+            scene_detail=t_title[:60],
+        )
     parsed = _repair_and_parse_json_obj(raw or "")
     proposals = parsed.get("proposals") if isinstance(parsed, dict) else None
     if not isinstance(proposals, list) or not proposals:
@@ -2357,9 +2389,21 @@ async def generate_daily_briefing(*, use_llm: bool = False, force_refresh: bool 
                 "content": f"以下是系统今日（{today}）自动聚合的市场数据晨报：\n\n{report_md}\n\n请在此基础上追加一段 `## 6. 主编今日策略内参（AI 深度研判）`，给出：\n1. 今天最值得立刻开书试水的 1 个具体题材组合（说明为什么）\n2. 今天绝对要避开的 1 个内卷红海方向\n3. 给正在连载作者的 1 条具体节奏/人设调优建议",
             },
         ]
-        ai_note = await chat_completion(prompt, temperature=0.45, tier="architect")
+        ai_note = await chat_completion(
+            prompt,
+            temperature=0.45,
+            tier="architect",
+            scene="trends.morning_briefing",
+            scene_detail=today,
+        )
         if not ai_note or not ai_note.strip():
-            ai_note = await chat_completion(prompt, temperature=0.45, tier="writer")
+            ai_note = await chat_completion(
+                prompt,
+                temperature=0.45,
+                tier="writer",
+                scene="trends.morning_briefing",
+                scene_detail=today,
+            )
         if ai_note and ai_note.strip():
             report_md = f"{report_md}\n\n---\n\n{ai_note.strip()}"
             mode = "llm_enhanced"
@@ -2469,9 +2513,21 @@ async def generate_pitch_from_drought_topic(topic_id: str) -> Dict[str, Any]:
 ## 5. 黄金三章剧情钩子大纲（第1章开局冲突 / 第2章金手指兑现 / 第3章首轮打脸与大地图钩子）""",
         },
     ]
-    report_md = await chat_completion(prompt, temperature=0.55, tier="architect")
+    report_md = await chat_completion(
+        prompt,
+        temperature=0.55,
+        tier="architect",
+        scene="trends.market_pitch",
+        scene_detail=str(row["title"] or "")[:60],
+    )
     if not report_md or not report_md.strip():
-        report_md = await chat_completion(prompt, temperature=0.55, tier="writer")
+        report_md = await chat_completion(
+            prompt,
+            temperature=0.55,
+            tier="writer",
+            scene="trends.market_pitch",
+            scene_detail=str(row["title"] or "")[:60],
+        )
     if not report_md or not report_md.strip():
         raise ValueError("模型返回立项方案为空，请检查模型设置")
 

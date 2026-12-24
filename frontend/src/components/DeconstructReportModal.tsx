@@ -628,26 +628,26 @@ export function DeconstructReportModal({
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   {inspectedReport.reader_feedback_audit.validated_highlights &&
                     inspectedReport.reader_feedback_audit.validated_highlights.length > 0 && (
-                      <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-3 space-y-2">
+                      <div className="min-w-0 overflow-hidden rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-3 space-y-2">
                         <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-300">
-                          <ThumbsUp className="w-3 h-3" />
+                          <ThumbsUp className="w-3 h-3 shrink-0" />
                           <span>读者实测高光（已自动加权范本库）</span>
                         </div>
                         <div className="space-y-2">
                           {inspectedReport.reader_feedback_audit.validated_highlights.map((hl, i) => (
                             <div
                               key={i}
-                              className="rounded-md border border-emerald-500/20 bg-slate-950/70 px-2.5 py-2 space-y-1 text-slate-300 leading-relaxed"
+                              className="min-w-0 rounded-md border border-emerald-500/20 bg-slate-950/70 px-2.5 py-2 space-y-1.5 text-slate-300 leading-relaxed"
                             >
-                              <div className="flex items-center justify-between gap-2 text-[10px]">
-                                <span className="font-semibold text-emerald-300">
-                                  {hl.chapter_num ? `第 ${hl.chapter_num} 章` : '高光片段'} · {hl.excerpt_hint}
-                                </span>
-                                {hl.heat_signal && (
-                                  <span className="text-slate-400 shrink-0 tabular-nums">{hl.heat_signal}</span>
-                                )}
+                              <div className="text-[11px] font-semibold text-emerald-300 break-words leading-snug">
+                                {hl.chapter_num ? `第 ${hl.chapter_num} 章` : '高光片段'} · {hl.excerpt_hint}
                               </div>
-                              <div className="text-[11px] text-slate-300">{hl.why_it_works}</div>
+                              {hl.heat_signal && (
+                                <div className="text-[10px] text-slate-400 break-words tabular-nums">
+                                  热度证据：{hl.heat_signal}
+                                </div>
+                              )}
+                              <div className="text-[11px] text-slate-300 break-words">{hl.why_it_works}</div>
                             </div>
                           ))}
                         </div>
@@ -656,28 +656,28 @@ export function DeconstructReportModal({
 
                   {inspectedReport.reader_feedback_audit.poison_points &&
                     inspectedReport.reader_feedback_audit.poison_points.length > 0 && (
-                      <div className="rounded-lg border border-rose-500/25 bg-rose-500/5 p-3 space-y-2">
+                      <div className="min-w-0 overflow-hidden rounded-lg border border-rose-500/25 bg-rose-500/5 p-3 space-y-2">
                         <div className="flex items-center gap-1.5 text-[11px] font-semibold text-rose-300">
-                          <AlertTriangle className="w-3 h-3" />
+                          <AlertTriangle className="w-3 h-3 shrink-0" />
                           <span>读者吐槽毒点与避坑清单（绑定对标自动警戒）</span>
                         </div>
                         <div className="space-y-2">
                           {inspectedReport.reader_feedback_audit.poison_points.map((pp, i) => (
                             <div
                               key={i}
-                              className="rounded-md border border-rose-500/20 bg-slate-950/70 px-2.5 py-2 space-y-1 text-slate-300 leading-relaxed"
+                              className="min-w-0 rounded-md border border-rose-500/20 bg-slate-950/70 px-2.5 py-2 space-y-1 text-slate-300 leading-relaxed"
                             >
-                              <div className="text-[11px] font-semibold text-rose-300">
+                              <div className="text-[11px] font-semibold text-rose-300 break-words">
                                 {pp.location ? `[${pp.location}] ` : ''}
                                 {pp.issue}
                               </div>
                               {pp.reader_evidence && (
-                                <div className="text-[10.5px] text-slate-400 italic">
+                                <div className="text-[10.5px] text-slate-400 italic break-words">
                                   读者原话：{pp.reader_evidence}
                                 </div>
                               )}
                               {pp.avoidance_rule && (
-                                <div className="text-[11px] text-amber-300">
+                                <div className="text-[11px] text-amber-300 break-words">
                                   避坑硬规：{pp.avoidance_rule}
                                 </div>
                               )}

@@ -239,6 +239,8 @@ class BridgeTrendsHandler {
         ],
         tier: 'architect',
         temperature: 0.65,
+        scene: 'trends.market_pitch',
+        sceneDetail: '${t['title'] ?? ''}',
       );
       await BridgeHttp.sendJson(res, {
         'ok': true,
@@ -266,6 +268,8 @@ class BridgeTrendsHandler {
         ],
         tier: 'architect',
         temperature: 0.5,
+        scene: 'trends.drought_insight',
+        sceneDetail: 'Top ${topics.length} 书荒话题',
       );
       await BridgeHttp.sendJson(res, {
         'ok': true,
@@ -393,6 +397,8 @@ class BridgeTrendsHandler {
         ],
         tier: 'architect',
         temperature: 0.65,
+        scene: 'trends.drought_fusion',
+        sceneDetail: '${t['title'] ?? ''}',
       );
       final obj = BridgeHttp.extractJsonObject(raw);
       final props = obj['proposals'] is List ? obj['proposals'] as List : [];

@@ -41,6 +41,7 @@ frontend/dist/
 # ===== Flutter / IDE =====
 .dart_tool/
 .idea/
+.review-push/
 *.iml
 .metadata
 .packages

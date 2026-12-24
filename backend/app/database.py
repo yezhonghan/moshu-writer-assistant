@@ -435,10 +435,19 @@ def init_db() -> None:
                 tier TEXT DEFAULT 'writer',
                 model TEXT DEFAULT '',
                 call_type TEXT DEFAULT 'chat',
+                scene TEXT DEFAULT '',
+                scene_label TEXT DEFAULT '',
+                scene_category TEXT DEFAULT '',
+                scene_detail TEXT DEFAULT '',
                 latency_ms INTEGER DEFAULT 0,
                 prompt_tokens INTEGER DEFAULT 0,
                 completion_tokens INTEGER DEFAULT 0,
                 cached_tokens INTEGER DEFAULT 0,
+                cache_creation_tokens INTEGER DEFAULT 0,
+                reasoning_tokens INTEGER DEFAULT 0,
+                total_tokens INTEGER DEFAULT 0,
+                usage_estimated INTEGER DEFAULT 0,
+                raw_usage_json TEXT DEFAULT '',
                 ok INTEGER DEFAULT 1,
                 error_msg TEXT DEFAULT '',
                 created_at TEXT NOT NULL
@@ -577,6 +586,14 @@ def init_db() -> None:
             );
 
             CREATE INDEX IF NOT EXISTS idx_fq_plain_cache_updated ON fanqie_book_plain_cache(updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS sync_tombstones (
+                entity_type TEXT NOT NULL,
+                entity_key TEXT NOT NULL,
+                deleted_at TEXT NOT NULL,
+                PRIMARY KEY (entity_type, entity_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_sync_tombstones_deleted ON sync_tombstones(deleted_at DESC);
             """
         )
 
@@ -627,6 +644,18 @@ def init_db() -> None:
         _ensure_column(conn, "deconstruct_chapters", "chapter_id", "TEXT DEFAULT ''")
         _ensure_column(conn, "deconstruct_exemplars", "reader_heat", "INTEGER DEFAULT 0")
         _ensure_column(conn, "deconstruct_exemplars", "reader_verdict", "TEXT DEFAULT ''")
+
+        _ensure_column(conn, "llm_usage_logs", "scene", "TEXT DEFAULT ''")
+        _ensure_column(conn, "llm_usage_logs", "scene_label", "TEXT DEFAULT ''")
+        _ensure_column(conn, "llm_usage_logs", "scene_category", "TEXT DEFAULT ''")
+        _ensure_column(conn, "llm_usage_logs", "scene_detail", "TEXT DEFAULT ''")
+        _ensure_column(conn, "llm_usage_logs", "cache_creation_tokens", "INTEGER DEFAULT 0")
+        _ensure_column(conn, "llm_usage_logs", "reasoning_tokens", "INTEGER DEFAULT 0")
+        _ensure_column(conn, "llm_usage_logs", "total_tokens", "INTEGER DEFAULT 0")
+        _ensure_column(conn, "llm_usage_logs", "usage_estimated", "INTEGER DEFAULT 0")
+        _ensure_column(conn, "llm_usage_logs", "raw_usage_json", "TEXT DEFAULT ''")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_llm_usage_scene ON llm_usage_logs(scene, created_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage_logs(model, created_at)")
 
         # Ensure multi-column FTS5 table (tokens + meta_tokens)
         fts_cols = {row["name"] for row in conn.execute("PRAGMA table_info(rag_chunks_fts)").fetchall()}

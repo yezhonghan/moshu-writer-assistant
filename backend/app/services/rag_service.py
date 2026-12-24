@@ -545,7 +545,13 @@ async def _ai_deep_analyze_batch(chunks_slice: List[Dict[str, Any]], sem: asynci
             f"{items_text}"
         )
         try:
-            raw = await chat_completion([{"role": "user", "content": prompt}], temperature=0.2, use_fast=True)
+            raw = await chat_completion(
+                [{"role": "user", "content": prompt}],
+                temperature=0.2,
+                use_fast=True,
+                scene="rag.chunk_deep_analyze",
+                scene_detail=f"{len(chunks_slice)}个切片",
+            )
             parsed = _strip_think_and_extract_json(raw, expect_array=True)
             if isinstance(parsed, list):
                 return [x for x in parsed if isinstance(x, dict)]
@@ -894,7 +900,13 @@ async def macro_analyze_book(book_id: int) -> Dict[str, Any]:
         },
     ]
 
-    raw = await chat_completion(prompt, temperature=0.45, tier="architect")
+    raw = await chat_completion(
+        prompt,
+        temperature=0.45,
+        tier="architect",
+        scene="rag.book_report",
+        scene_detail=f"《{book['title']}》",
+    )
     report = _strip_think_and_extract_json(raw, expect_array=False)
     if not isinstance(report, dict):
         raise ValueError("未能解析全书拆书报告 JSON")
@@ -988,7 +1000,11 @@ async def ingest_novel(
     _update_job("embedding", 55, f"已切分 {len(all_chunks)} 个场景切片，正在构建检索索引...")
     embeddings: Optional[np.ndarray] = None
     try:
-        embeddings = await get_api_embeddings([c["content"] for c in all_chunks])
+        embeddings = await get_api_embeddings(
+            [c["content"] for c in all_chunks],
+            scene="rag.embedding_ingest",
+            scene_detail=f"《{title}》({len(all_chunks)}片)",
+        )
     except Exception:
         embeddings = None
 
@@ -1030,6 +1046,10 @@ async def ingest_novel(
                     (title, author, file_name, file_hash, len(all_chunks), total_chars, 1 if auto_tag else 0, now),
                 )
                 book_id = cur.lastrowid
+
+            from .cloud_sync_service import clear_sync_tombstone
+
+            clear_sync_tombstone(conn, "rag_book", title)
 
             fts_rows = []
             for idx, chunk in enumerate(all_chunks):
@@ -1203,7 +1223,14 @@ async def _expand_query_ai(query: str) -> List[str]:
         f"{query[:300]}"
     )
     try:
-        raw = await chat_completion([{"role": "user", "content": prompt}], temperature=0.3, max_tokens=80, use_fast=True)
+        raw = await chat_completion(
+            [{"role": "user", "content": prompt}],
+            temperature=0.3,
+            max_tokens=80,
+            use_fast=True,
+            scene="rag.query_rewrite",
+            scene_detail=query[:60],
+        )
         return [w.strip() for w in re.split(r"[\s,，、]+", raw) if len(w.strip()) > 1 and w.strip() not in ZH_STOPWORDS][:10]
     except Exception:
         return []
@@ -1431,7 +1458,12 @@ async def search_chunks(
     vec_sim_map: Dict[int, float] = {}
     vec_rank_map: Dict[int, int] = {}
     try:
-        emb = await get_api_embeddings([query], use_cache=True)
+        emb = await get_api_embeddings(
+            [query],
+            use_cache=True,
+            scene="rag.embedding_query",
+            scene_detail=query[:60],
+        )
         if emb is not None and len(emb) == 1:
             q_vec = emb[0]
             chunk_ids, cached_book_ids, matrix = await asyncio.to_thread(_VECTOR_CACHE.get_snapshot)

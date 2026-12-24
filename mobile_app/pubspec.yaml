@@ -67,6 +67,7 @@ flutter:
   uses-material-design: true
 
   assets:
+    - assets/engine_rules.json
     - assets/web_dist/
     - assets/web_dist/assets/
 

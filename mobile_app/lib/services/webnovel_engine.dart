@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:math';
+import 'package:flutter/services.dart' show rootBundle;
 import '../models/app_models.dart';
 
 class RawChunk {
@@ -215,58 +216,226 @@ class WebnovelEngine {
     return score;
   }
 
+  static bool _rulesLoaded = false;
+
+  static Map<String, Map<String, double>> _samplingProfiles = {
+    'battle': {'temperature': 0.72, 'frequency_penalty': 0.35, 'presence_penalty': 0.25},
+    'dialogue': {'temperature': 0.82, 'frequency_penalty': 0.30, 'presence_penalty': 0.25},
+    'thrill': {'temperature': 0.78, 'frequency_penalty': 0.32, 'presence_penalty': 0.20},
+    'suspense': {'temperature': 0.68, 'frequency_penalty': 0.28, 'presence_penalty': 0.20},
+    'daily': {'temperature': 0.80, 'frequency_penalty': 0.25, 'presence_penalty': 0.18},
+    'scene': {'temperature': 0.76, 'frequency_penalty': 0.35, 'presence_penalty': 0.25},
+    'global': {'temperature': 0.76, 'frequency_penalty': 0.28, 'presence_penalty': 0.20},
+  };
+
+  static List<String> _genreTrackOrder = [
+    'suspense_mystery',
+    'history_intrigue',
+    'character_romance',
+    'urban_brainhole',
+    'upgrade_thrill',
+  ];
+
+  static Map<String, Map<String, dynamic>> _genreTracks = {
+    'suspense_mystery': {
+      'label': '悬疑诡异',
+      'keywords': ['悬疑', '诡异', '怪谈', '民俗', '克苏鲁', '无限流', '灵异', '推理', '惊悚', '规则'],
+      'craft_rule': '【题材看点：悬疑诡异】以感官异常细节、信息严格留白与逻辑推演制造压迫感；禁止爽文式嘴炮说教与廉价“全场震惊”，危险须通过环境异变与规则代价体现。',
+    },
+    'history_intrigue': {
+      'label': '历史权谋',
+      'keywords': ['历史', '架空', '权谋', '朝堂', '谍战', '争霸', '种田', '官场', '三国', '大明', '大唐'],
+      'craft_rule': '【题材看点：历史权谋】严守时代器物、制度与称谓考据，杜绝现代网络热梗；冲突立足派系利益算计与台词潜台词，用蝴蝶效应与局势博弈推进，反派须智商在线。',
+    },
+    'urban_brainhole': {
+      'label': '都市脑洞',
+      'keywords': ['都市', '脑洞', '职场', '商战', '文娱', '神豪', '黑科技', '年代', '日常', '鉴宝'],
+      'craft_rule': '【题材看点：都市脑洞】扎根现代生活烟火气与真实物价/职场细节；核心看点在于“反常金手指如何改变人与人的利益、地位和情感关系”，节奏轻快可带克制生活吐槽。',
+    },
+    'character_romance': {
+      'label': '情感群像',
+      'keywords': ['言情', '甜宠', '轻小说', '宫斗', '宅斗', '治愈', '女频', '恋爱', '现言', '古言'],
+      'craft_rule': '【题材看点：情感群像】重人物关系推拉、情绪克制留白与各自独立弧光；用微动作、视线落点与生活细节承载心动或暗涌，严禁生硬套用粗暴打脸模板。',
+    },
+    'upgrade_thrill': {
+      'label': '升级爽文',
+      'keywords': ['玄幻', '仙侠', '高武', '修真', '武道', '系统', '战神', '末世', '科幻', '奇幻', '同人'],
+      'craft_rule': '【题材看点：升级爽文】围绕“信息差落差 + 资源/实力实质兑现”推进；配角与反派须有真实利益动机，忌无脑挑衅；爽点落在实际收获与对方态度被迫转向。',
+    },
+  };
+
+  static String _softeningAdverbPattern = r'微微|缓缓|不由得|不禁|顿时|仿佛|赫然|极其';
+
+  static List<(RegExp, String)> _blacklistPatterns = [
+    (RegExp(r'指节发白'), '高频AI词冠军：建议改为具体握持力度/青筋/器物反馈'),
+    (RegExp(r'不是.{1,15}而是'), '高频AI句式亚军：建议拆成干脆短句或直接陈述'),
+    (RegExp(r'并非.{1,15}而是'), '高频AI句式：建议拆成直接动作或判断'),
+    (RegExp(r'他顿了顿|她顿了顿'), '高频AI词季军：建议改为具体动作（端茶/抬眼/停步）'),
+    (RegExp(r'眼中闪过一丝|眸中闪过一丝'), '套壳神态：建议写具体视线移动或微表情'),
+    (RegExp(r'嘴角微微上扬|嘴角微扬|勾起一抹冷笑'), '套壳神态：建议改为人物专属笑法或动作'),
+    (RegExp(r'空气仿佛凝固|气氛瞬间压抑'), '万能环境模板：建议改为声音消失/风声/器物细节'),
+    (RegExp(r'倒吸一口凉气|全场哗然'), '工具人反应模板：建议写具体配角的动作与台词'),
+    (RegExp(r'就在这时|下一刻|与此同时|话音刚落|殊不知'), '过渡副词成瘾：建议用声音打断或物件变化转场'),
+    (RegExp(r'微微|缓缓|不由得|不禁|顿时|仿佛|赫然|极其'), '软化副词过量：检查是否可删去直接写动词'),
+    (RegExp(r'眼神微眯|双眼微眯|声音低沉|语气平静|毫无波澜'), '面瘫套壳描写：建议用具体手部动作、停顿或环境声替代'),
+    (RegExp(r'心中掀起惊涛骇浪|脑海轰然一震|如遭雷击'), '廉价震惊模板：建议写具体呼吸停滞/手抖/器物掉落'),
+    (RegExp(r'缓缓吐出一口浊气|深吸一口气|深吸了一口气'), '高频过渡废话：直接切入下一个动作或台词'),
+    (RegExp(r'脸色铁青|面色阴沉如水|瞳孔骤缩'), '陈旧反应词：建议替换为下颌绷紧/脚步后撤/指尖敲桌等具体反应'),
+    (RegExp(r'像一把钝刀|如同实质|仿佛某种无形的|像在看一个死人|空气中弥漫着'), '新型AI比喻模板：删去抽象比喻，直接写具体动作或感官声响'),
+    (RegExp(r'没有[^。！？\n]{1,6}。没有[^。！？\n]{1,6}。只有'), '伪深沉三连短句排比：合并为自然流畅的动作或对话句'),
+    (RegExp(r'一丝不易察觉|某种难以名状|一种诡异的默契'), '抽象修饰起手式：直接写具体的视线、手势或停顿'),
+  ];
+
+  static List<(RegExp, String)> _psychPatterns = [
+    (RegExp(r'心中暗想|心里暗道|心中暗道|内心暗自|暗自思忖'), '心理直述过重：改为动作、停顿或具体反应'),
+    (RegExp(r'感到一阵.{1,8}(愤怒|绝望|恐惧|寒意|窒息|屈辱|震惊|不安)'), '抽象情绪播报：把情绪转化为呼吸/肌肉/器物反馈'),
+    (RegExp(r'内心(无比|极其|十分)(激动|震撼|愤怒|冰冷|复杂|平静)'), '抽象情绪标签：删去情绪词直接写动作细节'),
+    (RegExp(r'情绪复杂|思绪万千|百感交集|五味杂陈'), '空洞心理套话：改为具体视线落点或下意识动作'),
+    (RegExp(r'心中涌起一股|心底泛起一丝|一股难以言喻'), '高频AI心理起手式：改为生理反应或环境反衬'),
+  ];
+
+  static List<RegExp> _endingCliches = [
+    RegExp(r'这只是开始'),
+    RegExp(r'全新的篇章'),
+    RegExp(r'命运的齿轮'),
+    RegExp(r'他知道.{0,15}才刚刚开始'),
+    RegExp(r'或许这就是'),
+    RegExp(r'那一刻.{0,8}突然明白'),
+  ];
+
+  static Set<String> _overusedStopPhrases = {
+    '没有', '不是', '已经', '一个', '自己', '这个', '那个', '什么', '怎么', '他们',
+    '我们', '可以', '因为', '所以', '但是', '不过', '只是', '看着', '说道', '这时候',
+    '不知道', '忍不住', '一下子', '这一刻', '一瞬间', '看起来', '好像是', '并没有',
+  };
+
+  /// Load Single Source of Truth (`assets/engine_rules.json` synced from `shared/engine_rules.json`).
+  static Future<void> ensureRulesLoaded() async {
+    if (_rulesLoaded) return;
+    try {
+      final raw = await rootBundle.loadString('assets/engine_rules.json');
+      loadRulesFromJsonString(raw);
+      _rulesLoaded = true;
+    } catch (_) {
+      // Fall back safely to compiled defaults in headless tests or missing asset bundles.
+    }
+  }
+
+  /// Apply shared engine rules JSON string (also callable directly from unit tests).
+  static bool loadRulesFromJsonString(String rawJson) {
+    try {
+      final decoded = jsonDecode(rawJson);
+      if (decoded is! Map) return false;
+      final order = decoded['genre_track_order'];
+      if (order is List && order.isNotEmpty) {
+        _genreTrackOrder = order.map((e) => e.toString()).where((s) => s.isNotEmpty).toList();
+      }
+      final gTracks = decoded['genre_tracks'];
+      if (gTracks is Map && gTracks.isNotEmpty) {
+        final next = <String, Map<String, dynamic>>{..._genreTracks};
+        for (final entry in gTracks.entries) {
+          final k = entry.key.toString();
+          final v = entry.value;
+          if (v is Map && (v['label'] ?? '').toString().isNotEmpty && (v['craft_rule'] ?? '').toString().isNotEmpty) {
+            final kws = v['keywords'] is List ? (v['keywords'] as List).map((e) => e.toString()).toList() : <String>[];
+            next[k] = {
+              'label': v['label'].toString(),
+              'keywords': kws,
+              'craft_rule': v['craft_rule'].toString(),
+            };
+          }
+        }
+        _genreTracks = next;
+      }
+      final sp = decoded['scene_sampling_profiles'];
+      if (sp is Map && sp.isNotEmpty) {
+        final nextSp = <String, Map<String, double>>{..._samplingProfiles};
+        for (final entry in sp.entries) {
+          final v = entry.value;
+          if (v is Map) {
+            nextSp[entry.key.toString().toLowerCase()] = {
+              'temperature': (v['temperature'] as num?)?.toDouble() ?? 0.76,
+              'frequency_penalty': (v['frequency_penalty'] as num?)?.toDouble() ?? 0.28,
+              'presence_penalty': (v['presence_penalty'] as num?)?.toDouble() ?? 0.20,
+            };
+          }
+        }
+        _samplingProfiles = nextSp;
+      }
+      final deAi = decoded['de_ai'];
+      if (deAi is Map) {
+        final soft = (deAi['softening_adverb_pattern'] ?? '').toString().trim();
+        if (soft.isNotEmpty) _softeningAdverbPattern = soft;
+        final bl = deAi['blacklist_patterns'];
+        if (bl is List && bl.isNotEmpty) {
+          final compiled = <(RegExp, String)>[];
+          for (final item in bl) {
+            if (item is List && item.length >= 2) {
+              try {
+                compiled.add((RegExp(item[0].toString()), item[1].toString()));
+              } catch (_) {}
+            }
+          }
+          if (compiled.isNotEmpty) _blacklistPatterns = compiled;
+        }
+        final pt = deAi['psych_tell_patterns'];
+        if (pt is List && pt.isNotEmpty) {
+          final compiled = <(RegExp, String)>[];
+          for (final item in pt) {
+            if (item is List && item.length >= 2) {
+              try {
+                compiled.add((RegExp(item[0].toString()), item[1].toString()));
+              } catch (_) {}
+            }
+          }
+          if (compiled.isNotEmpty) _psychPatterns = compiled;
+        }
+        final ec = deAi['ending_cliches'];
+        if (ec is List && ec.isNotEmpty) {
+          final compiled = <RegExp>[];
+          for (final item in ec) {
+            final s = item.toString().trim();
+            if (s.isNotEmpty) {
+              try {
+                compiled.add(RegExp(s));
+              } catch (_) {}
+            }
+          }
+          if (compiled.isNotEmpty) _endingCliches = compiled;
+        }
+        final stops = deAi['overused_stop_phrases'];
+        if (stops is List && stops.isNotEmpty) {
+          _overusedStopPhrases = stops.map((e) => e.toString().trim()).where((s) => s.isNotEmpty).toSet();
+        }
+      }
+      final ex = decoded['positive_craft_examples'];
+      if (ex is List && ex.isNotEmpty) {
+        final pairs = <(String, String)>[];
+        for (final item in ex) {
+          if (item is List && item.length >= 2) {
+            pairs.add((item[0].toString(), item[1].toString()));
+          }
+        }
+        if (pairs.isNotEmpty) _positiveCraftExamples = pairs;
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static Map<String, double> getSceneSamplingParams(String sceneType) {
-    const presets = <String, Map<String, double>>{
-      'battle': {'temperature': 0.72, 'frequency_penalty': 0.35, 'presence_penalty': 0.25},
-      'dialogue': {'temperature': 0.82, 'frequency_penalty': 0.30, 'presence_penalty': 0.25},
-      'thrill': {'temperature': 0.78, 'frequency_penalty': 0.32, 'presence_penalty': 0.20},
-      'suspense': {'temperature': 0.68, 'frequency_penalty': 0.28, 'presence_penalty': 0.20},
-      'daily': {'temperature': 0.80, 'frequency_penalty': 0.25, 'presence_penalty': 0.18},
-      'scene': {'temperature': 0.76, 'frequency_penalty': 0.35, 'presence_penalty': 0.25},
-      'global': {'temperature': 0.76, 'frequency_penalty': 0.28, 'presence_penalty': 0.20},
-    };
-    return Map<String, double>.from(presets[sceneType.trim().toLowerCase()] ?? presets['global']!);
+    return Map<String, double>.from(_samplingProfiles[sceneType.trim().toLowerCase()] ?? _samplingProfiles['global']!);
   }
 
   static DeAiReport runDeAiCheck(String text) {
-    final blacklistPatterns = <(RegExp, String)>[
-      (RegExp(r'指节发白'), '高频AI词冠军：建议改为具体握持力度/青筋/器物反馈'),
-      (RegExp(r'不是.{1,15}而是'), '高频AI句式亚军：建议拆成干脆短句或直接陈述'),
-      (RegExp(r'并非.{1,15}而是'), '高频AI句式：建议拆成直接动作或判断'),
-      (RegExp(r'他顿了顿|她顿了顿'), '高频AI词季军：建议改为具体动作（端茶/抬眼/停步）'),
-      (RegExp(r'眼中闪过一丝|眸中闪过一丝'), '套壳神态：建议写具体视线移动或微表情'),
-      (RegExp(r'嘴角微微上扬|嘴角微扬|勾起一抹冷笑'), '套壳神态：建议改为人物专属笑法或动作'),
-      (RegExp(r'空气仿佛凝固|气氛瞬间压抑'), '万能环境模板：建议改为声音消失/风声/器物细节'),
-      (RegExp(r'倒吸一口凉气|全场哗然'), '工具人反应模板：建议写具体配角的动作与台词'),
-      (RegExp(r'就在这时|下一刻|与此同时|话音刚落|殊不知'), '过渡副词成瘾：建议用声音打断或物件变化转场'),
-      (RegExp(r'微微|缓缓|不由得|不禁|顿时|仿佛|赫然|极其'), '软化副词过量：检查是否可删去直接写动词'),
-      (RegExp(r'眼神微眯|双眼微眯|声音低沉|语气平静|毫无波澜'), '面瘫套壳描写：建议用具体手部动作、停顿或环境声替代'),
-      (RegExp(r'心中掀起惊涛骇浪|脑海轰然一震|如遭雷击'), '廉价震惊模板：建议写具体呼吸停滞/手抖/器物掉落'),
-      (RegExp(r'缓缓吐出一口浊气|深吸一口气|深吸了一口气'), '高频过渡废话：直接切入下一个动作或台词'),
-      (RegExp(r'脸色铁青|面色阴沉如水|瞳孔骤缩'), '陈旧反应词：建议替换为下颌绷紧/脚步后撤/指尖敲桌等具体反应'),
-      (RegExp(r'像一把钝刀|如同实质|仿佛某种无形的|像在看一个死人|空气中弥漫着'), '新型AI比喻模板：删去抽象比喻，直接写具体动作或感官声响'),
-      (RegExp(r'没有[^。！？\n]{1,6}。没有[^。！？\n]{1,6}。只有'), '伪深沉三连短句排比：合并为自然流畅的动作或对话句'),
-      (RegExp(r'一丝不易察觉|某种难以名状|一种诡异的默契'), '抽象修饰起手式：直接写具体的视线、手势或停顿'),
-    ];
-    final psychPatterns = <(RegExp, String)>[
-      (RegExp(r'心中暗想|心里暗道|心中暗道|内心暗自|暗自思忖'), '心理直述过重：改为动作、停顿或具体反应'),
-      (RegExp(r'感到一阵.{1,8}(愤怒|绝望|恐惧|寒意|窒息|屈辱|震惊|不安)'), '抽象情绪播报：把情绪转化为呼吸/肌肉/器物反馈'),
-      (RegExp(r'内心(无比|极其|十分)(激动|震撼|愤怒|冰冷|复杂|平静)'), '抽象情绪标签：删去情绪词直接写动作细节'),
-      (RegExp(r'情绪复杂|思绪万千|百感交集|五味杂陈'), '空洞心理套话：改为具体视线落点或下意识动作'),
-      (RegExp(r'心中涌起一股|心底泛起一丝|一股难以言喻'), '高频AI心理起手式：改为生理反应或环境反衬'),
-    ];
-    final endingCliches = [
-      RegExp(r'这只是开始'),
-      RegExp(r'全新的篇章'),
-      RegExp(r'命运的齿轮'),
-      RegExp(r'他知道.{0,15}才刚刚开始'),
-      RegExp(r'或许这就是'),
-      RegExp(r'那一刻.{0,8}突然明白'),
-    ];
+    final blacklistPatterns = _blacklistPatterns;
+    final psychPatterns = _psychPatterns;
+    final endingCliches = _endingCliches;
 
     final cleanChars = countCleanChars(text);
     final dialogueQuoteReg = RegExp(r'[“「][^”」]*[”」]');
-    final softeningReg = RegExp(r'微微|缓缓|不由得|不禁|顿时|仿佛|赫然|极其');
+    final softeningReg = RegExp(_softeningAdverbPattern);
     final lines = text.split('\n');
     final hits = <DeAiHit>[];
     final softeningMatches = <(int, String)>[];
@@ -739,7 +908,7 @@ class WebnovelEngine {
     return chosen.map((e) => e.body).join('\n\n');
   }
 
-  static const List<(String, String)> _positiveCraftExamples = [
+  static List<(String, String)> _positiveCraftExamples = [
     (
       '劣质套壳（禁止）：“他眼神微眯，指节发白，心中掀起惊涛骇浪，空气仿佛凝固了。就在这时，他嘴角微微上扬，不是愤怒，而是冷笑。”',
       '白金质感（效仿）：“杯沿磕在案几上，茶水晃出半指宽的湿痕。他把茶碗推远两寸，视线从对方腰间玉牌移到那张发红的脸上：‘价钱不对。’”',
@@ -756,38 +925,23 @@ class WebnovelEngine {
 
   static Map<String, String> resolveGenreTrack(String genre) {
     final g = genre.trim().toLowerCase();
-    if (RegExp(r'悬疑|诡异|怪谈|民俗|克苏鲁|无限流|灵异|推理|惊悚|规则').hasMatch(g)) {
-      return const {
-        'key': 'suspense_mystery',
-        'label': '悬疑诡异',
-        'craft_rule': '【题材看点：悬疑诡异】以感官异常细节、信息严格留白与逻辑推演制造压迫感；禁止爽文式嘴炮说教与廉价“全场震惊”，危险须通过环境异变与规则代价体现。',
-      };
+    for (final key in _genreTrackOrder) {
+      final spec = _genreTracks[key];
+      if (spec == null) continue;
+      final kws = (spec['keywords'] as List?)?.map((e) => e.toString().toLowerCase()).toList() ?? const <String>[];
+      if (kws.any((kw) => kw.isNotEmpty && g.contains(kw))) {
+        return {
+          'key': key,
+          'label': (spec['label'] ?? '').toString(),
+          'craft_rule': (spec['craft_rule'] ?? '').toString(),
+        };
+      }
     }
-    if (RegExp(r'历史|架空|权谋|朝堂|谍战|争霸|种田|官场|三国|大明|大唐').hasMatch(g)) {
-      return const {
-        'key': 'history_intrigue',
-        'label': '历史权谋',
-        'craft_rule': '【题材看点：历史权谋】严守时代器物、制度与称谓考据，杜绝现代网络热梗；冲突立足派系利益算计与台词潜台词，用蝴蝶效应与局势博弈推进，反派须智商在线。',
-      };
-    }
-    if (RegExp(r'言情|甜宠|轻小说|宫斗|宅斗|治愈|女频|恋爱|现言|古言').hasMatch(g)) {
-      return const {
-        'key': 'character_romance',
-        'label': '情感群像',
-        'craft_rule': '【题材看点：情感群像】重人物关系推拉、情绪克制留白与各自独立弧光；用微动作、视线落点与生活细节承载心动或暗涌，严禁生硬套用粗暴打脸模板。',
-      };
-    }
-    if (RegExp(r'都市|脑洞|职场|商战|文娱|神豪|黑科技|年代|日常|鉴宝').hasMatch(g)) {
-      return const {
-        'key': 'urban_brainhole',
-        'label': '都市脑洞',
-        'craft_rule': '【题材看点：都市脑洞】扎根现代生活烟火气与真实物价/职场细节；核心看点在于“反常金手指如何改变人与人的利益、地位和情感关系”，节奏轻快可带克制生活吐槽。',
-      };
-    }
-    return const {
+    final fallback = _genreTracks['upgrade_thrill']!;
+    return {
       'key': 'upgrade_thrill',
-      'label': '升级爽文',
-      'craft_rule': '【题材看点：升级爽文】围绕“信息差落差 + 资源/实力实质兑现”推进；配角与反派须有真实利益动机，忌无脑挑衅；爽点落在实际收获与对方态度被迫转向。',
+      'label': (fallback['label'] ?? '升级爽文').toString(),
+      'craft_rule': (fallback['craft_rule'] ?? '').toString(),
     };
   }
 
@@ -959,11 +1113,7 @@ class WebnovelEngine {
 
   static List<String> extractOverusedPhrasesLocal(String text, {int minCount = 3, int maxItems = 8}) {
     if (text.length < 120) return const [];
-    const stopPhrases = <String>{
-      '没有', '不是', '已经', '一个', '自己', '这个', '那个', '什么', '怎么', '他们',
-      '我们', '可以', '因为', '所以', '但是', '不过', '只是', '看着', '说道', '这时候',
-      '不知道', '忍不住', '一下子', '这一刻', '一瞬间', '看起来', '好像是', '并没有',
-    };
+    final stopPhrases = _overusedStopPhrases;
     final counts = <String, int>{};
     for (final m in RegExp(r'[\u4e00-\u9fff]{3,}').allMatches(text)) {
       final run = m.group(0)!;

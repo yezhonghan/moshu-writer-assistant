@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('../frontend/dist', 'frontend_dist'), ('../init_pg.sql', '.'), ('app_icon.ico', '.')]
+datas = [('../frontend/dist', 'frontend_dist'), ('../init_pg.sql', '.'), ('../shared/engine_rules.json', 'shared'), ('app_icon.ico', '.')]
 binaries = []
 hiddenimports = []
 tmp_ret = collect_all('jieba')

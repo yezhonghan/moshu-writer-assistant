@@ -11,6 +11,7 @@ import 'rank_crawler_mobile_service.dart';
 
 part 'mobile_intel_drought_part.dart';
 part 'mobile_intel_market_part.dart';
+part 'mobile_intel_usage_part.dart';
 /// Unified Android offline service providing full parity with Desktop/Web backend for:
 /// 1. System diagnostic logs (ERROR / PARSE / SLOW / WARNING, secret redaction, unread badge, md/json/log export)
 /// 2. Fanqie App 14 official rank boards (direct JSON API, zero WebView overhead)
@@ -28,6 +29,7 @@ class MobileIntelLogService {
   Database? _ensuredDb;
   Future<Database>? _readyFuture;
   static const int _maxDbLogRows = 2000;
+  int _usageWriteCounter = 0;
 
   static const String fqApiHost = 'https://' 'api5-normal-sinfonlinea.' 'fqnovel.com';
   static const String fqAppRankApiUrl = '$fqApiHost/reading/bookapi/bookmall/cell/change/v1';
@@ -350,13 +352,53 @@ class MobileIntelLogService {
           updated_at TEXT NOT NULL
         )
       ''');
+      batch.execute('''
+        CREATE TABLE IF NOT EXISTS llm_usage_logs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          tier TEXT DEFAULT 'writer',
+          model TEXT DEFAULT '',
+          call_type TEXT DEFAULT 'chat',
+          scene TEXT DEFAULT '',
+          scene_label TEXT DEFAULT '',
+          scene_category TEXT DEFAULT '',
+          scene_detail TEXT DEFAULT '',
+          latency_ms INTEGER DEFAULT 0,
+          prompt_tokens INTEGER DEFAULT 0,
+          completion_tokens INTEGER DEFAULT 0,
+          cached_tokens INTEGER DEFAULT 0,
+          cache_creation_tokens INTEGER DEFAULT 0,
+          reasoning_tokens INTEGER DEFAULT 0,
+          total_tokens INTEGER DEFAULT 0,
+          usage_estimated INTEGER DEFAULT 0,
+          raw_usage_json TEXT DEFAULT '',
+          ok INTEGER DEFAULT 1,
+          error_msg TEXT DEFAULT '',
+          created_at TEXT NOT NULL
+        )
+      ''');
+      batch.execute(
+        'CREATE INDEX IF NOT EXISTS idx_llm_usage_created ON llm_usage_logs(created_at DESC)',
+      );
+      batch.execute(
+        'CREATE INDEX IF NOT EXISTS idx_llm_usage_scene ON llm_usage_logs(scene, created_at)',
+      );
+      batch.execute(
+        'CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage_logs(model, created_at)',
+      );
       await batch.commit(noResult: true);
-      // Safe schema migration for existing installs missing `extra_metrics_json`
+      // Safe schema migration for existing installs missing `extra_metrics_json` / `raw_usage_json`
       try {
         final cols = await database.rawQuery('PRAGMA table_info(fanqie_drought_topics)');
         final hasExtra = cols.any((r) => (r['name'] ?? '').toString() == 'extra_metrics_json');
         if (!hasExtra) {
           await database.execute("ALTER TABLE fanqie_drought_topics ADD COLUMN extra_metrics_json TEXT DEFAULT '{}'");
+        }
+      } catch (_) {}
+      try {
+        final uCols = await database.rawQuery('PRAGMA table_info(llm_usage_logs)');
+        final hasRawU = uCols.any((r) => (r['name'] ?? '').toString() == 'raw_usage_json');
+        if (!hasRawU) {
+          await database.execute("ALTER TABLE llm_usage_logs ADD COLUMN raw_usage_json TEXT DEFAULT ''");
         }
       } catch (_) {}
       _ensuredDb = database;
@@ -894,45 +936,458 @@ class MobileIntelLogService {
     return RankCrawlerMobileService.decodeFanqiePua(clean, context: 'rank').trim();
   }
 
+  static const Map<String, List<String>> _newBookAggCategories = {
+    '1': ['262', '257', '1', '7', '8', '37', '259', '452'],
+    '0': ['3', '5', '37', '36', '452', '8'],
+  };
+
+  Future<(int statusCode, String body, List<Map<String, dynamic>> items)> _fetchSingleFanqieAppRankPage(
+    http.Client client,
+    String url, {
+    required String algoType,
+    required int topN,
+  }) async {
+    final uri = Uri.parse(url);
+    final resp = await client.get(
+      uri,
+      headers: const {
+        'User-Agent': 'Mozilla/5.0',
+        'Accept': 'application/json, text/plain, */*',
+      },
+    ).timeout(const Duration(seconds: 12));
+    if (resp.statusCode != 200) {
+      return (resp.statusCode, '', <Map<String, dynamic>>[]);
+    }
+    final bodyStr = utf8.decode(resp.bodyBytes, allowMalformed: true);
+    final parsed = parseFanqieAppRankJson(bodyStr, algoType: algoType, topN: algoType == '205' ? 50 : topN);
+    return (resp.statusCode, bodyStr, parsed);
+  }
+
   Future<List<Map<String, dynamic>>> fetchFanqieAppRank(String url, {int topN = 30}) async {
     final uri = Uri.parse(url);
     final algoType = uri.queryParameters['algo_type'] ?? '101';
+    final categoryId = uri.queryParameters['category_id'] ?? '0';
+    final cellGender = uri.queryParameters['cell_gender'] ?? '1';
     final isAuthorRank = algoType == '205';
+    final effTopN = isAuthorRank ? 50 : topN.clamp(1, 50);
     final client = http.Client();
     try {
-      final resp = await client.get(
-        uri,
-        headers: const {
-          'User-Agent': 'Mozilla/5.0',
-          'Accept': 'application/json, text/plain, */*',
-        },
-      ).timeout(const Duration(seconds: 12));
-      if (resp.statusCode != 200) {
+      final (statusCode, bodyStr, parsed) = await _fetchSingleFanqieAppRankPage(
+        client,
+        url,
+        algoType: algoType,
+        topN: effTopN,
+      );
+      if (statusCode != 200) {
         await recordLog(
-          '番茄APP榜单接口返回 HTTP ${resp.statusCode}',
+          '番茄APP榜单接口返回 HTTP $statusCode',
           level: 'ERROR',
           category: 'crawler',
           source: 'MobileIntelLogService.fetchFanqieAppRank',
-          context: {'url': url, 'status_code': resp.statusCode},
+          context: {'url': url, 'status_code': statusCode},
         );
-        throw Exception('番茄APP榜单请求失败（HTTP ${resp.statusCode}）');
+        throw Exception('番茄APP榜单请求失败（HTTP $statusCode）');
       }
-      final bodyStr = utf8.decode(resp.bodyBytes, allowMalformed: true);
-      final parsed = parseFanqieAppRankJson(bodyStr, algoType: algoType, topN: isAuthorRank ? 50 : topN);
-      if (parsed.isEmpty) {
-        await recordLog(
-          '番茄APP榜单解析出 0 条作品（algo_type=$algoType）',
-          level: 'PARSE',
-          category: 'parse_error',
-          source: 'MobileIntelLogService.fetchFanqieAppRank',
-          detail: bodyStr.length > 2000 ? bodyStr.substring(0, 2000) : bodyStr,
-          context: {'url': url},
+      if (parsed.isNotEmpty) return parsed;
+
+      // Fanqie App 新书榜 (algo_type=108) is a sub_algo_type board: category_id=0 returns empty cell_data
+      // + static_configs DSL templates, while specific category_ids return live new-book rankings.
+      if (algoType == '108' && (categoryId.isEmpty || categoryId == '0')) {
+        final subCats = _newBookAggCategories[cellGender] ?? _newBookAggCategories['1']!;
+        final subLists = await Future.wait(
+          subCats.map((cid) async {
+            try {
+              final subUrl = buildFanqieAppRankUrl(
+                algoType: '108',
+                categoryId: cid,
+                cellGender: cellGender,
+                limit: 15,
+              );
+              final res = await _fetchSingleFanqieAppRankPage(client, subUrl, algoType: '108', topN: 15);
+              return res.$3;
+            } catch (_) {
+              return <Map<String, dynamic>>[];
+            }
+          }),
         );
+        final nonEmpty = subLists.where((l) => l.isNotEmpty).toList();
+        if (nonEmpty.isNotEmpty) {
+          final merged = <Map<String, dynamic>>[];
+          final seen = <String>{};
+          final maxDepth = nonEmpty.map((l) => l.length).reduce((a, b) => a > b ? a : b);
+          for (int slot = 0; slot < maxDepth && merged.length < effTopN; slot++) {
+            final slotItems = <(int, Map<String, dynamic>)>[];
+            for (final lst in nonEmpty) {
+              if (slot >= lst.length) continue;
+              final it = lst[slot];
+              final key = (it['book_id'] ?? '').toString().isNotEmpty
+                  ? (it['book_id'] ?? '').toString()
+                  : 'title:${it['title'] ?? ''}';
+              if (seen.contains(key)) continue;
+              int readN = 0;
+              try {
+                final det = jsonDecode((it['detail_json'] ?? '{}').toString());
+                if (det is Map) readN = (det['read_num'] as num?)?.toInt() ?? 0;
+              } catch (_) {}
+              slotItems.add((readN, it));
+            }
+            slotItems.sort((a, b) => b.$1.compareTo(a.$1));
+            for (final (_, it) in slotItems) {
+              final key = (it['book_id'] ?? '').toString().isNotEmpty
+                  ? (it['book_id'] ?? '').toString()
+                  : 'title:${it['title'] ?? ''}';
+              if (!seen.add(key)) continue;
+              final copy = Map<String, dynamic>.from(it);
+              copy['rank_num'] = merged.length + 1;
+              merged.add(copy);
+              if (merged.length >= effTopN) break;
+            }
+          }
+          if (merged.isNotEmpty) return merged;
+        }
       }
+
+      final schemaHint = _summarizeFanqiePayloadSchema(bodyStr);
+      await recordLog(
+        '番茄APP榜单解析出 0 条作品（algo_type=$algoType）· $schemaHint',
+        level: 'PARSE',
+        category: 'parse_error',
+        source: 'MobileIntelLogService.fetchFanqieAppRank',
+        detail: bodyStr.length > 2000 ? bodyStr.substring(0, 2000) : bodyStr,
+        context: {'url': url, 'schema': schemaHint},
+      );
       return parsed;
     } finally {
       client.close();
     }
+  }
+
+  static const List<String> _appRankListKeys = [
+    'cell_data',
+    'cell_book_data',
+    'book_data',
+    'book_list',
+    'books',
+    'card_list',
+    'cards',
+    'items',
+    'sub_cell_data',
+    'sub_cells',
+    'cell_list',
+    'rank_list',
+    'tab_data',
+    'tabs',
+    'group_list',
+    'modules',
+    'data_list',
+    'list',
+  ];
+
+  static const Set<String> _bookSignalKeys = {
+    'book_id',
+    'bookId',
+    'author',
+    'author_name',
+    'authorName',
+    'word_number',
+    'word_count',
+    'wordNumber',
+    'book_abstract_v2',
+    'abstract',
+    'read_count',
+    'readCount',
+    'thumb_url',
+    'thumb_uri',
+    'thumbUri',
+    'creation_status',
+    'creationStatus',
+    'rank_score',
+    'sub_info',
+    'score',
+    'serial_count',
+    'last_chapter_title',
+  };
+
+  static const Set<String> _skipRecursiveKeys = {
+    'cell_url',
+    'url',
+    'schema',
+    'schema_url',
+    'jump_url',
+    'share_url',
+    'open_url',
+    'web_url',
+    'h5_url',
+    'icon',
+    'icon_url',
+    'filter_list',
+    'category_list',
+    'gender_list',
+    'static_configs',
+    'rank_with_category_data',
+    'sub_info_list',
+    'style',
+    'biz_config_ctx_info',
+    'rootElement',
+    'ConfigValue',
+    'reportMapper',
+    'paramsMapper',
+    'schemaParamMapper',
+    'extraParamsMapper',
+    'displayEvent',
+    'tapEvent',
+    'longPressEvent',
+    'componentConfig',
+    'labelConfig',
+    'layoutConfig',
+    'imageConfig',
+  };
+
+  static bool _isTemplatePlaceholder(Object? raw) {
+    if (raw is! String) return true;
+    final s = raw.trim();
+    if (s.isEmpty) return true;
+    if (s.startsWith('{') || s.startsWith('[') || s.startsWith('#') || s.startsWith(r'$')) return true;
+    if (s.contains("'key':") || s.contains('"key":') || s.contains('#book_name') || s.contains('#book_id')) return true;
+    return false;
+  }
+
+  static String _scalarStr(Object? raw) {
+    if (raw is String) return raw;
+    if (raw is num) return raw.toString();
+    return '';
+  }
+
+  static dynamic _tryDecodeNestedJson(Object? raw) {
+    if (raw is! String) return null;
+    final s = raw.trim();
+    if (s.length < 2 || (s[0] != '{' && s[0] != '[')) return null;
+    try {
+      return jsonDecode(s);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static String _summarizeFanqiePayloadSchema(String rawJson) {
+    try {
+      final payload = jsonDecode(rawJson);
+      if (payload is! Map) return 'root=${payload.runtimeType}';
+      final parts = <String>['root_keys=${payload.keys.take(10).toList()}'];
+      final data = payload['data'];
+      if (data is Map) {
+        parts.add('data_keys=${data.keys.take(12).toList()}');
+        final cv = data['cell_view'];
+        if (cv is Map) {
+          parts.add('show_type=${cv['show_type']}');
+          parts.add('cell_view_keys=${cv.keys.take(15).toList()}');
+          final listLens = <String, int>{};
+          for (final e in cv.entries) {
+            if (e.value is List) {
+              final l = e.value as List;
+              listLens['${e.key}'] = l.length;
+              if (l.isNotEmpty && l.first is Map) {
+                final firstM = l.first as Map;
+                parts.add('${e.key}[0]_keys=${firstM.keys.take(12).toList()}');
+              }
+            }
+          }
+          if (listLens.isNotEmpty) parts.add('cv_lists=$listLens');
+        }
+      }
+      return parts.join(' | ');
+    } catch (_) {
+      return 'JSON解析失败';
+    }
+  }
+
+  static List<(Map, Map)> _collectEntryBookPairs(Map entry, {int depth = 0}) {
+    final out = <(Map, Map)>[];
+    if (depth > 4) return out;
+    for (final bk in const ['book_data', 'cell_book_data', 'book_list', 'books']) {
+      dynamic rawB = entry[bk];
+      if (rawB is String) rawB = _tryDecodeNestedJson(rawB);
+      if (rawB is List) {
+        for (final el in rawB) {
+          dynamic cur = el;
+          if (cur is String) cur = _tryDecodeNestedJson(cur);
+          if (cur is Map) {
+            final inner = cur['book_info'] ?? cur['book'] ?? cur;
+            if (inner is Map) out.add((inner, entry));
+          }
+        }
+      } else if (rawB is Map) {
+        final inner = rawB['book_info'] ?? rawB['book'] ?? rawB;
+        if (inner is Map) out.add((inner, entry));
+      }
+    }
+    if (out.isNotEmpty) return out;
+    for (final sk in const ['book_info', 'book', 'item_data']) {
+      dynamic rawS = entry[sk];
+      if (rawS is String) rawS = _tryDecodeNestedJson(rawS);
+      if (rawS is Map &&
+          (rawS['book_name'] != null || rawS['bookName'] != null || rawS['book_id'] != null || rawS['bookId'] != null)) {
+        out.add((rawS, entry));
+      }
+    }
+    if (out.isNotEmpty) return out;
+    for (final nk in const ['cell_data', 'sub_cell_data', 'sub_cells', 'cell_list', 'card_list', 'cards', 'items', 'rank_list', 'tab_data', 'modules', 'list']) {
+      dynamic rawN = entry[nk];
+      if (rawN is String) rawN = _tryDecodeNestedJson(rawN);
+      if (rawN is List) {
+        for (final sub in rawN) {
+          dynamic cur = sub;
+          if (cur is String) cur = _tryDecodeNestedJson(cur);
+          if (cur is Map) out.addAll(_collectEntryBookPairs(cur, depth: depth + 1));
+        }
+      } else if (rawN is Map) {
+        out.addAll(_collectEntryBookPairs(rawN, depth: depth + 1));
+      }
+    }
+    if (out.isNotEmpty) return out;
+    if (entry['book_name'] != null || entry['bookName'] != null || entry['title'] != null) {
+      out.add((entry, entry));
+    }
+    return out;
+  }
+
+  static Map<String, dynamic>? _normalizeSingleAppRankBook(
+    Map book,
+    Map entry, {
+    required bool isAuthor,
+    required Set<String> seen,
+    required int rankNum,
+  }) {
+    final rawBid = book['book_id'] ?? book['bookId'];
+    var bid = _scalarStr(rawBid).trim();
+    if (bid.toLowerCase() == 'none' || (bid.isNotEmpty && _isTemplatePlaceholder(bid))) bid = '';
+    final rawTitle = book['book_name'] ?? book['bookName'] ?? book['title'];
+    if (rawTitle is! String || _isTemplatePlaceholder(rawTitle)) return null;
+    final title = _stripInlineTags(rawTitle);
+    if (title.isEmpty || _isTemplatePlaceholder(title)) return null;
+    if (!isAuthor && bid.isNotEmpty && !RegExp(r'^[A-Za-z0-9_\-]{3,32}$').hasMatch(bid)) {
+      bid = '';
+    }
+    final dkey = bid.isNotEmpty ? bid : 'author:$title';
+    if (!seen.add(dkey)) return null;
+
+    var author = _stripInlineTags(_scalarStr(book['author'] ?? book['author_name'] ?? book['authorName']));
+    if (author.isNotEmpty && _isTemplatePlaceholder(author)) author = '';
+    var category = _stripInlineTags(_scalarStr(book['category'] ?? book['category_name'] ?? book['categoryName']));
+    if (category.isNotEmpty && _isTemplatePlaceholder(category)) category = '';
+    final synopsis = _stripInlineTags(_scalarStr(book['book_abstract_v2'] ?? book['abstract'] ?? book['desc']));
+    var cover = _scalarStr(book['thumb_url'] ?? book['thumb_uri'] ?? book['thumbUri'] ?? book['avatar_url'] ?? book['cover_url']).trim();
+    if (cover.startsWith('//')) cover = 'https:$cover';
+    if (!cover.startsWith('http')) cover = '';
+
+    final cs = (book['creation_status'] ?? book['creationStatus'] ?? '').toString();
+    final statusLbl = cs == '1' ? '连载' : ((cs == '0' || cs == '2') ? '完结' : '');
+    final statusFull = statusLbl == '连载' ? '连载中' : (statusLbl == '完结' ? '已完结' : '');
+    final rankScore = _stripInlineTags(book['rank_score'] ?? entry['rank_score'] ?? '');
+    final subInfo = _stripInlineTags(book['sub_info'] ?? book['read_cnt_text'] ?? entry['sub_info'] ?? '');
+    final scoreRaw = _stripInlineTags(book['score'] ?? '');
+    final scoreNum = double.tryParse(scoreRaw) ?? 0.0;
+    final rawWordVal = book['word_number'] ?? book['word_count'] ?? book['wordNumber'];
+    final wordNum = _parseCnMetricInt(rawWordVal);
+    final wordStr = _fmtCnNum(rawWordVal, suffix: '字');
+    final readRaw = (book['read_count'] ?? book['readCount'] ?? '').toString().trim();
+    var readNum = _parseCnMetricInt(readRaw);
+    if (readNum <= 0 && subInfo.contains('在读')) {
+      readNum = _parseCnMetricInt(subInfo);
+    }
+    if (readNum <= 0 && (rankScore.contains('在读') || rankScore.contains('人气'))) {
+      readNum = _parseCnMetricInt(rankScore);
+    }
+    final readStr = _fmtCnNum(book['read_count'] ?? book['readCount'], suffix: '人在读');
+    final serialCount = _parseCnMetricInt(book['serial_count'] ?? book['chapter_number'] ?? 0);
+    final avgChapterWords = (wordNum > 0 && serialCount > 0) ? (wordNum / serialCount).round() : 0;
+    final bookshelfNum = _parseCnMetricInt(book['add_bookshelf_count'] ?? book['shelf_count'] ?? book['collect_count'] ?? 0);
+    var updateTs = _parseCnMetricInt(book['last_chapter_update_time'] ?? book['update_time'] ?? 0);
+    if (updateTs > 1000000000000) updateTs = updateTs ~/ 1000;
+    var createTs = _parseCnMetricInt(book['create_time'] ?? book['first_online_time'] ?? 0);
+    if (createTs > 1000000000000) createTs = createTs ~/ 1000;
+    final role = _stripInlineTags(book['role'] ?? '');
+    final lastCh = _stripInlineTags(book['last_chapter_title'] ?? '');
+
+    final tagsList = <String>[];
+    void addTag(Object? rawT) {
+      final t = _stripInlineTags(rawT);
+      if (t.isEmpty || t.length > 16 || tagsList.contains(t) || tagsList.length >= 8) return;
+      tagsList.add(t);
+    }
+
+    if (category.isNotEmpty) addTag(category);
+    if (statusFull.isNotEmpty) addTag(statusFull);
+    if (scoreRaw.isNotEmpty && scoreRaw != '0' && scoreRaw != '0.0') addTag('$scoreRaw分');
+    for (final tk in const ['tags', 'tag_list', 'category_v2', 'pure_category_tags']) {
+      final rawT = book[tk];
+      if (rawT is String && rawT.trim().isNotEmpty) {
+        final st = rawT.trim();
+        if (st.startsWith('[')) {
+          try {
+            final arr = jsonDecode(st);
+            if (arr is List) {
+              for (final el in arr) {
+                addTag(el is Map ? (el['Name'] ?? el['name'] ?? el['tag_name'] ?? '') : el);
+              }
+              continue;
+            }
+          } catch (_) {}
+        }
+        for (final seg in st.split(RegExp(r'[,，·|/、\s]+'))) {
+          addTag(seg);
+        }
+      } else if (rawT is List) {
+        for (final el in rawT) {
+          addTag(el is Map ? (el['Name'] ?? el['name'] ?? el['tag_name'] ?? '') : el);
+        }
+      }
+    }
+
+    final detailObj = {
+      'tags': tagsList,
+      'word_count': wordStr,
+      'word_num': wordNum,
+      'status': statusFull,
+      'score': scoreRaw,
+      'score_num': scoreNum,
+      'read_count': readRaw,
+      'read_num': readNum,
+      'bookshelf_num': bookshelfNum,
+      'serial_count': serialCount,
+      'avg_chapter_words': avgChapterWords,
+      'update_ts': updateTs,
+      'create_ts': createTs,
+      'latest_chapter': lastCh.length > 100 ? lastCh.substring(0, 100) : lastCh,
+      'role': role.length > 40 ? role.substring(0, 40) : role,
+      'rank_score': rankScore,
+      'sub_info': subInfo,
+      'author': isAuthor ? title : author,
+      'cover_url': cover,
+      'is_author_rank': isAuthor || bid.isEmpty,
+      'detail_enriched': synopsis.isNotEmpty || isAuthor,
+    };
+
+    final statsParts = <String>[
+      if (category.isNotEmpty && !isAuthor) category,
+      if (statusLbl.isNotEmpty && !isAuthor) statusLbl,
+      if (rankScore.isNotEmpty) rankScore else if (subInfo.isNotEmpty) subInfo else if (readStr.isNotEmpty) readStr,
+      if (scoreRaw.isNotEmpty && scoreRaw != '0' && scoreRaw != '0.0') '$scoreRaw分',
+      if (wordStr.isNotEmpty) wordStr,
+    ];
+
+    return {
+      'rank_num': rankNum,
+      'title': title.length > 60 ? title.substring(0, 60) : title,
+      'author': author.length > 40 ? author.substring(0, 40) : author,
+      'category': category.length > 30 ? category.substring(0, 30) : category,
+      'synopsis': synopsis.length > 1500 ? synopsis.substring(0, 1500) : synopsis,
+      'book_id': bid,
+      'book_url': bid.isNotEmpty ? '$fqWebBase/page/$bid' : '',
+      'cover_url': cover,
+      'stats_text': statsParts.join(' · '),
+      'detail_json': jsonEncode(detailObj),
+    };
   }
 
   static List<Map<String, dynamic>> parseFanqieAppRankJson(
@@ -950,144 +1405,98 @@ class MobileIntelLogService {
     if (payload is! Map) return [];
     final data = payload['data'];
     if (data is! Map) return [];
-    final cellView = data['cell_view'] is Map ? data['cell_view'] as Map : data;
-    final cellData = cellView['cell_data'];
-    if (cellData is! List) return [];
 
     final isAuthor = algoType == '205';
     final cap = topN.clamp(1, 50);
     final items = <Map<String, dynamic>>[];
     final seen = <String>{};
 
-    for (final entry in cellData) {
+    // Priority 1: Structured containers (`cell_view` or `data`)
+    final cellView = data['cell_view'] is Map ? data['cell_view'] as Map : data;
+    final containers = <Map>[cellView, if (!identical(cellView, data)) data];
+
+    for (final container in containers) {
       if (items.length >= cap) break;
-      if (entry is! Map) continue;
-      final bookList = entry['book_data'];
-      final book = (bookList is List && bookList.isNotEmpty && bookList.first is Map)
-          ? bookList.first as Map
-          : entry;
-      var bid = (book['book_id'] ?? '').toString().trim();
-      if (bid.toLowerCase() == 'none') bid = '';
-      final title = _stripInlineTags(book['book_name'] ?? book['title'] ?? '');
-      if (title.isEmpty) continue;
-      final dkey = bid.isNotEmpty ? bid : 'author:$title';
-      if (!seen.add(dkey)) continue;
-
-      final author = _stripInlineTags(book['author'] ?? '');
-      final category = _stripInlineTags(book['category'] ?? '');
-      final synopsis = _stripInlineTags(book['book_abstract_v2'] ?? book['abstract'] ?? book['desc'] ?? '');
-      var cover = (book['thumb_url'] ?? book['thumb_uri'] ?? book['avatar_url'] ?? '').toString().trim();
-      if (cover.startsWith('//')) cover = 'https:$cover';
-      if (!cover.startsWith('http')) cover = '';
-
-      final cs = (book['creation_status'] ?? '').toString();
-      final statusLbl = cs == '1' ? '连载' : ((cs == '0' || cs == '2') ? '完结' : '');
-      final statusFull = statusLbl == '连载' ? '连载中' : (statusLbl == '完结' ? '已完结' : '');
-      final rankScore = _stripInlineTags(book['rank_score'] ?? entry['rank_score'] ?? '');
-      final subInfo = _stripInlineTags(book['sub_info'] ?? book['read_cnt_text'] ?? entry['sub_info'] ?? '');
-      final scoreRaw = _stripInlineTags(book['score'] ?? '');
-      final scoreNum = double.tryParse(scoreRaw) ?? 0.0;
-      final rawWordVal = book['word_number'] ?? book['word_count'];
-      final wordNum = _parseCnMetricInt(rawWordVal);
-      final wordStr = _fmtCnNum(rawWordVal, suffix: '字');
-      final readRaw = (book['read_count'] ?? '').toString().trim();
-      var readNum = _parseCnMetricInt(readRaw);
-      if (readNum <= 0 && subInfo.contains('在读')) {
-        readNum = _parseCnMetricInt(subInfo);
-      }
-      if (readNum <= 0 && (rankScore.contains('在读') || rankScore.contains('人气'))) {
-        readNum = _parseCnMetricInt(rankScore);
-      }
-      final readStr = _fmtCnNum(book['read_count'], suffix: '人在读');
-      final serialCount = _parseCnMetricInt(book['serial_count'] ?? book['chapter_number'] ?? 0);
-      final avgChapterWords = (wordNum > 0 && serialCount > 0) ? (wordNum / serialCount).round() : 0;
-      final bookshelfNum = _parseCnMetricInt(book['add_bookshelf_count'] ?? book['shelf_count'] ?? book['collect_count'] ?? 0);
-      var updateTs = _parseCnMetricInt(book['last_chapter_update_time'] ?? book['update_time'] ?? 0);
-      if (updateTs > 1000000000000) updateTs = updateTs ~/ 1000;
-      var createTs = _parseCnMetricInt(book['create_time'] ?? book['first_online_time'] ?? 0);
-      if (createTs > 1000000000000) createTs = createTs ~/ 1000;
-      final role = _stripInlineTags(book['role'] ?? '');
-      final lastCh = _stripInlineTags(book['last_chapter_title'] ?? '');
-
-      final tagsList = <String>[];
-      void addTag(Object? rawT) {
-        final t = _stripInlineTags(rawT);
-        if (t.isEmpty || t.length > 16 || tagsList.contains(t) || tagsList.length >= 8) return;
-        tagsList.add(t);
-      }
-
-      if (category.isNotEmpty) addTag(category);
-      if (statusFull.isNotEmpty) addTag(statusFull);
-      if (scoreRaw.isNotEmpty && scoreRaw != '0' && scoreRaw != '0.0') addTag('$scoreRaw分');
-      for (final tk in const ['tags', 'tag_list', 'category_v2', 'pure_category_tags']) {
-        final rawT = book[tk];
-        if (rawT is String && rawT.trim().isNotEmpty) {
-          final st = rawT.trim();
-          if (st.startsWith('[')) {
-            try {
-              final arr = jsonDecode(st);
-              if (arr is List) {
-                for (final el in arr) {
-                  addTag(el is Map ? (el['Name'] ?? el['name'] ?? el['tag_name'] ?? '') : el);
-                }
-                continue;
-              }
-            } catch (_) {}
+      for (final listKey in _appRankListKeys) {
+        dynamic rawList = container[listKey];
+        if (rawList is String) rawList = _tryDecodeNestedJson(rawList);
+        if (rawList is! List || rawList.isEmpty) continue;
+        for (final entry in rawList) {
+          if (items.length >= cap) break;
+          dynamic cur = entry;
+          if (cur is String) cur = _tryDecodeNestedJson(cur);
+          if (cur is! Map) continue;
+          for (final (book, parent) in _collectEntryBookPairs(cur)) {
+            if (items.length >= cap) break;
+            final norm = _normalizeSingleAppRankBook(
+              book,
+              parent,
+              isAuthor: isAuthor,
+              seen: seen,
+              rankNum: items.length + 1,
+            );
+            if (norm != null) items.add(norm);
           }
-          for (final seg in st.split(RegExp(r'[,，·|/、\s]+'))) {
-            addTag(seg);
-          }
-        } else if (rawT is List) {
-          for (final el in rawT) {
-            addTag(el is Map ? (el['Name'] ?? el['name'] ?? el['tag_name'] ?? '') : el);
-          }
+        }
+        if (items.isNotEmpty) return items;
+      }
+    }
+
+    // Priority 2: Bounded DFS fallback for unfamiliar Fanqie cell layouts (e.g. show_type=511 新书榜)
+    final stack = <(dynamic, Map)>[(data, const {})];
+    int visited = 0;
+    while (stack.isNotEmpty && visited < 15000 && items.length < cap) {
+      final (cur, parent) = stack.removeLast();
+      visited++;
+      if (cur is String) {
+        final nested = _tryDecodeNestedJson(cur);
+        if (nested != null) stack.add((nested, parent));
+        continue;
+      }
+      if (cur is List) {
+        for (int i = cur.length - 1; i >= 0; i--) {
+          final el = cur[i];
+          if (el is Map || el is List || el is String) stack.add((el, parent));
+        }
+        continue;
+      }
+      if (cur is! Map) continue;
+
+      final rawName = cur['book_name'] ?? cur['bookName'];
+      final hasName = rawName is String && !_isTemplatePlaceholder(rawName);
+      final hasSignal = _bookSignalKeys.any((k) {
+        if (!cur.containsKey(k)) return false;
+        final v = cur[k];
+        if (v is num) return true;
+        if (v is String) return !_isTemplatePlaceholder(v);
+        return false;
+      });
+      if (hasName && hasSignal) {
+        final norm = _normalizeSingleAppRankBook(
+          cur,
+          parent,
+          isAuthor: isAuthor,
+          seen: seen,
+          rankNum: items.length + 1,
+        );
+        if (norm != null) {
+          items.add(norm);
+          continue;
         }
       }
 
-      final detailObj = {
-        'tags': tagsList,
-        'word_count': wordStr,
-        'word_num': wordNum,
-        'status': statusFull,
-        'score': scoreRaw,
-        'score_num': scoreNum,
-        'read_count': readRaw,
-        'read_num': readNum,
-        'bookshelf_num': bookshelfNum,
-        'serial_count': serialCount,
-        'avg_chapter_words': avgChapterWords,
-        'update_ts': updateTs,
-        'create_ts': createTs,
-        'latest_chapter': lastCh.length > 100 ? lastCh.substring(0, 100) : lastCh,
-        'role': role.length > 40 ? role.substring(0, 40) : role,
-        'rank_score': rankScore,
-        'sub_info': subInfo,
-        'author': isAuthor ? title : author,
-        'cover_url': cover,
-        'is_author_rank': isAuthor || bid.isEmpty,
-        'detail_enriched': synopsis.isNotEmpty || isAuthor,
-      };
-
-      final statsParts = <String>[
-        if (category.isNotEmpty && !isAuthor) category,
-        if (statusLbl.isNotEmpty && !isAuthor) statusLbl,
-        if (rankScore.isNotEmpty) rankScore else if (subInfo.isNotEmpty) subInfo else if (readStr.isNotEmpty) readStr,
-        if (scoreRaw.isNotEmpty && scoreRaw != '0' && scoreRaw != '0.0') '$scoreRaw分',
-        if (wordStr.isNotEmpty) wordStr,
-      ];
-
-      items.add({
-        'rank_num': items.length + 1,
-        'title': title.length > 60 ? title.substring(0, 60) : title,
-        'author': author.length > 40 ? author.substring(0, 40) : author,
-        'category': category.length > 30 ? category.substring(0, 30) : category,
-        'synopsis': synopsis.length > 1500 ? synopsis.substring(0, 1500) : synopsis,
-        'book_id': bid,
-        'book_url': bid.isNotEmpty ? '$fqWebBase/page/$bid' : '',
-        'cover_url': cover,
-        'stats_text': statsParts.join(' · '),
-        'detail_json': jsonEncode(detailObj),
-      });
+      final entries = cur.entries.toList();
+      for (int i = entries.length - 1; i >= 0; i--) {
+        final e = entries[i];
+        if (_skipRecursiveKeys.contains(e.key.toString())) continue;
+        final v = e.value;
+        if (v is Map || v is List) {
+          stack.add((v, cur));
+        } else if (v is String && v.length >= 2) {
+          final t = v.trimLeft();
+          if (t.startsWith('{') || t.startsWith('[')) stack.add((v, cur));
+        }
+      }
     }
     return items;
   }

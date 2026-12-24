@@ -20,8 +20,12 @@ class AppSettings {
   String fastBaseUrl;
   String fastApiKey;
   String fastModel;
+  String architectThinkingMode; // 'auto' | 'enabled' | 'disabled' | 'default'
+  String writerThinkingMode;
+  String fastThinkingMode;
   String storageDirPath;
   bool autoSyncMarkdown;
+  bool autoCloudSync;
   bool complianceEnabled;
   bool reviewsInAiEnabled;
   String storageMode; // 'local' | 'remote_backend' | 'supabase'
@@ -44,8 +48,12 @@ class AppSettings {
     this.fastBaseUrl = '',
     this.fastApiKey = '',
     this.fastModel = '',
+    this.architectThinkingMode = 'auto',
+    this.writerThinkingMode = 'auto',
+    this.fastThinkingMode = 'auto',
     this.storageDirPath = '',
     this.autoSyncMarkdown = true,
+    this.autoCloudSync = true,
     this.complianceEnabled = true,
     this.reviewsInAiEnabled = true,
     this.storageMode = 'local',
@@ -69,8 +77,12 @@ class AppSettings {
         'fast_llm_base_url': fastBaseUrl,
         'fast_llm_api_key': fastApiKey,
         'fast_llm_model': fastModel,
+        'architect_thinking_mode': architectThinkingMode,
+        'writer_thinking_mode': writerThinkingMode,
+        'fast_thinking_mode': fastThinkingMode,
         'storage_dir_path': storageDirPath,
         'auto_sync_markdown': autoSyncMarkdown ? '1' : '0',
+        'auto_cloud_sync': autoCloudSync ? 'true' : 'false',
         'compliance_enabled': complianceEnabled ? 'true' : 'false',
         'reviews_in_ai_enabled': reviewsInAiEnabled ? 'true' : 'false',
         'storage_mode': storageMode,
@@ -94,8 +106,12 @@ class AppSettings {
         fastBaseUrl: (m['fast_llm_base_url'] ?? '').trim(),
         fastApiKey: (m['fast_llm_api_key'] ?? '').trim(),
         fastModel: (m['fast_llm_model'] ?? '').trim(),
+        architectThinkingMode: _normThinkingMode(m['architect_thinking_mode']),
+        writerThinkingMode: _normThinkingMode(m['writer_thinking_mode']),
+        fastThinkingMode: _normThinkingMode(m['fast_thinking_mode']),
         storageDirPath: (m['storage_dir_path'] ?? '').trim(),
         autoSyncMarkdown: _parseBoolSetting(m['auto_sync_markdown'], defaultValue: true),
+        autoCloudSync: _parseBoolSetting(m['auto_cloud_sync'], defaultValue: true),
         complianceEnabled: _parseBoolSetting(m['compliance_enabled'], defaultValue: true),
         reviewsInAiEnabled: _parseBoolSetting(m['reviews_in_ai_enabled'], defaultValue: true),
         storageMode: normalizeStorageMode(m['storage_mode'] ?? 'local'),
@@ -108,6 +124,12 @@ class AppSettings {
         objAccessKey: (m['obj_access_key'] ?? '').trim(),
         objSecretKey: (m['obj_secret_key'] ?? '').trim(),
       );
+
+  static String _normThinkingMode(String? raw) {
+    final s = (raw ?? 'auto').trim().toLowerCase();
+    if (s == 'enabled' || s == 'disabled' || s == 'default' || s == 'auto') return s;
+    return 'auto';
+  }
 
   static String normalizeStorageMode(String raw) {
     final s = raw.trim().toLowerCase();

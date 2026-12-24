@@ -109,7 +109,12 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
   void initState() {
     super.initState();
     _subTab = widget.initialTab;
+    ObjectStorageService.instance.syncRevision.addListener(_onCloudSyncUpdated);
     _loadBooks();
+  }
+
+  void _onCloudSyncUpdated() {
+    if (mounted) _loadBooks();
   }
 
   @override
@@ -122,6 +127,7 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
 
   @override
   void dispose() {
+    ObjectStorageService.instance.syncRevision.removeListener(_onCloudSyncUpdated);
     _searchCtrl.dispose();
     _reportSearchCtrl.dispose();
     _rankSearchCtrl.dispose();
@@ -632,6 +638,8 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
           ],
           tier: 'fast',
           temperature: 0.2,
+          scene: 'rag.chunk_deep_analyze',
+          sceneDetail: '《${book.title}》(${pending.length}片)',
         );
         final match = RegExp(r'\[[\s\S]*\]').firstMatch(raw);
         if (match == null) break;
@@ -716,6 +724,8 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
         ],
         tier: 'architect',
         temperature: 0.45,
+        scene: 'rag.book_report',
+        sceneDetail: '《${book.title}》',
       );
       final match = RegExp(r'\{[\s\S]*\}').firstMatch(raw);
       if (match == null) throw Exception('未能解析拆书报告 JSON');
@@ -795,6 +805,8 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
         ],
         tier: 'architect',
         temperature: 0.75,
+        scene: 'rag.fuse_books',
+        sceneDetail: '融合$_totalFusionSelected本样本',
       );
       final match = RegExp(r'\{[\s\S]*\}').firstMatch(raw);
       if (match == null) throw Exception('未能解析融合选题 JSON');
@@ -5056,6 +5068,8 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
                 ],
                 tier: 'architect',
                 temperature: 0.65,
+                scene: 'trends.market_pitch',
+                sceneDetail: title,
               );
               if (sCtx.mounted) {
                 setBody(() {

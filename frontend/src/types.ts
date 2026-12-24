@@ -1,3 +1,5 @@
+export type ThinkingMode = 'auto' | 'enabled' | 'disabled' | 'default';
+
 export interface AppSettings {
   llm_base_url: string;
   llm_api_key: string;
@@ -8,6 +10,9 @@ export interface AppSettings {
   fast_llm_base_url: string;
   fast_llm_api_key: string;
   fast_llm_model: string;
+  architect_thinking_mode?: ThinkingMode;
+  writer_thinking_mode?: ThinkingMode;
+  fast_thinking_mode?: ThinkingMode;
   embedding_mode: 'local_hybrid' | 'api';
   embedding_base_url: string;
   embedding_api_key: string;
@@ -1225,6 +1230,7 @@ export interface StorageConfig {
   obj_region: string;
   obj_access_key: string;
   obj_secret_key: string;
+  auto_cloud_sync?: string;
 }
 
 export interface CloudSyncSummary {
@@ -1284,11 +1290,113 @@ export interface BatchChapterOutlineResult {
 export interface LlmTierMetric {
   tier: string;
   calls: number;
+  ok_calls?: number;
   success_rate: number;
   avg_latency_ms: number;
   prompt_tokens: number;
   completion_tokens: number;
   cached_tokens: number;
+  cache_creation_tokens?: number;
+  reasoning_tokens?: number;
+  total_tokens?: number;
+  cache_hit_ratio?: number;
+}
+
+export interface LlmPricingRates {
+  inputPer1M: number;
+  cachedPer1M: number;
+  cacheCreationPer1M?: number;
+  outputPer1M: number;
+  reasoningPer1M?: number | null;
+}
+
+export interface LlmPricingContextTier extends LlmPricingRates {
+  label: string;
+  maxPromptTokens: number;
+}
+
+export interface LlmPricingPeakSchedule {
+  enabled: boolean;
+  mode: 'deepseek_cn_workday' | 'custom_offpeak_window';
+  offPeakStart?: string;
+  offPeakEnd?: string;
+  offPeakRates: LlmPricingRates;
+}
+
+export interface LlmPricingRule extends LlmPricingRates {
+  pattern: string;
+  label: string;
+  currency?: 'CNY' | 'USD';
+  peakSchedule?: LlmPricingPeakSchedule;
+  contextTiers?: LlmPricingContextTier[];
+}
+
+export interface LlmModelMetric {
+  model: string;
+  tiers: string[];
+  calls: number;
+  ok_calls: number;
+  success_rate: number;
+  avg_latency_ms: number;
+  prompt_tokens: number;
+  uncached_prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+  cache_creation_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cache_hit_ratio: number;
+  estimated_cost_rmb?: number;
+  cache_saved_rmb?: number;
+  off_peak_saved_rmb?: number;
+  pricing_matched?: boolean;
+}
+
+export interface LlmSceneMetric {
+  scene: string;
+  scene_label: string;
+  scene_category: string;
+  models: string[];
+  calls: number;
+  ok_calls: number;
+  success_rate: number;
+  avg_latency_ms: number;
+  prompt_tokens: number;
+  uncached_prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+  cache_creation_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cache_hit_ratio: number;
+  estimated_cost_rmb?: number;
+}
+
+export interface LlmCategoryMetric {
+  category: string;
+  calls: number;
+  ok_calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+  cache_creation_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cache_hit_ratio: number;
+}
+
+export interface LlmDayMetric {
+  day: string;
+  calls: number;
+  ok_calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+  cache_creation_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cache_hit_ratio: number;
+  estimated_cost_rmb?: number;
 }
 
 export interface LlmUsageLogEntry {
@@ -1296,25 +1404,81 @@ export interface LlmUsageLogEntry {
   tier: string;
   model: string;
   call_type: string;
+  scene?: string;
+  scene_label?: string;
+  scene_category?: string;
+  scene_detail?: string;
   latency_ms: number;
   prompt_tokens: number;
   completion_tokens: number;
   cached_tokens: number;
+  cache_creation_tokens?: number;
+  reasoning_tokens?: number;
+  total_tokens?: number;
+  usage_estimated?: number;
+  raw_usage_json?: string;
+  estimated_cost_rmb?: number;
+  cache_saved_rmb?: number;
+  off_peak_saved_rmb?: number;
+  pricing_matched?: boolean;
+  pricing_badge?: string;
   ok: number;
   error_msg: string;
   created_at: string;
 }
 
+export interface LlmMetricsFilterOptions {
+  models: string[];
+  scenes: { scene: string; label: string; category: string }[];
+  categories: string[];
+  tiers: string[];
+}
+
 export interface LlmMetricsSummary {
   total_calls: number;
+  total_filtered?: number;
+  ok_calls?: number;
+  failed_calls?: number;
+  estimated_calls?: number;
   success_rate: number;
   avg_latency_ms: number;
   total_prompt_tokens: number;
+  total_uncached_prompt_tokens?: number;
   total_completion_tokens: number;
   total_cached_tokens: number;
+  total_cache_creation_tokens?: number;
+  total_reasoning_tokens?: number;
+  total_tokens?: number;
   cache_hit_ratio: number;
+  estimated_cost_rmb?: number;
+  cache_saved_rmb?: number;
+  off_peak_saved_rmb?: number;
+  unmatched_models?: string[];
   by_tier: LlmTierMetric[];
+  by_model?: LlmModelMetric[];
+  by_scene?: LlmSceneMetric[];
+  by_category?: LlmCategoryMetric[];
+  by_day?: LlmDayMetric[];
+  filter_options?: LlmMetricsFilterOptions;
+  items?: LlmUsageLogEntry[];
   recent: LlmUsageLogEntry[];
+  limit?: number;
+  offset?: number;
+  log_file_path?: string;
+}
+
+export interface LlmMetricsQueryParams {
+  limit?: number;
+  offset?: number;
+  days?: number;
+  start_date?: string;
+  end_date?: string;
+  model?: string;
+  scene?: string;
+  category?: string;
+  tier?: string;
+  status?: string;
+  q?: string;
 }
 
 export interface SelfBookRecall {

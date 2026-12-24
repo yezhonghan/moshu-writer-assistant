@@ -2351,9 +2351,21 @@ async def analyze_drought_topics_report(limit: int = 30) -> Dict[str, Any]:
 ## 4. 3 套直接瞄准书荒痛点的开书选题（书名 + 细分标签 + 一句话卖点 + 前 3 章破局钩子）""",
         },
     ]
-    report_md = await chat_completion(prompt, temperature=0.45, tier="architect")
+    report_md = await chat_completion(
+        prompt,
+        temperature=0.45,
+        tier="architect",
+        scene="trends.drought_insight",
+        scene_detail=f"Top {len(topics)} 书荒话题",
+    )
     if not report_md or not report_md.strip():
-        report_md = await chat_completion(prompt, temperature=0.45, tier="writer")
+        report_md = await chat_completion(
+            prompt,
+            temperature=0.45,
+            tier="writer",
+            scene="trends.drought_insight",
+            scene_detail=f"Top {len(topics)} 书荒话题",
+        )
     if not report_md or not report_md.strip():
         raise ValueError("模型返回书荒分析报告为空，请检查模型设置")
     return {

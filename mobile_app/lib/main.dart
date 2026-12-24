@@ -1,6 +1,9 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'services/local_db_service.dart';
+import 'services/object_storage_service.dart';
+import 'services/webnovel_engine.dart';
 import 'ui/screens/discovery_hub_screen.dart';
 import 'ui/screens/project_assets_screen.dart';
 import 'ui/screens/settings_screen.dart';
@@ -11,6 +14,7 @@ import 'ui/widgets/desktop_webview_shell.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await WebnovelEngine.ensureRulesLoaded();
   try {
     final savedPreset = await LocalDbService.instance.getSettingValue('ui_theme_preset');
     if (savedPreset != null && savedPreset.trim().isNotEmpty) {
@@ -22,6 +26,7 @@ Future<void> main() async {
       }
     }
   } catch (_) {}
+  // Startup cloud sync runs silently in background after first frame so app opens immediately.
   runApp(const MoshuWriterApp());
 }
 
@@ -62,12 +67,34 @@ class MainWorkspacePage extends StatefulWidget {
   State<MainWorkspacePage> createState() => _MainWorkspacePageState();
 }
 
-class _MainWorkspacePageState extends State<MainWorkspacePage> {
+class _MainWorkspacePageState extends State<MainWorkspacePage> with WidgetsBindingObserver {
   int _navIndex = 0; // Default Home: 项目库 (0) -> 写作台 (1) -> 拆书库 (2) -> 设置 (3)
   int _discoveryInitialTab = 4; // Default to 榜单 for high-frequency rank scanning
   int? _activeProjectId;
   bool _zenMode = false;
   bool _inProjectDetail = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(ObjectStorageService.instance.autoPullOnStartup(LocalDbService.instance));
+    });
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
+      unawaited(ObjectStorageService.instance.autoPushOnShutdown(LocalDbService.instance));
+    }
+  }
 
   static const _navItems = [
     NavItem(label: '项目库', icon: Icons.book_outlined),

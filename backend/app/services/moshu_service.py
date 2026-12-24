@@ -1,7 +1,29 @@
 import json
 import math
+from pathlib import Path
 import re
+import sys
 from typing import Dict, List, Any, Optional, Tuple
+
+
+def _load_shared_engine_rules() -> Dict[str, Any]:
+    """Load Single Source of Truth (shared/engine_rules.json) for cross-platform parity."""
+    candidates: List[Path] = []
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        candidates.append(Path(getattr(sys, "_MEIPASS")) / "shared" / "engine_rules.json")
+    candidates.append(Path(__file__).resolve().parents[3] / "shared" / "engine_rules.json")
+    for p in candidates:
+        try:
+            if p.is_file():
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            continue
+    return {}
+
+
+_SHARED_RULES: Dict[str, Any] = _load_shared_engine_rules()
 
 STYLE_SCENE_META: List[Dict[str, str]] = [
     {"key": "global", "label": "全局基础与禁忌", "desc": "叙事视角、人味来源、全局句式习惯与禁用词反例"},
@@ -14,8 +36,7 @@ STYLE_SCENE_META: List[Dict[str, str]] = [
 ]
 STYLE_SCENE_KEYS = [item["key"] for item in STYLE_SCENE_META]
 
-# 5-track genre adaptive routing (replaces one-size-fits-all male-power-fantasy bias)
-GENRE_TRACK_PROFILES: Dict[str, Dict[str, Any]] = {
+_DEFAULT_GENRE_TRACK_PROFILES: Dict[str, Dict[str, Any]] = {
     "suspense_mystery": {
         "label": "悬疑诡异",
         "keywords": ("悬疑", "诡异", "怪谈", "民俗", "克苏鲁", "无限流", "灵异", "推理", "惊悚", "规则"),
@@ -53,13 +74,40 @@ GENRE_TRACK_PROFILES: Dict[str, Dict[str, Any]] = {
     },
 }
 
+_GENRE_TRACK_ORDER: Tuple[str, ...] = tuple(
+    _SHARED_RULES.get("genre_track_order")
+    or ("suspense_mystery", "history_intrigue", "character_romance", "urban_brainhole", "upgrade_thrill")
+)
+
+
+def _build_genre_track_profiles() -> Dict[str, Dict[str, Any]]:
+    raw = _SHARED_RULES.get("genre_tracks")
+    if not isinstance(raw, dict) or not raw:
+        return dict(_DEFAULT_GENRE_TRACK_PROFILES)
+    merged: Dict[str, Dict[str, Any]] = dict(_DEFAULT_GENRE_TRACK_PROFILES)
+    for k, v in raw.items():
+        if isinstance(v, dict) and v.get("label") and v.get("craft_rule"):
+            kws = v.get("keywords")
+            merged[str(k)] = {
+                "label": str(v["label"]),
+                "keywords": tuple(str(x) for x in kws) if isinstance(kws, list) else (),
+                "craft_rule": str(v["craft_rule"]),
+                "outline_hint": str(v.get("outline_hint") or ""),
+                "emotion_hint": str(v.get("emotion_hint") or ""),
+            }
+    return merged
+
+
+# 5-track genre adaptive routing (loaded from shared/engine_rules.json SSOT with built-in fallback)
+GENRE_TRACK_PROFILES: Dict[str, Dict[str, Any]] = _build_genre_track_profiles()
+
 
 def resolve_genre_track(genre: str = "") -> Dict[str, str]:
     """Map project genre to one of 5 specialized craft tracks (zero token bloat, 1-of-5 replacement)."""
     g = (genre or "").strip().lower()
-    for key in ("suspense_mystery", "history_intrigue", "character_romance", "urban_brainhole", "upgrade_thrill"):
-        spec = GENRE_TRACK_PROFILES[key]
-        if any(kw in g for kw in spec["keywords"]):
+    for key in _GENRE_TRACK_ORDER:
+        spec = GENRE_TRACK_PROFILES.get(key)
+        if spec and any(kw in g for kw in spec["keywords"]):
             return {
                 "key": key,
                 "label": str(spec["label"]),
@@ -174,15 +222,15 @@ def resolve_style_fingerprint_for_scene(
     return "\n\n".join(blocks)
 
 
+_SHARED_DE_AI: Dict[str, Any] = _SHARED_RULES.get("de_ai") if isinstance(_SHARED_RULES.get("de_ai"), dict) else {}
+
 # P1-5: 软化副词走独立密度阈值；对话引号内的台词不参与此统计。
-SOFTENING_ADVERB_PATTERN = r"微微|缓缓|不由得|不禁|顿时|仿佛|赫然|极其"
-SOFTENING_ADVERB_TIP = "软化副词过量：检查是否可删去直接写动词（每1000字≤2次不计罚）"
-NOT_BUT_PATTERN = r"不是.{1,15}而是"
+SOFTENING_ADVERB_PATTERN = str(_SHARED_DE_AI.get("softening_adverb_pattern") or r"微微|缓缓|不由得|不禁|顿时|仿佛|赫然|极其")
+SOFTENING_ADVERB_TIP = str(_SHARED_DE_AI.get("softening_adverb_tip") or "软化副词过量：检查是否可删去直接写动词（每1000字≤2次不计罚）")
+NOT_BUT_PATTERN = str(_SHARED_DE_AI.get("not_but_pattern") or r"不是.{1,15}而是")
 DIALOGUE_QUOTE_RE = re.compile(r"“[^”]*”|「[^」]*」|『[^』]*』|\"[^\"]*\"")
 
-# P1-2: 白金质感正向范例池（塑料套壳 vs 白金质感），每组物件与场景互不相同。
-# 调用方按章传入同一 example_seed 即可在章间轮换，同章各拍保持同一 seed 以命中 Prompt Prefix Cache。
-POSITIVE_CRAFT_EXAMPLES = [
+_DEFAULT_POSITIVE_CRAFT_EXAMPLES = [
     (
         "塑料套壳（禁止）：“他眼神微眯，指节发白，心中掀起惊涛骇浪，空气仿佛凝固了。就在这时，他嘴角微微上扬，不是愤怒，而是冷笑。”",
         "白金质感（效仿）：“杯沿磕在案几上，茶水晃出半指宽的湿痕。他把茶碗推远两寸，视线从对方腰间玉牌移到那张发红的脸上：‘价钱不对。’”",
@@ -204,8 +252,14 @@ POSITIVE_CRAFT_EXAMPLES = [
         "白金质感（效仿）：“石阶上苔痕被鞋底碾出一道湿印，他踩到第三级时脚跟一滑，指尖按住旁边的石缝，抠出半嵌在泥里的碎瓷片。”",
     ),
 ]
+_raw_examples = _SHARED_RULES.get("positive_craft_examples")
+POSITIVE_CRAFT_EXAMPLES: List[Tuple[str, str]] = (
+    [(str(pair[0]), str(pair[1])) for pair in _raw_examples if isinstance(pair, list) and len(pair) >= 2]
+    if isinstance(_raw_examples, list) and _raw_examples
+    else list(_DEFAULT_POSITIVE_CRAFT_EXAMPLES)
+)
 
-AI_BLACKLIST_PATTERNS = [
+_DEFAULT_AI_BLACKLIST_PATTERNS = [
     (r"指节发白", "高频AI词冠军：建议改为具体握持力度/青筋/器物反馈"),
     (NOT_BUT_PATTERN, "高频AI句式亚军：建议拆成干脆的短句或直接陈述"),
     (r"并非.{1,15}而是", "高频AI句式：建议拆成直接动作或判断"),
@@ -218,14 +272,20 @@ AI_BLACKLIST_PATTERNS = [
     (SOFTENING_ADVERB_PATTERN, SOFTENING_ADVERB_TIP),
     (r"眼神微眯|双眼微眯|声音低沉|语气平静|毫无波澜", "面瘫套壳描写：建议用具体手部动作、停顿或环境声替代"),
     (r"心中掀起惊涛骇浪|脑海轰然一震|如遭雷击", "廉价震惊模板：建议写具体呼吸停滞/手抖/器物掉落"),
-    (r"缓缓吐出一口浊气|深吸一口气", "高频过渡废话：直接切入下一个动作或台词"),
+    (r"缓缓吐出一口浊气|深吸一口气|深吸了一口气", "高频过渡废话：直接切入下一个动作或台词"),
     (r"脸色铁青|面色阴沉如水|瞳孔骤缩", "陈旧反应词：建议替换为下颌绷紧/脚步后撤/指尖敲桌等具体反应"),
     (r"像一把钝刀|如同实质|仿佛某种无形的|像在看一个死人|空气中弥漫着", "新型AI比喻模板：删去抽象比喻，直接写具体动作或感官声响"),
     (r"没有[^。！？\n]{1,6}。没有[^。！？\n]{1,6}。只有", "伪深沉三连短句排比：合并为自然流畅的动作或对话句"),
     (r"一丝不易察觉|某种难以名状|一种诡异的默契", "抽象修饰起手式：直接写具体的视线、手势或停顿"),
 ]
+_raw_bl = _SHARED_DE_AI.get("blacklist_patterns")
+AI_BLACKLIST_PATTERNS: List[Tuple[str, str]] = (
+    [(str(pair[0]), str(pair[1])) for pair in _raw_bl if isinstance(pair, list) and len(pair) >= 2]
+    if isinstance(_raw_bl, list) and _raw_bl
+    else list(_DEFAULT_AI_BLACKLIST_PATTERNS)
+)
 
-ENDING_CLICHES = [
+_DEFAULT_ENDING_CLICHES = [
     r"这只是开始",
     r"全新的篇章",
     r"命运的齿轮",
@@ -233,17 +293,41 @@ ENDING_CLICHES = [
     r"或许这就是",
     r"那一刻.{0,8}突然明白",
 ]
+_raw_ec = _SHARED_DE_AI.get("ending_cliches")
+ENDING_CLICHES: List[str] = (
+    [str(x) for x in _raw_ec if str(x).strip()]
+    if isinstance(_raw_ec, list) and _raw_ec
+    else list(_DEFAULT_ENDING_CLICHES)
+)
 
-PSYCH_TELL_PATTERNS = [
-    (r"心中暗想|心里暗道|内心暗自|暗自思忖", "心理直述过重：改为动作、停顿或具体反应"),
+_DEFAULT_PSYCH_TELL_PATTERNS = [
+    (r"心中暗想|心里暗道|心中暗道|内心暗自|暗自思忖", "心理直述过重：改为动作、停顿或具体反应"),
     (r"感到一阵.{1,8}(愤怒|绝望|恐惧|寒意|窒息|屈辱|震惊|不安)", "抽象情绪播报：把情绪转化为呼吸/肌肉/器物反馈"),
     (r"内心(无比|极其|十分)(激动|震撼|愤怒|冰冷|复杂|平静)", "抽象情绪标签：删去情绪词直接写动作细节"),
     (r"情绪复杂|思绪万千|百感交集|五味杂陈", "空洞心理套话：改为具体视线落点或下意识动作"),
-    (r"心中涌起一股|心底泛起一丝", "高频AI心理起手式：改为生理反应或环境反衬"),
+    (r"心中涌起一股|心底泛起一丝|一股难以言喻", "高频AI心理起手式：改为生理反应或环境反衬"),
 ]
+_raw_pt = _SHARED_DE_AI.get("psych_tell_patterns")
+PSYCH_TELL_PATTERNS: List[Tuple[str, str]] = (
+    [(str(pair[0]), str(pair[1])) for pair in _raw_pt if isinstance(pair, list) and len(pair) >= 2]
+    if isinstance(_raw_pt, list) and _raw_pt
+    else list(_DEFAULT_PSYCH_TELL_PATTERNS)
+)
 
-# Scene-adaptive LLM sampling & repetition-penalty presets (Writing Engine 3.0)
-SCENE_SAMPLING_PROFILES: Dict[str, Dict[str, float]] = {
+_DEFAULT_OVERUSED_STOP_PHRASES = {
+    "没有", "不是", "已经", "一个", "自己", "这个", "那个", "什么", "怎么", "他们",
+    "我们", "可以", "因为", "所以", "但是", "不过", "只是", "看着", "说道", "这时候",
+    "不知道", "忍不住", "一下子", "这一刻", "一瞬间", "看起来", "好像是", "并没有",
+}
+_raw_stops = _SHARED_DE_AI.get("overused_stop_phrases")
+OVERUSED_STOP_PHRASES = (
+    {str(x) for x in _raw_stops if str(x).strip()}
+    if isinstance(_raw_stops, list) and _raw_stops
+    else set(_DEFAULT_OVERUSED_STOP_PHRASES)
+)
+
+# Scene-adaptive LLM sampling & repetition-penalty presets (loaded from shared/engine_rules.json SSOT)
+_DEFAULT_SCENE_SAMPLING_PROFILES: Dict[str, Dict[str, float]] = {
     "battle": {"temperature": 0.72, "frequency_penalty": 0.35, "presence_penalty": 0.25},
     "dialogue": {"temperature": 0.82, "frequency_penalty": 0.30, "presence_penalty": 0.25},
     "thrill": {"temperature": 0.78, "frequency_penalty": 0.32, "presence_penalty": 0.20},
@@ -252,6 +336,16 @@ SCENE_SAMPLING_PROFILES: Dict[str, Dict[str, float]] = {
     "scene": {"temperature": 0.76, "frequency_penalty": 0.35, "presence_penalty": 0.25},
     "global": {"temperature": 0.76, "frequency_penalty": 0.28, "presence_penalty": 0.20},
 }
+_raw_sampling = _SHARED_RULES.get("scene_sampling_profiles")
+SCENE_SAMPLING_PROFILES: Dict[str, Dict[str, float]] = dict(_DEFAULT_SCENE_SAMPLING_PROFILES)
+if isinstance(_raw_sampling, dict):
+    for _sk, _sv in _raw_sampling.items():
+        if isinstance(_sv, dict):
+            SCENE_SAMPLING_PROFILES[str(_sk)] = {
+                "temperature": float(_sv.get("temperature", 0.76)),
+                "frequency_penalty": float(_sv.get("frequency_penalty", 0.28)),
+                "presence_penalty": float(_sv.get("presence_penalty", 0.20)),
+            }
 
 
 def get_scene_sampling_params(scene_type: str = "global") -> Dict[str, float]:
@@ -263,11 +357,7 @@ def extract_overused_phrases_local(text: str, min_count: int = 3) -> List[str]:
     """Zero-cost local detector for overused 3-4 char action/cliché phrases inside a chapter."""
     if not text or len(text) < 120:
         return []
-    stop_phrases = {
-        "没有", "不是", "已经", "一个", "自己", "这个", "那个", "什么", "怎么", "他们",
-        "我们", "可以", "因为", "所以", "但是", "不过", "只是", "看着", "说道", "这时候",
-        "不知道", "忍不住", "一下子", "这一刻", "一瞬间", "看起来", "好像是", "并没有",
-    }
+    stop_phrases = OVERUSED_STOP_PHRASES
     counts: Dict[str, int] = {}
     for run in re.findall(r"[\u4e00-\u9fff]{3,}", text):
         rlen = len(run)

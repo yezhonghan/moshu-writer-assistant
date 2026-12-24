@@ -66,6 +66,8 @@ def list_projects():
 
 @router.post("")
 def create_project(payload: ProjectCreate):
+    from ..services.cloud_sync_service import clear_sync_tombstone
+
     now = datetime.now().isoformat(timespec="seconds")
     with db_session() as conn:
         cur = conn.execute(
@@ -75,6 +77,7 @@ def create_project(payload: ProjectCreate):
             """,
             (payload.title, payload.genre, payload.logline, payload.outline_style, now, now),
         )
+        clear_sync_tombstone(conn, "project", payload.title)
         project_id = cur.lastrowid
         row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
     sync_project_markdown(project_id)
@@ -138,6 +141,8 @@ def get_project(project_id: int):
 
 @router.put("/{project_id}")
 def update_project(project_id: int, payload: ProjectUpdate):
+    from ..services.cloud_sync_service import clear_sync_tombstone, record_sync_tombstone
+
     updates = {k: v for k, v in payload.model_dump().items() if v is not None}
     if not updates:
         return get_project(project_id)
@@ -147,19 +152,47 @@ def update_project(project_id: int, payload: ProjectUpdate):
     values = list(updates.values()) + [project_id]
 
     with db_session() as conn:
+        old_row = conn.execute("SELECT title FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not old_row:
+            raise HTTPException(status_code=404, detail="小说项目不存在")
+        old_title = str(old_row["title"] or "").strip()
+        new_title = str(updates.get("title") or "").strip() if "title" in updates else old_title
+        ch_nums = (
+            [
+                int(r["chapter_num"])
+                for r in conn.execute("SELECT chapter_num FROM chapters WHERE project_id = ?", (project_id,)).fetchall()
+            ]
+            if (new_title and old_title and new_title != old_title)
+            else []
+        )
         cur = conn.execute(f"UPDATE projects SET {set_clause} WHERE id = ?", values)
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="小说项目不存在")
+        if new_title and old_title and new_title != old_title:
+            record_sync_tombstone(conn, "project", old_title)
+            clear_sync_tombstone(conn, "project", new_title)
+            for c_num in ch_nums:
+                record_sync_tombstone(conn, "chapter", f"{old_title}::{c_num}")
+                clear_sync_tombstone(conn, "chapter", f"{new_title}::{c_num}")
     sync_project_markdown(project_id)
     return get_project(project_id)
 
 
 @router.delete("/{project_id}")
 def delete_project(project_id: int):
+    from ..services.cloud_sync_service import record_sync_tombstone
+
     with db_session() as conn:
-        cur = conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
-        if cur.rowcount == 0:
+        prow = conn.execute("SELECT title FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not prow:
             raise HTTPException(status_code=404, detail="小说项目不存在")
+        p_title = str(prow["title"] or "").strip()
+        ch_rows = conn.execute("SELECT chapter_num FROM chapters WHERE project_id = ?", (project_id,)).fetchall()
+        conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+        if p_title:
+            record_sync_tombstone(conn, "project", p_title)
+            for cr in ch_rows:
+                record_sync_tombstone(conn, "chapter", f"{p_title}::{int(cr['chapter_num'])}")
     return {"ok": True}
 
 
@@ -182,10 +215,24 @@ async def generate_asset(project_id: int, payload: AssetGenerateRequest):
 
     messages = build_asset_messages(project, payload.asset_type, payload.extra_instruction)
 
+    asset_scene_map = {
+        "world_bible": "project.generate_world_bible",
+        "character_matrix": "project.generate_characters",
+        "total_outline": "project.generate_total_outline",
+        "volume_outlines": "project.generate_volume_outlines",
+    }
+    asset_scene = asset_scene_map.get(payload.asset_type, "project.generate_asset")
+
     async def event_stream():
         full_text = []
         try:
-            async for token in stream_chat_completion(messages, temperature=0.75, tier="architect"):
+            async for token in stream_chat_completion(
+                messages,
+                temperature=0.75,
+                tier="architect",
+                scene=asset_scene,
+                scene_detail=f"《{project['title']}》{payload.asset_type}"[:80],
+            ):
                 full_text.append(token)
                 yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
 
@@ -217,7 +264,13 @@ async def audit_world(project_id: int, payload: WorldAuditRequest):
     async def event_stream():
         full_text = []
         try:
-            async for token in stream_chat_completion(messages, temperature=0.7, tier="architect"):
+            async for token in stream_chat_completion(
+                messages,
+                temperature=0.7,
+                tier="architect",
+                scene="project.audit_world",
+                scene_detail=f"《{project['title']}》"[:80],
+            ):
                 full_text.append(token)
                 yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
             yield f"data: {json.dumps({'type': 'done', 'content': ''.join(full_text)}, ensure_ascii=False)}\n\n"
@@ -241,7 +294,13 @@ async def extract_style(project_id: int, payload: StyleExtractRequest):
     async def event_stream():
         full_text = []
         try:
-            async for token in stream_chat_completion(messages, temperature=0.5, tier="architect"):
+            async for token in stream_chat_completion(
+                messages,
+                temperature=0.5,
+                tier="architect",
+                scene="project.extract_style",
+                scene_detail=f"场景:{scene_type}",
+            ):
                 full_text.append(token)
                 yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
             final_content = "".join(full_text)
@@ -270,11 +329,13 @@ async def extract_style(project_id: int, payload: StyleExtractRequest):
 
 @router.post("/{project_id}/chapters")
 def create_chapter(project_id: int, payload: ChapterCreate):
+    from ..services.cloud_sync_service import clear_sync_tombstone
+
     now = datetime.now().isoformat(timespec="seconds")
     word_count = len(re.sub(r"\s+", "", payload.content))
     ch_hash = compute_content_hash(payload.content)
     with db_session() as conn:
-        row = conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+        row = conn.execute("SELECT id, title FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="小说项目不存在")
         cur = conn.execute(
@@ -296,6 +357,7 @@ def create_chapter(project_id: int, payload: ChapterCreate):
                 now,
             ),
         )
+        clear_sync_tombstone(conn, "chapter", f"{row['title']}::{payload.chapter_num}")
         ch_id = int(cur.lastrowid)
         ch = conn.execute("SELECT * FROM chapters WHERE id = ?", (ch_id,)).fetchone()
     if payload.content.strip():
@@ -341,7 +403,14 @@ async def summarize_chapter(project_id: int, chapter_id: int):
             raise HTTPException(status_code=400, detail="章节正文为空，无法提取剧情记忆摘要")
 
     messages = build_chapter_summary_messages(ch["chapter_num"], ch["title"], ch["content"])
-    summary = await chat_completion(messages, temperature=0.3, max_tokens=400, tier="fast")
+    summary = await chat_completion(
+        messages,
+        temperature=0.3,
+        max_tokens=400,
+        tier="fast",
+        scene="project.chapter_summary",
+        scene_detail=f"第{ch['chapter_num']}章",
+    )
     now = datetime.now().isoformat(timespec="seconds")
     with db_session() as conn:
         conn.execute(
@@ -355,13 +424,25 @@ async def summarize_chapter(project_id: int, chapter_id: int):
 
 @router.delete("/{project_id}/chapters/{chapter_id}")
 def delete_chapter(project_id: int, chapter_id: int):
+    from ..services.cloud_sync_service import record_sync_tombstone
+
     with db_session() as conn:
-        cur = conn.execute(
+        row = conn.execute(
+            """
+            SELECT c.chapter_num, p.title AS project_title
+            FROM chapters c
+            JOIN projects p ON p.id = c.project_id
+            WHERE c.id = ? AND c.project_id = ?
+            """,
+            (chapter_id, project_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="章节不存在")
+        conn.execute(
             "DELETE FROM chapters WHERE id = ? AND project_id = ?",
             (chapter_id, project_id),
         )
-        if cur.rowcount == 0:
-            raise HTTPException(status_code=404, detail="章节不存在")
+        record_sync_tombstone(conn, "chapter", f"{row['project_title']}::{row['chapter_num']}")
     return {"ok": True}
 
 
@@ -429,7 +510,13 @@ async def generate_chapter_outline(project_id: int, payload: ChapterOutlineGener
     async def event_stream():
         full_text = []
         try:
-            async for token in stream_chat_completion(messages, temperature=0.72, tier="architect"):
+            async for token in stream_chat_completion(
+                messages,
+                temperature=0.72,
+                tier="architect",
+                scene="project.generate_chapter_outline",
+                scene_detail=f"第{payload.chapter_num}章",
+            ):
                 full_text.append(token)
                 yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
             yield f"data: {json.dumps({'type': 'done', 'content': ''.join(full_text)}, ensure_ascii=False)}\n\n"
@@ -501,7 +588,13 @@ async def generate_batch_chapter_outlines(project_id: int, payload: BatchChapter
         ledger_text=ledger_text,
         benchmark_guide=benchmark_guide,
     )
-    data = await chat_completion_json(msgs, temperature=0.55, tier="architect")
+    data = await chat_completion_json(
+        msgs,
+        temperature=0.55,
+        tier="architect",
+        scene="project.batch_chapter_outlines",
+        scene_detail=f"第{payload.start_chapter}章起共{payload.count}章",
+    )
     if not isinstance(data, dict) or not isinstance(data.get("chapters"), list):
         raise HTTPException(status_code=400, detail="未能解析出连续章纲规划，请重试")
 
@@ -713,9 +806,21 @@ async def refine_entity(project_id: int, entity_id: int, payload: RefineEntityRe
         },
     ]
 
-    raw = await chat_completion(messages, temperature=0.45, tier="architect")
+    raw = await chat_completion(
+        messages,
+        temperature=0.45,
+        tier="architect",
+        scene="project.refine_entity",
+        scene_detail=f"{ent_d['category']}:{ent_d['name']}"[:60],
+    )
     if not raw or not raw.strip():
-        raw = await chat_completion(messages, temperature=0.45, tier="writer")
+        raw = await chat_completion(
+            messages,
+            temperature=0.45,
+            tier="writer",
+            scene="project.refine_entity",
+            scene_detail=f"{ent_d['category']}:{ent_d['name']}"[:60],
+        )
     parsed = _repair_and_parse_json_obj(raw)
     if not isinstance(parsed, dict):
         raise HTTPException(status_code=400, detail="设定微调结果解析失败，请重试")
@@ -806,7 +911,14 @@ async def extract_entities_from_assets(project_id: int):
 {cm_ctx or '（无）'}""",
         },
     ]
-    raw = await chat_completion(messages, temperature=0.2, tier="fast", json_mode=True)
+    raw = await chat_completion(
+        messages,
+        temperature=0.2,
+        tier="fast",
+        json_mode=True,
+        scene="project.extract_from_assets",
+        scene_detail=f"《{proj['title']}》"[:60],
+    )
     parsed = parse_json_robust(raw, expect_array=False)
     if isinstance(parsed, list):
         parsed = {"entities": parsed, "relations": [], "ledger_items": []}
@@ -993,6 +1105,8 @@ async def close_loop_chapter(project_id: int, chapter_id: int):
                 ),
                 temperature=0.25,
                 tier="writer",
+                scene="project.close_loop_audit",
+                scene_detail=f"第{ch['chapter_num']}章 ({idx}/{len(segs)})",
             )
             for idx, seg in enumerate(segs, start=1)
         ]
@@ -1058,7 +1172,13 @@ async def close_loop_chapter(project_id: int, chapter_id: int):
             ch["chapter_num"], ch["title"], content_full, entities_text, prev_memory, ledger_text=ledger_text
         )
         # Upgraded default tier from 'fast' to 'writer' for higher continuity & knowledge-graph extraction accuracy
-        parsed = await chat_completion_json(messages, temperature=0.25, tier="writer")
+        parsed = await chat_completion_json(
+            messages,
+            temperature=0.25,
+            tier="writer",
+            scene="project.close_loop_audit",
+            scene_detail=f"第{ch['chapter_num']}章",
+        )
         audit_data = (
             parsed
             if isinstance(parsed, dict)
@@ -1474,7 +1594,13 @@ async def split_chapter_to_scenes(project_id: int, chapter_id: int):
 {outline_text}""",
         },
     ]
-    raw = await chat_completion(prompt, temperature=0.35, use_fast=True)
+    raw = await chat_completion(
+        prompt,
+        temperature=0.35,
+        use_fast=True,
+        scene="project.split_scenes",
+        scene_detail=f"第{ch['chapter_num']}章",
+    )
     items = parse_json_robust(raw, expect_array=True)
     if not isinstance(items, list):
         raise HTTPException(status_code=400, detail="未能拆解出原子场景")
@@ -1550,7 +1676,13 @@ async def golden_3_diagnostic(project_id: int):
 {combined[:6000]}""",
         },
     ]
-    report = await chat_completion(prompt, temperature=0.4, tier="architect")
+    report = await chat_completion(
+        prompt,
+        temperature=0.4,
+        tier="architect",
+        scene="project.golden_3_diagnostic",
+        scene_detail=f"《{proj['title']}》"[:60],
+    )
     return {
         "metrics": {
             "total_chars": len(combined),
@@ -1827,7 +1959,13 @@ async def generate_packaging(project_id: int):
 - 检验当前核心设定是否“改变了人与人之间的关系（利益/竞争/情绪）”；若偏孤狼埋头升级，给出 2 条“增加人际关系冲突”的微调建议。""",
         },
     ]
-    result = await chat_completion(prompt, temperature=0.75, tier="architect")
+    result = await chat_completion(
+        prompt,
+        temperature=0.75,
+        tier="architect",
+        scene="project.generate_packaging",
+        scene_detail=f"《{proj['title']}》"[:60],
+    )
     return {"packaging": result}
 
 
@@ -1858,7 +1996,13 @@ async def revise_asset(project_id: int, payload: AssetReviseRequest):
     async def event_stream():
         full_text = []
         try:
-            async for token in stream_chat_completion(messages, temperature=0.65, tier="architect"):
+            async for token in stream_chat_completion(
+                messages,
+                temperature=0.65,
+                tier="architect",
+                scene="project.revise_asset",
+                scene_detail=f"《{row['title']}》{payload.asset_type}"[:80],
+            ):
                 full_text.append(token)
                 yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
             final_content = "".join(full_text)
@@ -1925,7 +2069,14 @@ async def smart_import_project(
             },
         ]
         try:
-            raw = await chat_completion(prompt, temperature=0.35, tier="fast", json_mode=True)
+            raw = await chat_completion(
+                prompt,
+                temperature=0.35,
+                tier="fast",
+                json_mode=True,
+                scene="project.smart_import",
+                scene_detail=f"《{book_title}》"[:60],
+            )
             parsed = parse_json_robust(raw, expect_array=False)
             if isinstance(parsed, dict):
                 if not genre.strip() and parsed.get("genre"):
@@ -2050,9 +2201,21 @@ async def gacha_proposals(payload: GachaProposalsRequest):
         },
     ]
 
-    raw = await chat_completion(messages, temperature=0.85, tier="architect")
+    raw = await chat_completion(
+        messages,
+        temperature=0.85,
+        tier="architect",
+        scene="project.gacha_generate",
+        scene_detail=f"{genre_hint} ({count}张)"[:60],
+    )
     if not raw or not raw.strip():
-        raw = await chat_completion(messages, temperature=0.85, tier="writer")
+        raw = await chat_completion(
+            messages,
+            temperature=0.85,
+            tier="writer",
+            scene="project.gacha_generate",
+            scene_detail=f"{genre_hint} ({count}张)"[:60],
+        )
     data = _repair_and_parse_json_obj(raw)
     if not isinstance(data, dict):
         raise HTTPException(status_code=400, detail="未能解析出抽卡方案，请重试")
@@ -2118,9 +2281,21 @@ async def refine_gacha_proposals(payload: GachaRefineRequest):
         },
     ]
 
-    raw = await chat_completion(messages, temperature=0.7, tier="architect")
+    raw = await chat_completion(
+        messages,
+        temperature=0.7,
+        tier="architect",
+        scene="project.gacha_refine",
+        scene_detail=instruction[:60],
+    )
     if not raw or not raw.strip():
-        raw = await chat_completion(messages, temperature=0.7, tier="writer")
+        raw = await chat_completion(
+            messages,
+            temperature=0.7,
+            tier="writer",
+            scene="project.gacha_refine",
+            scene_detail=instruction[:60],
+        )
     data = _repair_and_parse_json_obj(raw)
     if not isinstance(data, dict) or not isinstance(data.get("proposals"), list) or not data["proposals"]:
         raise HTTPException(status_code=400, detail="二次调整方案解析失败，请重试")
@@ -2198,9 +2373,21 @@ async def refine_project_asset(project_id: int, payload: RefineAssetRequest):
         },
     ]
 
-    refined = await chat_completion(messages, temperature=0.5, tier="architect")
+    refined = await chat_completion(
+        messages,
+        temperature=0.5,
+        tier="architect",
+        scene="project.refine_asset",
+        scene_detail=f"《{proj['title']}》{field_label}"[:80],
+    )
     if not refined or not refined.strip():
-        refined = await chat_completion(messages, temperature=0.5, tier="writer")
+        refined = await chat_completion(
+            messages,
+            temperature=0.5,
+            tier="writer",
+            scene="project.refine_asset",
+            scene_detail=f"《{proj['title']}》{field_label}"[:80],
+        )
     if not refined or not refined.strip():
         raise HTTPException(status_code=400, detail="模型返回内容为空，请重试")
 
@@ -2244,7 +2431,13 @@ async def architect_chat(payload: ArchitectChatRequest):
         ),
     }
     chat_msgs = [sys_msg] + [{"role": m.role, "content": m.content} for m in payload.messages]
-    reply = await chat_completion(chat_msgs, temperature=0.75, tier="architect")
+    reply = await chat_completion(
+        chat_msgs,
+        temperature=0.75,
+        tier="architect",
+        scene="project.gacha_consultant",
+        scene_detail=payload.genre.strip()[:40] or "立项对话",
+    )
     return {"reply": reply}
 
 
@@ -2266,7 +2459,14 @@ async def architect_commit(payload: ArchitectChatRequest):
         },
         {"role": "user", "content": transcript},
     ]
-    raw = await chat_completion(prompt, temperature=0.35, tier="architect", json_mode=True)
+    raw = await chat_completion(
+        prompt,
+        temperature=0.35,
+        tier="architect",
+        json_mode=True,
+        scene="project.gacha_crystallize",
+        scene_detail=payload.genre.strip()[:40] or "对话立项",
+    )
     data = parse_json_robust(raw, expect_array=False)
     if not isinstance(data, dict):
         raise HTTPException(status_code=400, detail="未能从对话中提取出立项 JSON")

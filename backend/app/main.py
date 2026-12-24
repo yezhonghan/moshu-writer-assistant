@@ -87,6 +87,9 @@ async def lifespan(app: FastAPI):
             init_pg_schema(cfg["pg_dsn"])
     except Exception:
         pass
+    from .services.cloud_sync_service import auto_pull_from_cloud_on_startup
+
+    startup_cloud_pull_task = asyncio.create_task(auto_pull_from_cloud_on_startup(timeout_sec=15.0))
     warmup_task = asyncio.create_task(_warmup_browser_on_startup())
     sync_task = asyncio.create_task(_daily_category_sync_loop())
     from .services.book_drought_service import (
@@ -103,18 +106,34 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        startup_cloud_pull_task.cancel()
         warmup_task.cancel()
         sync_task.cancel()
         drought_task.cancel()
         drought_cloud_task.cancel()
         rank_auto_scan_task.cancel()
-        for t in (warmup_task, sync_task, drought_task, drought_cloud_task, rank_auto_scan_task):
+        for t in (
+            startup_cloud_pull_task,
+            warmup_task,
+            sync_task,
+            drought_task,
+            drought_cloud_task,
+            rank_auto_scan_task,
+        ):
             try:
                 await t
             except asyncio.CancelledError:
                 pass
+            except Exception:
+                pass
         try:
             await flush_drought_cloud_sync_on_shutdown(timeout_sec=8.0)
+        except Exception:
+            pass
+        try:
+            from .services.cloud_sync_service import auto_push_to_cloud_on_shutdown
+
+            await auto_push_to_cloud_on_shutdown(timeout_sec=15.0)
         except Exception:
             pass
         try:

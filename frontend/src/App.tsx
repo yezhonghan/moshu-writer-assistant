@@ -21,7 +21,7 @@ type ThemeMode = 'light' | 'dark';
 export default function App() {
   const [nav, setNav] = useState<NavTab>('writer');
   const [discoverSubTab, setDiscoverSubTab] = useState<'rag' | 'trends' | 'fusion'>('rag');
-  const [settingsInitSection, setSettingsInitSection] = useState<'all' | 'models' | 'storage' | 'logs'>('all');
+  const [settingsInitSection, setSettingsInitSection] = useState<'all' | 'models' | 'usage' | 'storage' | 'logs'>('all');
   const [unreadLogCount, setUnreadLogCount] = useState<number>(0);
   const [activeProjectId, setActiveProjectId] = useState<number | null>(null);
   const [activeChapterId, setActiveChapterId] = useState<number | null>(null);
@@ -137,6 +137,14 @@ export default function App() {
         setCmdOpen(false);
       },
     })),
+    {
+      label: '打开：AI 调用记录与成本分析',
+      action: () => {
+        setSettingsInitSection('usage');
+        setNav('settings');
+        setCmdOpen(false);
+      },
+    },
     {
       label: '打开 / 关闭 禅模式 (Alt+Z)',
       action: () => {

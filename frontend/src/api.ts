@@ -29,7 +29,9 @@ import type {
   GachaProposal,
   Golden3Report,
   LedgerItem,
+  LlmMetricsQueryParams,
   LlmMetricsSummary,
+  LlmPricingRule,
   LorebookEntity,
   MarketIntelAutoScanConfig,
   MarketIntelOverview,
@@ -127,8 +129,50 @@ export const api = {
       model?: string;
       results?: Record<string, { ok: boolean; model: string; reply: string }>;
     }>('/api/settings/test', { method: 'POST', body: JSON.stringify({ tier }) }),
-  getLlmMetrics: (limit = 100) => request<LlmMetricsSummary>(`/api/settings/llm-metrics?limit=${limit}`),
-  clearLlmMetrics: () => request<{ ok: boolean; deleted: number }>('/api/settings/llm-metrics', { method: 'DELETE' }),
+  getLlmMetrics: (limitOrParams: number | LlmMetricsQueryParams = 100) => {
+    const params: LlmMetricsQueryParams =
+      typeof limitOrParams === 'number' ? { limit: limitOrParams } : limitOrParams;
+    const qs = new URLSearchParams();
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (params.offset) qs.set('offset', String(params.offset));
+    if (params.days && params.days > 0) qs.set('days', String(params.days));
+    if (params.start_date) qs.set('start_date', params.start_date);
+    if (params.end_date) qs.set('end_date', params.end_date);
+    if (params.model && params.model !== 'all') qs.set('model', params.model);
+    if (params.scene && params.scene !== 'all') qs.set('scene', params.scene);
+    if (params.category && params.category !== 'all') qs.set('category', params.category);
+    if (params.tier && params.tier !== 'all') qs.set('tier', params.tier);
+    if (params.status && params.status !== 'all') qs.set('status', params.status);
+    if (params.q?.trim()) qs.set('q', params.q.trim());
+    return request<LlmMetricsSummary>(`/api/settings/llm-metrics?${qs.toString()}`);
+  },
+  getLlmMetricsExportUrl: (format: 'csv' | 'json' = 'csv', params?: LlmMetricsQueryParams) => {
+    const qs = new URLSearchParams({ format });
+    if (params?.days && params.days > 0) qs.set('days', String(params.days));
+    if (params?.start_date) qs.set('start_date', params.start_date);
+    if (params?.end_date) qs.set('end_date', params.end_date);
+    if (params?.model && params.model !== 'all') qs.set('model', params.model);
+    if (params?.scene && params.scene !== 'all') qs.set('scene', params.scene);
+    if (params?.category && params.category !== 'all') qs.set('category', params.category);
+    if (params?.tier && params.tier !== 'all') qs.set('tier', params.tier);
+    if (params?.status && params.status !== 'all') qs.set('status', params.status);
+    if (params?.q?.trim()) qs.set('q', params.q.trim());
+    return `/api/settings/llm-metrics/export?${qs.toString()}`;
+  },
+  clearLlmMetrics: (keepDays?: number) => {
+    const qs = keepDays && keepDays > 0 ? `?keep_days=${keepDays}` : '';
+    return request<{ ok: boolean; deleted: number }>(`/api/settings/llm-metrics${qs}`, { method: 'DELETE' });
+  },
+  getLlmPricingRules: () => request<{ rules: LlmPricingRule[] }>('/api/settings/llm-pricing'),
+  saveLlmPricingRules: (rules: LlmPricingRule[]) =>
+    request<{ ok: boolean; rules: LlmPricingRule[] }>('/api/settings/llm-pricing', {
+      method: 'PUT',
+      body: JSON.stringify({ rules }),
+    }),
+  resetLlmPricingRules: () =>
+    request<{ ok: boolean; rules: LlmPricingRule[] }>('/api/settings/llm-pricing', {
+      method: 'DELETE',
+    }),
   listSystemLogs: (params?: {
     level?: string;
     category?: string;

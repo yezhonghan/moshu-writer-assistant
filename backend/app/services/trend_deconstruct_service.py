@@ -23,6 +23,19 @@ from .comment_crawler_service import (
     refresh_reviews_payload_sentiments,
     score_chapter_reader_heat,
 )
+from .trend_deconstruct_metrics import (  # noqa: F401 - re-exported for backwards compatibility
+    _LOW_METADATA_CONFIDENCE_NOTE,
+    _authors_compatible,
+    _build_chapter_digest_for_prompt,
+    _compute_book_key,
+    _has_valid_report_json,
+    _merge_metrics_weighted,
+    _resolve_confidence_label,
+    _sample_chapter_for_exemplars,
+    _sample_chapter_head_tail,
+    _tag_low_metadata_confidence,
+    compute_chapters_metrics,
+)
 from .trend_html_parser import (  # noqa: F401 - re-exported for backwards compatibility
     _FQ_UNKNOWN_PUA_WARN_THRESHOLD,
     _LEADING_META_LINE_RE,
@@ -106,7 +119,8 @@ _MAX_TREND_JOBS = 48
 _TREND_JOB_TTL = 3600.0
 
 # Fanqie decoding quality gate threshold is defined in trend_html_parser (_FQ_UNKNOWN_PUA_WARN_THRESHOLD).
-_LOW_METADATA_CONFIDENCE_NOTE = "（基于元数据推演，未经正文验证）"
+# Confidence helpers (_LOW_METADATA_CONFIDENCE_NOTE, _resolve_confidence_label, _tag_low_metadata_confidence)
+# are maintained in trend_deconstruct_metrics.py and re-exported above.
 
 
 def _prune_trend_jobs() -> None:
@@ -172,47 +186,6 @@ def rehydrate_trend_jobs_from_task_store() -> int:
     if rebuilt:
         _prune_trend_jobs()
     return rebuilt
-
-
-def _resolve_confidence_label(confidence_level: str) -> str:
-    """Map confidence_level to an authoritative human-readable confidence tag."""
-    if confidence_level == "low_metadata":
-        return "low_metadata_derived: " + _LOW_METADATA_CONFIDENCE_NOTE
-    if confidence_level == "medium_online":
-        return "online_verified: 基于在线免费章节样本拆解"
-    return "fulltext_verified: 基于正文样本拆解"
-
-
-def _tag_low_metadata_confidence(report_obj: Dict[str, Any]) -> Dict[str, Any]:
-    """Mark inference-only fields so low_metadata reports aren't mistaken for fulltext-verified ones."""
-    note = _LOW_METADATA_CONFIDENCE_NOTE
-    for field in ("reusable_formulas", "style_dna_rules", "new_reusable_formulas", "new_style_dna_rules"):
-        vals = report_obj.get(field)
-        if isinstance(vals, list):
-            report_obj[field] = [
-                note + v if isinstance(v, str) and not v.startswith(note) else v for v in vals
-            ]
-    scene_dna = report_obj.get("scene_style_dna")
-    if isinstance(scene_dna, dict):
-        report_obj["scene_style_dna"] = {
-            k: (note + v if isinstance(v, str) and v.strip() and not v.startswith(note) else v)
-            for k, v in scene_dna.items()
-        }
-    audit = report_obj.get("reader_feedback_audit")
-    if isinstance(audit, dict) and isinstance(audit.get("poison_points"), list):
-        for pp in audit["poison_points"]:
-            if isinstance(pp, dict):
-                issue = pp.get("issue")
-                if isinstance(issue, str) and not issue.startswith(note):
-                    pp["issue"] = note + issue
-    if isinstance(report_obj.get("new_poison_points"), list):
-        for pp in report_obj["new_poison_points"]:
-            if isinstance(pp, dict):
-                issue = pp.get("issue")
-                if isinstance(issue, str) and not issue.startswith(note):
-                    pp["issue"] = note + issue
-    report_obj["confidence"] = _resolve_confidence_label("low_metadata")
-    return report_obj
 
 
 def get_trend_job(job_id: str) -> Optional[Dict[str, Any]]:
@@ -618,284 +591,6 @@ async def _fetch_online_free_chapters(
             break
 
     return fetched
-
-
-def _sample_chapter_head_tail(text: str, max_chars: int = 2400) -> str:
-    """Preserve opening hook (55%) + climax/ending cliffhanger (45%) so Map-Reduce never drops chapter hooks."""
-    txt = (text or "").strip()
-    if len(txt) <= max_chars:
-        return txt
-    head = int(max_chars * 0.55)
-    tail = max_chars - head
-    return f"{txt[:head]}\n…[中段略去 {len(txt) - max_chars} 字]…\n{txt[-tail:]}"
-
-
-def _sample_chapter_for_exemplars(
-    text: str,
-    para_rows: Optional[List[Dict[str, Any]]] = None,
-    max_chars: int = 3400,
-) -> str:
-    """Sample opening + mid-chapter climax/hotspot window + ending hook for exemplar extraction.
-
-    Unlike pure head/tail truncation (which cuts out mid-chapter confrontations and reversals),
-    this allocates ~50% of the budget around either the highest non-plot-hole reader comment
-    peak or the highest local trope/action/dialogue density paragraph in the chapter middle.
-    """
-    txt = (text or "").strip()
-    if len(txt) <= max_chars:
-        return txt
-    paras = [p.strip() for p in re.split(r"\n+", txt) if p.strip()]
-    if len(paras) < 6:
-        return _sample_chapter_head_tail(txt, max_chars)
-
-    n = len(paras)
-    peak_idx: Optional[int] = None
-    best_comment_heat = -1
-    for pr in para_rows or []:
-        if str(pr.get("sentiment") or "") == "plot_hole":
-            continue
-        pidx = int(pr.get("para_index", -1))
-        cnt = int(pr.get("comment_count") or 0)
-        if 0 <= pidx < n and cnt >= 3 and cnt > best_comment_heat:
-            best_comment_heat = cnt
-            peak_idx = pidx
-
-    if peak_idx is None:
-        mid_start = max(1, n // 5)
-        mid_end = min(n - 1, max(mid_start + 1, int(n * 0.85)))
-        best_score = -1.0
-        for i in range(mid_start, mid_end):
-            p = paras[i]
-            pats = detect_structural_patterns(p)
-            quotes = p.count("“") + p.count("「")
-            act_cues = len(re.findall(r"[拳剑刀斩劈刺轰砸退碎爆冷笑沉喝]", p))
-            sc = len(pats) * 4.0 + quotes * 1.4 + act_cues * 0.8 + min(1.5, len(p) / 100.0)
-            if sc > best_score:
-                best_score = sc
-                peak_idx = i
-
-    if peak_idx is None:
-        peak_idx = n // 2
-
-    selected: set[int] = set()
-    head_budget = int(max_chars * 0.25)
-    mid_budget = int(max_chars * 0.50)
-    tail_budget = max_chars - head_budget - mid_budget
-
-    used = 0
-    for i in range(n):
-        if used >= head_budget and selected:
-            break
-        selected.add(i)
-        used += len(paras[i]) + 1
-
-    used = 0
-    left = peak_idx
-    right = peak_idx + 1
-    while (left >= 0 or right < n) and used < mid_budget:
-        progressed = False
-        if left >= 0:
-            if left not in selected:
-                selected.add(left)
-                used += len(paras[left]) + 1
-            left -= 1
-            progressed = True
-        if right < n and used < mid_budget:
-            if right not in selected:
-                selected.add(right)
-                used += len(paras[right]) + 1
-            right += 1
-            progressed = True
-        if not progressed:
-            break
-
-    used = 0
-    for i in range(n - 1, -1, -1):
-        if used >= tail_budget and i != n - 1:
-            break
-        if i not in selected:
-            selected.add(i)
-            used += len(paras[i]) + 1
-
-    ordered = sorted(selected)
-    out_parts: List[str] = []
-    prev_i = -1
-    for i in ordered:
-        if prev_i != -1 and i > prev_i + 1:
-            skipped_chars = sum(len(paras[j]) for j in range(prev_i + 1, i))
-            out_parts.append(f"…[中段略去约 {skipped_chars} 字]…")
-        out_parts.append(paras[i])
-        prev_i = i
-    return "\n\n".join(out_parts)
-
-
-def _merge_metrics_weighted(old_metrics: Dict[str, Any], new_metrics: Dict[str, Any]) -> Dict[str, Any]:
-    """Combine stylometric KPIs across initial + continued chapters by weighted chapter counts."""
-    c_old = int((old_metrics or {}).get("chapters_count") or 0)
-    c_new = int((new_metrics or {}).get("chapters_count") or 0)
-    if c_new <= 0:
-        return old_metrics or new_metrics
-    if c_old <= 0:
-        return new_metrics
-    total_c = c_old + c_new
-    total_chars = int(old_metrics.get("total_chars") or 0) + int(new_metrics.get("total_chars") or 0)
-    w_avg = lambda k, nd: round(
-        (float(old_metrics.get(k) or 0) * c_old + float(new_metrics.get(k) or 0) * c_new) / total_c, nd
-    )
-    avg_sl = w_avg("avg_sentence_len", 1)
-    short_pr = w_avg("short_para_ratio", 3)
-    dial_r = w_avg("dialogue_ratio", 3)
-    act_d = w_avg("action_density", 2)
-    if avg_sl <= 20 and short_pr >= 0.72:
-        pacing = "番茄式极速短段快节奏"
-    elif act_d >= 1.4:
-        pacing = "高动作密度强冲突流"
-    elif dial_r >= 0.42:
-        pacing = "高对话群像交锋流"
-    else:
-        pacing = "起点经典扎实铺垫流"
-    return {
-        "chapters_count": total_c,
-        "total_chars": total_chars,
-        "avg_chapter_chars": round(total_chars / max(1, total_c)),
-        "dialogue_ratio": dial_r,
-        "avg_sentence_len": avg_sl,
-        "short_para_ratio": short_pr,
-        "action_density": act_d,
-        "pacing_profile": pacing,
-    }
-
-
-def compute_chapters_metrics(chapters: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Objective stylometric & pacing KPIs calculated locally before LLM analysis."""
-    if not chapters:
-        return {
-            "chapters_count": 0,
-            "total_chars": 0,
-            "avg_chapter_chars": 0,
-            "dialogue_ratio": 0.0,
-            "avg_sentence_len": 0.0,
-            "short_para_ratio": 0.0,
-            "action_density": 0.0,
-            "pacing_profile": "无全文样本（商业元数据推演）",
-        }
-
-    joined = "\n\n".join(c["content"] for c in chapters)
-    local_meta = analyze_chunk_local(joined)
-    paras = [p.strip() for p in re.split(r"\n+", joined) if p.strip()]
-    short_paras = sum(1 for p in paras if len(p) <= 60)
-    short_para_ratio = round(short_paras / max(1, len(paras)), 3)
-    total_chars = len(re.sub(r"\s+", "", joined))
-    avg_ch_chars = round(total_chars / max(1, len(chapters)))
-
-    if local_meta["avg_sentence_len"] <= 20 and short_para_ratio >= 0.72:
-        pacing = "番茄式极速短段快节奏"
-    elif local_meta["action_density"] >= 1.4:
-        pacing = "高动作密度强冲突流"
-    elif local_meta["dialogue_ratio"] >= 0.42:
-        pacing = "高对话群像交锋流"
-    else:
-        pacing = "起点经典扎实铺垫流"
-
-    return {
-        "chapters_count": len(chapters),
-        "total_chars": total_chars,
-        "avg_chapter_chars": avg_ch_chars,
-        "dialogue_ratio": local_meta["dialogue_ratio"],
-        "avg_sentence_len": local_meta["avg_sentence_len"],
-        "short_para_ratio": short_para_ratio,
-        "action_density": local_meta["action_density"],
-        "pacing_profile": pacing,
-    }
-
-
-def _build_chapter_digest_for_prompt(
-    chapters: List[Dict[str, Any]],
-    *,
-    total_char_budget: int = 24000,
-) -> str:
-    """
-    Budget chapter text so 3/10/20/custom-N chapters fit cleanly.
-
-    The golden first three chapters are kept in full (no head/tail sampling);
-    later chapters get a much larger per-chapter cap than before and any elided
-    middle is marked explicitly so the model knows the excerpt is incomplete.
-    A global character budget keeps the final prompt from exploding on long books.
-    """
-    n = len(chapters)
-    if n <= 3:
-        per_cap = 3000
-    elif n <= 10:
-        per_cap = 2000
-    elif n <= 20:
-        per_cap = 1500
-    else:
-        per_cap = 1200
-
-    blocks: List[str] = []
-    # Reserve room for the "\n\n" join separators so the final string stays within budget.
-    effective_budget = max(0, int(total_char_budget) - 2 * max(0, len(chapters) - 1))
-    used = 0
-    for c in chapters:
-        txt = c["content"].strip()
-        ch_num = c["chapter_num"]
-        header = f"=== 第 {ch_num} 章：{c['title']}（约{len(txt)}字）===\n"
-        if ch_num <= 3:
-            # 黄金三章保留全文，不做头尾截断
-            excerpt = txt
-        elif len(txt) <= per_cap:
-            excerpt = txt
-        else:
-            head = int(per_cap * 0.58)
-            tail = per_cap - head
-            excerpt = f"{txt[:head]}\n…[中段略去约 {len(txt) - per_cap} 字]…\n{txt[-tail:]}"
-
-        remaining = max(0, effective_budget - used)
-        if remaining <= 0:
-            # 预算耗尽：后续章节不再追加（单章中段省略已在 excerpt 中显式标注）
-            break
-        block = header + excerpt
-        if len(block) <= remaining:
-            blocks.append(block)
-            used += len(block)
-        else:
-            room = remaining - len(header)
-            suffix = "\n…[受总样本预算限制，本章余下内容略去]"
-            if room <= len(suffix):
-                blocks.append(header + "[受总样本预算限制，本章正文略去]")
-            else:
-                blocks.append(header + excerpt[: room - len(suffix)] + suffix)
-            used = effective_budget
-    return "\n\n".join(blocks)
-
-
-def _compute_book_key(platform: str, book_id: str, title: str) -> str:
-    plat = (platform or "custom").strip().lower()
-    bid = (book_id or "").strip()
-    if bid:
-        return f"{plat}:{bid}"
-    return f"{plat}:{_normalize_title(title) or title.strip()}"
-
-
-def _has_valid_report_json(rec: Optional[Dict[str, Any]]) -> bool:
-    if not rec:
-        return False
-    raw = str(rec.get("report_json") or "").strip()
-    if not raw:
-        return False
-    try:
-        parsed = json.loads(raw, strict=False)
-        return isinstance(parsed, dict) and bool(parsed)
-    except Exception:
-        return False
-
-
-def _authors_compatible(a1: str, a2: str) -> bool:
-    n1 = _normalize_title(a1)
-    n2 = _normalize_title(a2)
-    if not n1 or not n2:
-        return True
-    return n1 == n2 or n1 in n2 or n2 in n1
 
 
 def _find_existing_book_report(
@@ -1982,6 +1677,9 @@ def _upsert_book_report_record(
                 now,
             ),
         )
+        from .cloud_sync_service import clear_sync_tombstone
+
+        clear_sync_tombstone(conn, "book_report", book_key)
         return int(cur.lastrowid)
 
 
@@ -2197,21 +1895,35 @@ def get_book_report(report_id: int) -> Optional[Dict[str, Any]]:
 
 
 def delete_book_report(report_id: int) -> bool:
+    from .cloud_sync_service import record_sync_tombstone
+
     with db_session() as conn:
+        row = conn.execute("SELECT book_key FROM book_deconstruct_reports WHERE id = ?", (report_id,)).fetchone()
         cur = conn.execute("DELETE FROM book_deconstruct_reports WHERE id = ?", (report_id,))
+        if row and row["book_key"]:
+            record_sync_tombstone(conn, "book_report", str(row["book_key"]))
     return cur.rowcount > 0
 
 
 def batch_delete_book_reports(report_ids: List[int]) -> int:
+    from .cloud_sync_service import record_sync_tombstone
+
     clean_ids = sorted({int(x) for x in (report_ids or []) if int(x) > 0})
     if not clean_ids:
         return 0
     placeholders = ",".join("?" for _ in clean_ids)
     with db_session() as conn:
+        rows = conn.execute(
+            f"SELECT book_key FROM book_deconstruct_reports WHERE id IN ({placeholders})",
+            clean_ids,
+        ).fetchall()
         cur = conn.execute(
             f"DELETE FROM book_deconstruct_reports WHERE id IN ({placeholders})",
             clean_ids,
         )
+        for r in rows:
+            if r["book_key"]:
+                record_sync_tombstone(conn, "book_report", str(r["book_key"]))
     return int(cur.rowcount or 0)
 
 
@@ -2378,7 +2090,13 @@ async def _extract_and_save_exemplars(
         },
     ]
     try:
-        res = await chat_completion_json(prompt, temperature=0.22, tier="fast")
+        res = await chat_completion_json(
+            prompt,
+            temperature=0.22,
+            tier="fast",
+            scene="deconstruct.exemplar_select",
+            scene_detail=f"《{book_title}》",
+        )
         items = res.get("exemplars") if isinstance(res, dict) else []
         if not isinstance(items, list) or not items:
             return 0
@@ -2613,7 +2331,13 @@ async def _reverify_high_heat_reader_feedback(
 
     try:
         res = await asyncio.wait_for(
-            chat_completion_json(prompt, temperature=0.1, tier="fast"),
+            chat_completion_json(
+                prompt,
+                temperature=0.1,
+                tier="fast",
+                scene="deconstruct.comment_sentiment",
+                scene_detail=f"{len(targets)}条高赞评论",
+            ),
             timeout=10.0,
         )
     except Exception as exc:
@@ -2731,7 +2455,13 @@ async def _run_map_reduce_beats(
         last_exc: Optional[Exception] = None
         for attempt in (1, 2):
             try:
-                res = await chat_completion_json(b_prompt, temperature=0.25, tier="fast")
+                res = await chat_completion_json(
+                    b_prompt,
+                    temperature=0.25,
+                    tier="fast",
+                    scene="deconstruct.chapter_batch",
+                    scene_detail=f"《{book_title}》批次{b_idx}/{len(batches)}",
+                )
                 if isinstance(res, dict):
                     if isinstance(res.get("beats"), list):
                         beats.extend(b for b in res["beats"] if isinstance(b, dict))
@@ -3028,18 +2758,86 @@ async def deconstruct_rank_item(
             progress_detail=f"正在由模型深度拆解《{item['title']}》前 {actual_ch} 章商业结构...",
         )
 
+        # Keep the full JSON schema & rubrics inside the static system prompt so batch deconstruction
+        # shares a ~1,000+ token identical prefix and triggers DeepSeek / Qwen Prompt Prefix Caching.
         prompt = [
             {
                 "role": "system",
                 "content": (
                     "你是起点白金责编兼番茄百万爆款主编，精通商业包装三件套、S级关系改变金手指、期待感阶梯与三幕节奏曲线。\n"
                     "【证据锚定铁律】：所有拆解结论必须引用样本中的具体角色名、道具/能力名、事件或客观指标，严禁输出“节奏紧凑、冲突激烈”等空泛套话！\n"
-                    "请严格返回合法 JSON 对象（字符串内部换行用 \\n 表示，不要输出未转义双引号或额外说明）。"
+                    "请严格返回合法 JSON 对象（字符串内部换行用 \\n 表示，不要输出未转义双引号或额外说明），必须严格遵循以下 JSON 结构：\n"
+                    "{\n"
+                    '  "summary_verdict": "一句话核心商业判断（为什么这本书能上榜、最核心的吸量/留存武器是什么）",\n'
+                    '  "commercial_packaging": {\n'
+                    '    "title_formula": "书名钩子拆解（切口+反差+期待感）",\n'
+                    '    "logline": "一句话核心卖点",\n'
+                    '    "target_audience": "精准读者画像与情绪痛点",\n'
+                    '    "goldfinger_grade": "S级/A级/B级及原因（评估金手指是否真正改变了人与人的社会/利益关系）",\n'
+                    '    "goldfinger_loop": "金手指获取 -> 消耗/升级 -> 装逼/变现闭环"\n'
+                    "  },\n"
+                    '  "golden_three_chapters": {\n'
+                    '    "ch1": "第1章手术（切入视角、立危方式、信息差、结尾钩子）",\n'
+                    '    "ch2": "第2章手术（金手指激活/初次破局、情绪释放点）",\n'
+                    '    "ch3": "第3章手术（首次小高潮验证、新矛盾抛出、首轮留存锚点）"\n'
+                    "  },\n"
+                    '  "chapter_beats": [\n'
+                    "    {\n"
+                    '      "chapter_num": 1,\n'
+                    '      "title": "章名或阶段名",\n'
+                    '      "role": "立危开篇/压抑铺垫/金手指激活/小高潮打脸/悬念断章",\n'
+                    '      "setup_cost": "本章铺垫的困境、压抑或代价",\n'
+                    '      "info_asymmetry": "主角已知但配角不知的关键信息差",\n'
+                    '      "conflict": "本章节核心矛盾（须指明具体角色与事件）",\n'
+                    '      "payoff": "本章节爽点或实质收益兑现",\n'
+                    '      "hook": "章末断章钩子",\n'
+                    '      "pacing_score": 8\n'
+                    "    }\n"
+                    "  ],\n"
+                    '  "pacing_and_expectation": {\n'
+                    '    "climax_cycle": "爽点节奏周期（例如：每2-3章一小爽，每8-10章一大高潮）",\n'
+                    '    "expectation_ladder": "长/中/短期期待感如何嵌套铺设",\n'
+                    '    "reaction_chain": "配角反应链与情绪放大特色"\n'
+                    "  },\n"
+                    '  "world_and_characters": {\n'
+                    '    "protagonist_profile": "主角人设底色、性格反差与行为准则（附具体事件证据）",\n'
+                    '    "antagonist_and_cast": "初期对手利益动机与功能型配角配置",\n'
+                    '    "world_hook": "世界观独特切口与力量/资源刻度尺"\n'
+                    "  },\n"
+                    '  "style_dna_rules": [\n'
+                    '    "可直接注入写作台执行的硬文风规则 1（如：动作句长、对话占比、感官细节偏好与禁区）",\n'
+                    '    "可直接注入写作台执行的硬文风规则 2",\n'
+                    '    "可直接注入写作台执行的硬文风规则 3"\n'
+                    "  ],\n"
+                    '  "scene_style_dna": {\n'
+                    '    "global": "全局视角、句长习惯与核心禁忌（80字内）",\n'
+                    '    "battle": "战斗/动作场景写法特征（未出现可留空）",\n'
+                    '    "dialogue": "群像对话口癖与潜台词特征（未出现可留空）",\n'
+                    '    "thrill": "爆发/打脸/反转释放节奏特征（未出现可留空）",\n'
+                    '    "daily": "日常/发育/交易烟火气特征（未出现可留空）",\n'
+                    '    "suspense": "悬疑/压迫/钩子铺设特征（未出现可留空）",\n'
+                    '    "scene": "环境与人物交互描写特征（未出现可留空）"\n'
+                    "  },\n"
+                    '  "reusable_formulas": [\n'
+                    '    "可直接复用的开篇/桥段仿写公式 1（剥离原著专有名词，给出 4 步骨架）",\n'
+                    '    "可直接复用的开篇/桥段仿写公式 2",\n'
+                    '    "仿写避坑与毒点禁忌"\n'
+                    "  ],\n"
+                    '  "reader_feedback_audit": {\n'
+                    '    "sentiment_summary": "结合真实读者书评/段评（若无真实评论则基于样本客观研判）总结核心口碑亮点与主要争议点",\n'
+                    '    "validated_highlights": [\n'
+                    '      {"chapter_num": 1, "excerpt_hint": "触发读者高赞/热议的具体情节或句段", "heat_signal": "评论热度/好评证据", "why_it_works": "从情绪/节奏/信息差拆解为何写得精彩"}\n'
+                    "    ],\n"
+                    '    "poison_points": [\n'
+                    '      {"location": "第X章或整体", "issue": "读者集中吐槽的毒点/逻辑漏洞/劝退点", "reader_evidence": "代表性读者原话或具体问题证据", "avoidance_rule": "仿写与创作时可直接执行的避坑硬规"}\n'
+                    "    ]\n"
+                    "  }\n"
+                    "}"
                 ),
             },
             {
                 "role": "user",
-                "content": f"""请对以下作品执行【前 {actual_ch} 章专业商业拆书】：
+                "content": f"""请对以下作品执行【前 {actual_ch} 章专业商业拆书】，并按系统规定的 JSON 结构输出（确保 `chapter_beats` 覆盖前 {actual_ch} 章）：
 - 所属平台与榜单：{platform_label} · {item.get('source_name', '')}（排名 #{item['rank_num']}）
 - 书名：《{item['title']}》
 - 作者：{item.get('author') or '未知'}
@@ -3049,82 +2847,26 @@ async def deconstruct_rank_item(
 - 样本状态：{source_note}
 
 【正文样本】
-{chapter_digest}{reader_feedback_block}
-
-请严格返回以下 JSON 结构（确保 `chapter_beats` 覆盖前 {actual_ch} 章）：
-{{
-  "summary_verdict": "一句话核心商业判断（为什么这本书能上榜、最核心的吸量/留存武器是什么）",
-  "commercial_packaging": {{
-    "title_formula": "书名钩子拆解（切口+反差+期待感）",
-    "logline": "一句话核心卖点",
-    "target_audience": "精准读者画像与情绪痛点",
-    "goldfinger_grade": "S级/A级/B级及原因（评估金手指是否真正改变了人与人的社会/利益关系）",
-    "goldfinger_loop": "金手指获取 -> 消耗/升级 -> 装逼/变现闭环"
-  }},
-  "golden_three_chapters": {{
-    "ch1": "第1章手术（切入视角、立危方式、信息差、结尾钩子）",
-    "ch2": "第2章手术（金手指激活/初次破局、情绪释放点）",
-    "ch3": "第3章手术（首次小高潮验证、新矛盾抛出、首轮留存锚点）"
-  }},
-  "chapter_beats": [
-    {{
-      "chapter_num": 1,
-      "title": "章名或阶段名",
-      "role": "立危开篇/压抑铺垫/金手指激活/小高潮打脸/悬念断章",
-      "setup_cost": "本章铺垫的困境、压抑或代价",
-      "info_asymmetry": "主角已知但配角不知的关键信息差",
-      "conflict": "本章节核心矛盾（须指明具体角色与事件）",
-      "payoff": "本章节爽点或实质收益兑现",
-      "hook": "章末断章钩子",
-      "pacing_score": 8
-    }}
-  ],
-  "pacing_and_expectation": {{
-    "climax_cycle": "爽点节奏周期（例如：每2-3章一小爽，每8-10章一大高潮）",
-    "expectation_ladder": "长/中/短期期待感如何嵌套铺设",
-    "reaction_chain": "配角反应链与情绪放大特色"
-  }},
-  "world_and_characters": {{
-    "protagonist_profile": "主角人设底色、性格反差与行为准则（附具体事件证据）",
-    "antagonist_and_cast": "初期对手利益动机与功能型配角配置",
-    "world_hook": "世界观独特切口与力量/资源刻度尺"
-  }},
-  "style_dna_rules": [
-    "可直接注入写作台执行的硬文风规则 1（如：动作句长、对话占比、感官细节偏好与禁区）",
-    "可直接注入写作台执行的硬文风规则 2",
-    "可直接注入写作台执行的硬文风规则 3"
-  ],
-  "scene_style_dna": {{
-    "global": "全局视角、句长习惯与核心禁忌（80字内）",
-    "battle": "战斗/动作场景写法特征（未出现可留空）",
-    "dialogue": "群像对话口癖与潜台词特征（未出现可留空）",
-    "thrill": "爆发/打脸/反转释放节奏特征（未出现可留空）",
-    "daily": "日常/发育/交易烟火气特征（未出现可留空）",
-    "suspense": "悬疑/压迫/钩子铺设特征（未出现可留空）",
-    "scene": "环境与人物交互描写特征（未出现可留空）"
-  }},
-  "reusable_formulas": [
-    "可直接复用的开篇/桥段仿写公式 1（剥离原著专有名词，给出 4 步骨架）",
-    "可直接复用的开篇/桥段仿写公式 2",
-    "仿写避坑与毒点禁忌"
-  ],
-  "reader_feedback_audit": {{
-    "sentiment_summary": "结合真实读者书评/段评（若无真实评论则基于样本客观研判）总结核心口碑亮点与主要争议点",
-    "validated_highlights": [
-      {{"chapter_num": 1, "excerpt_hint": "触发读者高赞/热议的具体情节或句段", "heat_signal": "评论热度/好评证据", "why_it_works": "从情绪/节奏/信息差拆解为何写得精彩"}}
-    ],
-    "poison_points": [
-      {{"location": "第X章或整体", "issue": "读者集中吐槽的毒点/逻辑漏洞/劝退点", "reader_evidence": "代表性读者原话或具体问题证据", "avoidance_rule": "仿写与创作时可直接执行的避坑硬规"}}
-    ]
-  }}
-}}""",
+{chapter_digest}{reader_feedback_block}""",
             },
         ]
 
         async def _run_main_report() -> str:
-            r = await chat_completion(prompt, temperature=0.3, tier="architect")
+            r = await chat_completion(
+                prompt,
+                temperature=0.3,
+                tier="architect",
+                scene="deconstruct.book_dna",
+                scene_detail=f"《{item['title']}》前{chapter_count}章",
+            )
             if not r or not r.strip():
-                r = await chat_completion(prompt, temperature=0.3, tier="writer")
+                r = await chat_completion(
+                    prompt,
+                    temperature=0.3,
+                    tier="writer",
+                    scene="deconstruct.book_dna",
+                    scene_detail=f"《{item['title']}》前{chapter_count}章",
+                )
             return r
 
         # Concurrently generate main commercial report + extract real highlight exemplars (weighted by reader heat if enabled)
@@ -3633,9 +3375,48 @@ async def _run_continue_deconstruct(
             {
                 "role": "system",
                 "content": (
-                    "你是起点白金责编兼番茄百万爆款主编。现在需要在已有拆书报告的基础上，**继续拆解后续章节（第 "
-                    f"{start_ch} 至第 {end_ch} 章）**，并将新发现融入原报告。\n"
-                    "请严格返回合法 JSON 对象（字符串内部换行用 \\n 表示）。"
+                    "你是起点白金责编兼番茄百万爆款主编。现在需要在已有拆书报告的基础上，**继续拆解后续章节**，并将新发现融入原报告。\n"
+                    "请严格返回合法 JSON 对象（字符串内部换行用 \\n 表示，不要输出额外说明），必须遵循以下结构：\n"
+                    "{\n"
+                    '  "updated_summary_verdict": "结合后续章节后的升级版一句话核心商业判断",\n'
+                    '  "new_chapter_beats": [\n'
+                    "    {\n"
+                    '      "chapter_num": 4,\n'
+                    '      "title": "章名或阶段名",\n'
+                    '      "role": "剧情定位",\n'
+                    '      "setup_cost": "铺垫困境或代价",\n'
+                    '      "info_asymmetry": "信息差落差",\n'
+                    '      "conflict": "核心矛盾（须指明具体角色与事件）",\n'
+                    '      "payoff": "爽点或收益兑现",\n'
+                    '      "hook": "章末断章钩子",\n'
+                    '      "pacing_score": 8\n'
+                    "    }\n"
+                    "  ],\n"
+                    '  "updated_pacing_and_expectation": {\n'
+                    '    "climax_cycle": "更新后的爽点节奏周期",\n'
+                    '    "expectation_ladder": "中后期期待感阶梯升级方式",\n'
+                    '    "reaction_chain": "群像反应链与情绪放大规律"\n'
+                    "  },\n"
+                    '  "updated_world_and_characters": {\n'
+                    '    "protagonist_profile": "主角最新成长与行为变化（无新变化可留空）",\n'
+                    '    "antagonist_and_cast": "新登场反派/配角与势力格局变化（无新变化可留空）",\n'
+                    '    "world_hook": "中后期世界观/力量刻度扩展（无新变化可留空）"\n'
+                    "  },\n"
+                    '  "new_style_dna_rules": ["本批次续拆新总结的可执行文风/节奏硬规"],\n'
+                    '  "scene_style_dna": {\n'
+                    '    "battle": "续拆章节新观察到的战斗写法（无则留空）",\n'
+                    '    "dialogue": "续拆章节新观察到的对话写法（无则留空）",\n'
+                    '    "thrill": "续拆章节新观察到的爆发/反转写法（无则留空）",\n'
+                    '    "suspense": "续拆章节新观察到的悬疑钩子写法（无则留空）"\n'
+                    "  },\n"
+                    '  "new_reusable_formulas": ["本批次续拆新提炼的可复用桥段/推进公式"],\n'
+                    '  "new_validated_highlights": [\n'
+                    '    {"chapter_num": 4, "excerpt_hint": "结合读者反馈或高能正文确认的精彩桥段", "heat_signal": "读者好评或热度信号", "why_it_works": "精彩原因"}\n'
+                    "  ],\n"
+                    '  "new_poison_points": [\n'
+                    '    {"location": "第X–Y章", "issue": "续拆阶段新暴露的读者吐槽毒点或节奏硬伤（无则空数组）", "reader_evidence": "具体读者证据或文本问题", "avoidance_rule": "避坑硬规"}\n'
+                    "  ]\n"
+                    "}"
                 ),
             },
             {
@@ -3647,63 +3428,29 @@ async def _run_continue_deconstruct(
 【前序最近章节节拍】
 {prev_tail_summary}
 
-【本次续拆范围】：第 {start_ch} 章 至 第 {end_ch} 章
+【本次续拆范围】：第 {start_ch} 章 至 第 {end_ch} 章（请确保 `new_chapter_beats` 的 `chapter_num` 覆盖第 {start_ch}–{end_ch} 章）
 【样本状态】：{source_note}
 【后续章节样本】：
-{chapter_digest}
-
-请严格返回以下 JSON 对象：
-{{
-  "updated_summary_verdict": "结合第 1–{end_ch} 章后的升级版一句话核心商业判断",
-  "new_chapter_beats": [
-    {{
-      "chapter_num": {start_ch},
-      "title": "章名或阶段名",
-      "role": "剧情定位",
-      "setup_cost": "铺垫困境或代价",
-      "info_asymmetry": "信息差落差",
-      "conflict": "核心矛盾（须指明具体角色与事件）",
-      "payoff": "爽点或收益兑现",
-      "hook": "章末断章钩子",
-      "pacing_score": 8
-    }}
-  ],
-  "updated_pacing_and_expectation": {{
-    "climax_cycle": "更新后的爽点节奏周期",
-    "expectation_ladder": "中后期期待感阶梯升级方式",
-    "reaction_chain": "群像反应链与情绪放大规律"
-  }},
-  "updated_world_and_characters": {{
-    "protagonist_profile": "主角最新成长与行为变化（无新变化可留空）",
-    "antagonist_and_cast": "新登场反派/配角与势力格局变化（无新变化可留空）",
-    "world_hook": "中后期世界观/力量刻度扩展（无新变化可留空）"
-  }},
-  "new_style_dna_rules": [
-    "第 {start_ch}–{end_ch} 章新总结的可执行文风/节奏硬规"
-  ],
-  "scene_style_dna": {{
-    "battle": "续拆章节新观察到的战斗写法（无则留空）",
-    "dialogue": "续拆章节新观察到的对话写法（无则留空）",
-    "thrill": "续拆章节新观察到的爆发/反转写法（无则留空）",
-    "suspense": "续拆章节新观察到的悬疑钩子写法（无则留空）"
-  }},
-  "new_reusable_formulas": [
-    "第 {start_ch}–{end_ch} 章新提炼的可复用桥段/推进公式"
-  ],
-  "new_validated_highlights": [
-    {{"chapter_num": {start_ch}, "excerpt_hint": "结合读者反馈或高能正文确认的精彩桥段", "heat_signal": "读者好评或热度信号", "why_it_works": "精彩原因"}}
-  ],
-  "new_poison_points": [
-    {{"location": "第{start_ch}–{end_ch}章", "issue": "续拆阶段新暴露的读者吐槽毒点或节奏硬伤（无则空数组）", "reader_evidence": "具体读者证据或文本问题", "avoidance_rule": "避坑硬规"}}
-  ]
-}}""",
+{chapter_digest}""",
             },
         ]
 
         async def _run_continue_report() -> str:
-            r = await chat_completion(prompt, temperature=0.3, tier="architect")
+            r = await chat_completion(
+                prompt,
+                temperature=0.3,
+                tier="architect",
+                scene="deconstruct.book_dna_merge",
+                scene_detail=f"《{rec['title']}》第{start_ch}-{end_ch}章",
+            )
             if not r or not r.strip():
-                r = await chat_completion(prompt, temperature=0.3, tier="writer")
+                r = await chat_completion(
+                    prompt,
+                    temperature=0.3,
+                    tier="writer",
+                    scene="deconstruct.book_dna_merge",
+                    scene_detail=f"《{rec['title']}》第{start_ch}-{end_ch}章",
+                )
             return r
 
         if chapters:
@@ -4123,9 +3870,21 @@ async def generate_board_trend_report(
     ]
 
     try:
-        report_md = await chat_completion(prompt, temperature=0.45, tier="architect")
+        report_md = await chat_completion(
+            prompt,
+            temperature=0.45,
+            tier="architect",
+            scene="trends.wind_report",
+            scene_detail=f"{list_row['source_name'] if list_row else ''}"[:60],
+        )
         if not report_md or not report_md.strip():
-            report_md = await chat_completion(prompt, temperature=0.45, tier="writer")
+            report_md = await chat_completion(
+                prompt,
+                temperature=0.45,
+                tier="writer",
+                scene="trends.wind_report",
+                scene_detail=f"{list_row['source_name'] if list_row else ''}"[:60],
+            )
         if not report_md or not report_md.strip():
             raise ValueError("模型返回榜单风向为空，请检查模型配置")
     except Exception as exc:
@@ -4347,21 +4106,38 @@ def rename_trend_wind_report(report_id: int, title: str) -> Optional[Dict[str, A
 
 
 def delete_trend_wind_report(report_id: int) -> bool:
+    from .cloud_sync_service import record_sync_tombstone
+
     with db_session() as conn:
+        row = conn.execute(
+            "SELECT title, created_at FROM trend_wind_reports WHERE id = ?",
+            (report_id,),
+        ).fetchone()
         cur = conn.execute("DELETE FROM trend_wind_reports WHERE id = ?", (report_id,))
+        if row and row["title"]:
+            record_sync_tombstone(conn, "wind_report", f"{row['title']}||{row['created_at']}")
     return cur.rowcount > 0
 
 
 def batch_delete_trend_wind_reports(report_ids: List[int]) -> int:
+    from .cloud_sync_service import record_sync_tombstone
+
     clean_ids = sorted({int(x) for x in (report_ids or []) if int(x) > 0})
     if not clean_ids:
         return 0
     placeholders = ",".join("?" for _ in clean_ids)
     with db_session() as conn:
+        rows = conn.execute(
+            f"SELECT title, created_at FROM trend_wind_reports WHERE id IN ({placeholders})",
+            clean_ids,
+        ).fetchall()
         cur = conn.execute(
             f"DELETE FROM trend_wind_reports WHERE id IN ({placeholders})",
             clean_ids,
         )
+        for r in rows:
+            if r["title"]:
+                record_sync_tombstone(conn, "wind_report", f"{r['title']}||{r['created_at']}")
     return int(cur.rowcount or 0)
 
 

@@ -68,7 +68,12 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
   void initState() {
     super.initState();
     _phoneDetailOpen = widget.initialDetailOpen && widget.activeProjectId != null;
+    ObjectStorageService.instance.syncRevision.addListener(_onCloudSyncUpdated);
     _loadProjects();
+  }
+
+  void _onCloudSyncUpdated() {
+    if (mounted) _loadProjects();
   }
 
   @override
@@ -84,6 +89,7 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
 
   @override
   void dispose() {
+    ObjectStorageService.instance.syncRevision.removeListener(_onCloudSyncUpdated);
     _assetCtrl.dispose();
     _styleSampleCtrl.dispose();
     _phoneSearchCtrl.dispose();
@@ -184,7 +190,14 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
     var acc = '';
     try {
       final msgs = WebnovelEngine.buildStyleExtractMessages(_styleSampleCtrl.text, sceneType: target);
-      await for (final tok in _llm.streamChatCompletion(settings, msgs, tier: 'architect', temperature: 0.5)) {
+      await for (final tok in _llm.streamChatCompletion(
+        settings,
+        msgs,
+        tier: 'architect',
+        temperature: 0.5,
+        scene: 'project.extract_style',
+        sceneDetail: '场景:$target',
+      )) {
         acc += tok;
         if (mounted) setState(() => _assetCtrl.text = acc);
       }
@@ -222,6 +235,13 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
       _ => '分卷故事卡与高潮反推细纲',
     };
 
+    final assetScene = switch (_assetTab) {
+      0 => 'project.generate_world_bible',
+      1 => 'project.generate_characters',
+      2 => 'project.generate_total_outline',
+      _ => 'project.generate_volume_outlines',
+    };
+
     setState(() => _generatingAsset = true);
     try {
       final result = await _llm.chatCompletion(
@@ -239,6 +259,8 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
         ],
         tier: 'architect',
         temperature: 0.7,
+        scene: assetScene,
+        sceneDetail: '《${p.title}》',
       );
       if (!mounted) return;
       _assetCtrl.text = result;
@@ -454,6 +476,8 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
           ],
           tier: 'fast',
           temperature: 0.35,
+          scene: 'project.smart_import',
+          sceneDetail: '《$bookTitle》',
         );
         final match = RegExp(r'\{[\s\S]*\}').firstMatch(raw);
         if (match != null) {
@@ -867,6 +891,14 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
         ? '书名：《${p.title}》\n现有内容：\n${contentCtrl?.text ?? _wizContent}\n\n修改意见：$instruction'
         : '书名：《${p.title}》\n流派：${p.genre}\n核心卖点：${p.logline}\n已有世界观：${p.worldBible}\n已有角色：${p.characterMatrix}\n\n请生成高质量的《$tabName》。';
 
+    final wizScene = revise
+        ? 'project.revise_asset'
+        : switch (tabIdx) {
+            0 => 'project.generate_world_bible',
+            1 => 'project.generate_characters',
+            2 => 'project.generate_total_outline',
+            _ => 'project.generate_volume_outlines',
+          };
     var acc = '';
     try {
       await for (final tok in _llm.streamChatCompletion(
@@ -877,6 +909,8 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
         ],
         tier: 'architect',
         temperature: 0.72,
+        scene: wizScene,
+        sceneDetail: '《${p.title}》$tabName',
       )) {
         acc += tok;
         _wizContent = acc;
@@ -2781,6 +2815,8 @@ class _GachaDialogState extends State<_GachaDialog> {
         ],
         tier: 'architect',
         temperature: 0.85,
+        scene: 'project.gacha_generate',
+        sceneDetail: '${_genre.isEmpty ? '不限' : _genre} ($_count张)',
       );
       final match = RegExp(r'\{[\s\S]*\}').firstMatch(raw);
       if (match == null) throw Exception('未能解析 JSON');
@@ -3199,7 +3235,14 @@ class _ArchitectChatDialogState extends State<_ArchitectChatDialog> {
         'content':
             '你是金牌网文策划编辑，通过对话引导作者完成立项五步向导（卖点金手指/世界观/人物关系/天地双线总纲/黄金三章）。保持条理清晰、精炼有建设性；聊透后提示作者可点击「对话完成 · 一键立项」。',
       };
-      final reply = await _llm.chatCompletion(settings, [sys, ..._messages], tier: 'architect', temperature: 0.75);
+      final reply = await _llm.chatCompletion(
+        settings,
+        [sys, ..._messages],
+        tier: 'architect',
+        temperature: 0.75,
+        scene: 'project.gacha_consultant',
+        sceneDetail: '立项对话',
+      );
       if (!mounted) return;
       setState(() => _messages.add({'role': 'assistant', 'content': reply}));
     } catch (e) {
@@ -3232,6 +3275,8 @@ class _ArchitectChatDialogState extends State<_ArchitectChatDialog> {
         ],
         tier: 'architect',
         temperature: 0.35,
+        scene: 'project.gacha_crystallize',
+        sceneDetail: '对话立项',
       );
       final match = RegExp(r'\{[\s\S]*\}').firstMatch(raw);
       if (match == null) throw Exception('未能从对话中提取立项 JSON');

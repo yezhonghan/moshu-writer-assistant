@@ -1695,4 +1695,550 @@ void main() {
     expect(overused.contains('不知道'), isFalse);
     expect(overused.contains('这一刻'), isFalse);
   });
+
+  test('Fanqie App show_type=511 new-book parser, SSOT rules JSON loader, and incremental cloud sync merge', () async {
+    // 1. Fanqie App 新书榜 (algo_type=108, show_type=511) nested sub-cells + DFS JSON-string fallback
+    final nested511 = jsonEncode({
+      'code': 0,
+      'data': {
+        'cell_view': {
+          'show_type': 511,
+          'cell_name': '新书榜',
+          'sub_cells': [
+            {
+              'card_list': [
+                {
+                  'book_data': [
+                    {
+                      'book_id': '7799001122',
+                      'book_name': '我在诡异世界修仙',
+                      'author': '青灯客',
+                      'category': '玄幻脑洞',
+                      'word_number': '126000',
+                      'rank_score': '980万新书热度',
+                    },
+                    {
+                      'bookId': '7799003344',
+                      'bookName': '大明开局退婚锦衣卫',
+                      'authorName': '墨山河',
+                      'wordNumber': '89000',
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    final parsed511 = MobileIntelLogService.parseFanqieAppRankJson(nested511, algoType: '108', topN: 20);
+    expect(parsed511.length, 2);
+    expect(parsed511[0]['title'], '我在诡异世界修仙');
+    expect(parsed511[1]['title'], '大明开局退婚锦衣卫');
+
+    final deep511 = jsonEncode({
+      'code': 0,
+      'data': {
+        'cell_view': {
+          'show_type': 511,
+          'extra_blob': jsonEncode({
+            'wrapped': [
+              {'book_id': '7799005566', 'book_name': '序列零号玩家', 'author': '深空行者', 'word_number': '150000'},
+            ],
+          }),
+        },
+      },
+    });
+    final parsedDeep = MobileIntelLogService.parseFanqieAppRankJson(deep511, algoType: '108', topN: 10);
+    expect(parsedDeep.length, 1);
+    expect(parsedDeep.first['title'], '序列零号玩家');
+
+    // 2. P0 SSOT rules file loads cleanly from assets/engine_rules.json
+    final rulesFile = File('assets/engine_rules.json');
+    expect(rulesFile.existsSync(), isTrue);
+    expect(WebnovelEngine.loadRulesFromJsonString(rulesFile.readAsStringSync()), isTrue);
+    expect(WebnovelEngine.resolveGenreTrack('规则怪谈')['key'], 'suspense_mystery');
+    expect(WebnovelEngine.getSceneSamplingParams('battle')['temperature'], closeTo(0.72, 0.001));
+
+    // 3. P1a Incremental cloud sync preserves newer local chapter & skips unchanged chapters
+    final db = LocalDbService.instance;
+    final created = await db.createProject(
+      NovelProject(
+        title: '移动端增量同步测试',
+        genre: '悬疑诡异',
+        logline: '本地较新核心梗',
+        createdAt: '2026-12-20T10:00:00',
+        updatedAt: '2026-12-23T12:00:00',
+      ),
+    );
+    await db.createChapter(
+      Chapter(
+        projectId: created.id!,
+        chapterNum: 1,
+        title: '第1章 本地新版',
+        content: '本地较新的第一章正文。',
+        updatedAt: '2026-12-23T12:00:00',
+      ),
+    );
+    await db.createChapter(
+      Chapter(
+        projectId: created.id!,
+        chapterNum: 2,
+        title: '第2章 本地旧版',
+        content: '本地较旧的第二章正文。',
+        updatedAt: '2026-12-21T08:00:00',
+      ),
+    );
+    final bundle = <String, dynamic>{
+      'projects': [
+        {
+          'project': {
+            'title': '移动端增量同步测试',
+            'genre': '悬疑诡异',
+            'logline': '远端旧核心梗',
+            'world_bible': '远端补齐世界观',
+            'updated_at': '2026-12-22T09:00:00',
+          },
+          'chapters': [
+            {
+              'chapter_num': 1,
+              'title': '第1章 远端旧版',
+              'content': '远端较旧的第一章正文。',
+              'updated_at': '2026-12-22T09:00:00',
+            },
+            {
+              'chapter_num': 2,
+              'title': '第2章 远端新版',
+              'content': '远端较新的第二章正文。',
+              'updated_at': '2026-12-23T10:00:00',
+            },
+          ],
+        },
+      ],
+    };
+    final s1 = await ObjectStorageService.instance.applyWorkspaceBundle(bundle, db);
+    expect(s1['conflicts_preserved'], 2);
+    expect(s1['updated_chapters'], 1);
+    final mergedProj = await db.getProject(created.id!);
+    expect(mergedProj!.logline, '本地较新核心梗');
+    expect(mergedProj.worldBible, '远端补齐世界观');
+    final mergedChs = await db.listChapters(created.id!);
+    expect(mergedChs.firstWhere((c) => c.chapterNum == 1).content, '本地较新的第一章正文。');
+    expect(mergedChs.firstWhere((c) => c.chapterNum == 2).content, '远端较新的第二章正文。');
+  });
+
+  test('MobileIntelLogService records AI usage logs with scene/model/cache tokens and supports filter & CSV/JSON export', () async {
+    final svc = MobileIntelLogService.instance;
+    await svc.clearLlmMetrics();
+
+    await svc.recordLlmUsage(
+      tier: 'writer',
+      model: 'deepseek-chat',
+      callType: 'stream',
+      latencyMs: 1450,
+      promptTokens: 3000,
+      completionTokens: 600,
+      cachedTokens: 2100,
+      cacheCreationTokens: 120,
+      scene: 'writer.generate_expand_outline',
+      sceneDetail: 'expand_outline (battle)',
+      ok: true,
+    );
+    await svc.recordLlmUsage(
+      tier: 'architect',
+      model: 'deepseek-reasoner',
+      callType: 'chat',
+      latencyMs: 3200,
+      promptTokens: 1500,
+      completionTokens: 400,
+      cachedTokens: 0,
+      reasoningTokens: 280,
+      scene: 'deconstruct.book_dna',
+      sceneDetail: '《测试榜书》',
+      ok: true,
+    );
+
+    final all = await svc.getLlmMetricsSummary(limit: 50);
+    expect(all['total_calls'], 2);
+    expect(all['total_prompt_tokens'], 4500);
+    expect(all['total_completion_tokens'], 1000);
+    expect(all['total_cached_tokens'], 2100);
+    expect(all['total_cache_creation_tokens'], 120);
+    expect(all['total_reasoning_tokens'], 280);
+    expect(all['total_tokens'], 5500);
+    expect((all['by_model'] as List).length, 2);
+    expect((all['by_scene'] as List).length, 2);
+    expect((all['by_day'] as List).length, 1);
+
+    final byScene = await svc.getLlmMetricsSummary(scene: 'deconstruct.book_dna');
+    expect(byScene['total_calls'], 1);
+    final firstItem = (byScene['items'] as List).first as Map<String, dynamic>;
+    expect(firstItem['scene_label'], '全书爆款DNA合成');
+    expect(firstItem['scene_detail'], '《测试榜书》');
+
+    final csv = await svc.exportLlmUsage(fmt: 'csv', model: 'deepseek-chat');
+    expect(csv.filename.endsWith('.csv'), isTrue);
+    expect(csv.content, contains('deepseek-chat'));
+    expect(csv.content, contains('按纲扩写正文'));
+    expect(csv.content, isNot(contains('deepseek-reasoner')));
+
+    final jsonExp = await svc.exportLlmUsage(fmt: 'json');
+    expect(jsonExp.filename.endsWith('.json'), isTrue);
+    expect(jsonExp.content, contains('deconstruct.book_dna'));
+
+    expect(await svc.clearLlmMetrics(), 2);
+    expect((await svc.getLlmMetricsSummary())['total_calls'], 0);
+  });
+
+  test('Thinking mode routing, multi-rule cost evaluation (peak/off-peak & context tiers) & auto cloud sync config', () async {
+    // 1. Thinking mode auto routing for DeepSeek V4/Flash & explicit Qwen enable_thinking
+    final autoSettings = AppSettings(
+      architectThinkingMode: 'auto',
+      writerThinkingMode: 'auto',
+      fastThinkingMode: 'auto',
+    );
+    final archCtrl = LlmClientService.resolveThinkingControl(autoSettings, 'architect', 'deepseek-flash');
+    expect(archCtrl.thinkingActive, isTrue);
+    expect(archCtrl.extraParams, {'thinking': {'type': 'enabled'}});
+
+    final writerCtrl = LlmClientService.resolveThinkingControl(autoSettings, 'writer', 'deepseek-v4-flash');
+    expect(writerCtrl.thinkingActive, isFalse);
+    expect(writerCtrl.extraParams, {'thinking': {'type': 'disabled'}});
+
+    final fastCtrl = LlmClientService.resolveThinkingControl(autoSettings, 'fast', 'deepseek-v4-pro');
+    expect(fastCtrl.thinkingActive, isFalse);
+    expect(fastCtrl.extraParams, {'thinking': {'type': 'disabled'}});
+
+    final legacyCtrl = LlmClientService.resolveThinkingControl(autoSettings, 'writer', 'deepseek-chat');
+    expect(legacyCtrl.extraParams, isNull);
+    expect(legacyCtrl.thinkingActive, isNull);
+
+    final qwenOn = LlmClientService.resolveThinkingControl(
+      AppSettings(architectThinkingMode: 'enabled'),
+      'architect',
+      'qwen-flash',
+    );
+    expect(qwenOn.extraParams, {'enable_thinking': true});
+    expect(qwenOn.thinkingActive, isTrue);
+
+    final defaultCtrl = LlmClientService.resolveThinkingControl(
+      AppSettings(architectThinkingMode: 'default'),
+      'architect',
+      'deepseek-flash',
+    );
+    expect(defaultCtrl.extraParams, isNull);
+
+    // 2. Peak / off-peak & context-length tier pricing engine
+    final rules = MobileIntelUsageExt.defaultLlmPricingRules();
+    final dsPeak = MobileIntelUsageExt.evaluateCallCostRmb(
+      model: 'deepseek-flash',
+      promptTokens: 1000000,
+      cachedTokens: 500000,
+      cacheCreationTokens: 0,
+      completionTokens: 1000000,
+      reasoningTokens: 0,
+      createdAt: '2026-12-24T10:30:00',
+      rules: rules,
+    );
+    expect(dsPeak.matched, isTrue);
+    expect(dsPeak.cost, closeTo(9.02, 0.001));
+    expect(dsPeak.offPeakSaved, closeTo(0.0, 0.001));
+    expect(dsPeak.badge, contains('高峰时段'));
+
+    final dsOff = MobileIntelUsageExt.evaluateCallCostRmb(
+      model: 'deepseek-flash',
+      promptTokens: 1000000,
+      cachedTokens: 500000,
+      cacheCreationTokens: 0,
+      completionTokens: 1000000,
+      reasoningTokens: 0,
+      createdAt: '2026-12-24T21:00:00',
+      rules: rules,
+    );
+    expect(dsOff.matched, isTrue);
+    expect(dsOff.cost, closeTo(4.51, 0.001));
+    expect(dsOff.offPeakSaved, closeTo(4.51, 0.001));
+    expect(dsOff.badge, contains('空闲时段'));
+
+    final qwenTier2 = MobileIntelUsageExt.evaluateCallCostRmb(
+      model: 'qwen-flash',
+      promptTokens: 200000,
+      cachedTokens: 0,
+      cacheCreationTokens: 0,
+      completionTokens: 10000,
+      reasoningTokens: 0,
+      createdAt: '2026-12-24T10:00:00',
+      rules: rules,
+    );
+    expect(qwenTier2.matched, isTrue);
+    expect(qwenTier2.cost, closeTo(0.09, 0.0001));
+    expect(qwenTier2.badge, contains('128K–256K'));
+
+    // 3. Pricing persistence & summary evaluation in SQLite
+    final svc = MobileIntelLogService.instance;
+    await svc.clearLlmMetrics();
+    await svc.saveLlmPricingRules([
+      {
+        'pattern': 'custom-fast',
+        'label': 'Custom',
+        'currency': 'CNY',
+        'inputPer1M': 1.0,
+        'cachedPer1M': 0.1,
+        'outputPer1M': 2.0,
+      }
+    ]);
+    expect((await svc.loadLlmPricingRules()).first['pattern'], 'custom-fast');
+    await svc.resetLlmPricingRules();
+    expect((await svc.loadLlmPricingRules()).any((r) => r['pattern'] == 'deepseek-flash'), isTrue);
+
+    await svc.recordLlmUsage(
+      tier: 'architect',
+      model: 'deepseek-flash',
+      callType: 'chat',
+      latencyMs: 900,
+      promptTokens: 100000,
+      completionTokens: 10000,
+      cachedTokens: 50000,
+      ok: true,
+    );
+    final summ = await svc.getLlmMetricsSummary(limit: 10);
+    expect((summ['estimated_cost_rmb'] as num).toDouble(), greaterThan(0));
+    final firstLog = (summ['items'] as List).first as Map<String, dynamic>;
+    expect(firstLog['pricing_matched'], isTrue);
+    expect(firstLog['pricing_badge'], anyOf(contains('高峰时段'), contains('空闲时段')));
+    await svc.clearLlmMetrics();
+
+    // 4. Auto cloud sync settings & object storage config detection
+    final sOff = AppSettings.fromMap({'auto_cloud_sync': 'false', 'architect_thinking_mode': 'enabled'});
+    expect(sOff.autoCloudSync, isFalse);
+    expect(sOff.architectThinkingMode, 'enabled');
+    expect(ObjectStorageService.isConfigured(AppSettings()), isFalse);
+    expect(
+      ObjectStorageService.isConfigured(
+        AppSettings(
+          objProvider: 's3',
+          objEndpoint: 'https://oss.example.com',
+          objBucket: 'moshu',
+          objAccessKey: 'ak',
+          objSecretKey: 'sk',
+        ),
+      ),
+      isTrue,
+    );
+    expect(
+      ObjectStorageService.isConfigured(
+        AppSettings(
+          objProvider: 'supabase_storage',
+          objEndpoint: 'https://xxx.supabase.co',
+          objBucket: 'moshu',
+          objAccessKey: 'sb_service_key',
+          objSecretKey: '',
+        ),
+      ),
+      isTrue,
+    );
+    expect(
+      ObjectStorageService.isConfigured(
+        AppSettings(
+          objProvider: 'supabase_storage',
+          objEndpoint: 'https://xxx.supabase.co',
+          objBucket: 'moshu',
+          objAccessKey: '',
+          objSecretKey: 'only_secret',
+        ),
+      ),
+      isFalse,
+    );
+  });
+
+  test('Mobile deletion tombstones propagate on mergeWorkspacePayload & applyWorkspaceBundle', () async {
+    final db = LocalDbService.instance;
+    final oldTs = '2026-12-20T10:00:00';
+    final pKeep = await db.createProject(
+      NovelProject(
+        title: '移动端墓碑主书',
+        genre: '玄幻',
+        logline: '主线',
+        createdAt: oldTs,
+        updatedAt: oldTs,
+      ),
+    );
+    final pDel = await db.createProject(
+      NovelProject(
+        title: '移动端墓碑待删书',
+        genre: '都市',
+        logline: '待删',
+        createdAt: oldTs,
+        updatedAt: oldTs,
+      ),
+    );
+    final ch1 = await db.createChapter(
+      Chapter(projectId: pKeep.id!, chapterNum: 1, title: '第1章', content: '保留内容', updatedAt: oldTs),
+    );
+    final ch2 = await db.createChapter(
+      Chapter(projectId: pKeep.id!, chapterNum: 2, title: '第2章', content: '待删章节', updatedAt: oldTs),
+    );
+    expect(ch1.id, isNotNull);
+
+    // Build remote payload snapshot before deletion
+    final remoteBefore = <String, dynamic>{
+      'schema_version': 4,
+      'projects': [
+        {
+          'project': pKeep.toDbMap(),
+          'chapters': [ch1.toDbMap(), ch2.toDbMap()],
+        },
+        {
+          'project': pDel.toDbMap(),
+          'chapters': [],
+        },
+      ],
+      'book_deconstruct_reports': [
+        {'book_key': 'qidian:tomb1', 'title': '待删拆书', 'updated_at': oldTs},
+      ],
+    };
+
+    // Delete project & chapter locally -> records tombstones
+    await db.deleteProject(pDel.id!);
+    await db.deleteChapter(ch2.id!);
+    await db.recordSyncTombstone('book_report', 'qidian:tomb1');
+
+    final tombs = await db.loadSyncTombstones();
+    expect(tombs.any((t) => t['entity_type'] == 'project' && t['entity_key'] == '移动端墓碑待删书'), isTrue);
+    expect(tombs.any((t) => t['entity_type'] == 'chapter' && t['entity_key'] == '移动端墓碑主书::2'), isTrue);
+
+    // 1. Merging for cloud push removes deleted project, chapter & book_report from remote payload
+    final localEntries = [
+      {
+        'project': pKeep.toDbMap(),
+        'chapters': [ch1.toDbMap()],
+      }
+    ];
+    final mergedPush = ObjectStorageService.mergeWorkspacePayload(
+      remoteBefore,
+      localEntries,
+      localTombstones: tombs,
+    );
+    final pushedProjTitles = (mergedPush['projects'] as List)
+        .map((e) => ((e as Map)['project'] as Map)['title'])
+        .toList();
+    expect(pushedProjTitles, contains('移动端墓碑主书'));
+    expect(pushedProjTitles, isNot(contains('移动端墓碑待删书')));
+    final keepPush = (mergedPush['projects'] as List).first as Map<String, dynamic>;
+    expect(((keepPush['chapters'] as List).map((c) => (c as Map)['chapter_num'])).toList(), [1]);
+    expect((mergedPush['book_deconstruct_reports'] as List), isEmpty);
+    expect((mergedPush['tombstones'] as List).isNotEmpty, isTrue);
+
+    // 2. Pulling old remote bundle locally MUST NOT resurrect deleted project or chapter
+    await ObjectStorageService.instance.applyWorkspaceBundle(remoteBefore, db);
+    final projsAfterPull = await db.listProjects();
+    expect(projsAfterPull.any((p) => p.title == '移动端墓碑待删书'), isFalse);
+    final chsAfterPull = await db.listChapters(pKeep.id!);
+    expect(chsAfterPull.map((c) => c.chapterNum).toList(), [1]);
+
+    // 3. Applying remote tombstone deletes an existing local project on another device
+    final remoteTombBundle = <String, dynamic>{
+      'projects': [],
+      'tombstones': [
+        {
+          'entity_type': 'project',
+          'entity_key': '移动端墓碑主书',
+          'deleted_at': '2026-12-30T12:00:00',
+        },
+      ],
+    };
+    final stats = await ObjectStorageService.instance.applyWorkspaceBundle(remoteTombBundle, db);
+    expect(stats['tombstones_deleted'], greaterThanOrEqualTo(1));
+    expect((await db.listProjects()).any((p) => p.title == '移动端墓碑主书'), isFalse);
+
+    // 4. Recreating project clears tombstone, while cascaded chapter tombstones block old chapters
+    final pCascade = await db.createProject(
+      NovelProject(title: '级联墓碑测试书', genre: '都市', createdAt: oldTs, updatedAt: oldTs),
+    );
+    final pCascadeCh = await db.createChapter(
+      Chapter(projectId: pCascade.id!, chapterNum: 1, title: '旧第1章', content: '旧内容', updatedAt: oldTs),
+    );
+    final cascadeBackupGz = GZipEncoder().encode(utf8.encode(jsonEncode(await db.exportFullBackupJson())));
+    await db.deleteProject(pCascade.id!);
+    final cascadeTombs = await db.loadSyncTombstones();
+    expect(cascadeTombs.any((t) => t['entity_type'] == 'project' && t['entity_key'] == '级联墓碑测试书'), isTrue);
+    expect(cascadeTombs.any((t) => t['entity_type'] == 'chapter' && t['entity_key'] == '级联墓碑测试书::1'), isTrue);
+
+    // Local full backup restore clears old local tombstones automatically
+    await db.importFullBackupBytes(cascadeBackupGz);
+    final afterBackupTombs = await db.loadSyncTombstones();
+    expect(afterBackupTombs.any((t) => t['entity_type'] == 'project' && t['entity_key'] == '级联墓碑测试书'), isFalse);
+    expect(afterBackupTombs.any((t) => t['entity_type'] == 'chapter' && t['entity_key'] == '级联墓碑测试书::1'), isFalse);
+
+    // Renaming a project writes tombstones for old title & chapters
+    final restoredCascade = (await db.listProjects()).firstWhere((p) => p.title == '级联墓碑测试书');
+    await db.updateProject(restoredCascade.copyWith(title: '级联墓碑测试书_改名'));
+    final renameTombs = await db.loadSyncTombstones();
+    expect(renameTombs.any((t) => t['entity_type'] == 'project' && t['entity_key'] == '级联墓碑测试书'), isTrue);
+    expect(renameTombs.any((t) => t['entity_type'] == 'chapter' && t['entity_key'] == '级联墓碑测试书::1'), isTrue);
+    expect(pCascadeCh.id, isNotNull);
+
+    // 5. mergeWorkspacePayload preserves newer remote project/chapter over stale offline local edits
+    final newerRemote = <String, dynamic>{
+      'schema_version': 4,
+      'projects': [
+        {
+          'project': {
+            'title': '时间戳冲突测试书',
+            'genre': '玄幻',
+            'logline': '电脑端最新梗',
+            'updated_at': '2026-12-24T18:00:00',
+          },
+          'chapters': [
+            {
+              'chapter_num': 1,
+              'title': '第1章 电脑新版',
+              'content': '电脑端最新正文',
+              'updated_at': '2026-12-24T18:00:00',
+            },
+          ],
+        },
+      ],
+    };
+    final staleLocal = [
+      {
+        'project': {
+          'title': '时间戳冲突测试书',
+          'genre': '玄幻',
+          'logline': '手机离线旧梗',
+          'world_bible': '手机端补充世界观',
+          'updated_at': '2026-12-22T09:00:00',
+        },
+        'chapters': [
+          {
+            'chapter_num': 1,
+            'title': '第1章 手机旧版',
+            'content': '手机端离线旧正文',
+            'updated_at': '2026-12-22T09:00:00',
+          },
+        ],
+      },
+    ];
+    final tsMerged = ObjectStorageService.mergeWorkspacePayload(newerRemote, staleLocal);
+    final tsProjEntry = (tsMerged['projects'] as List).first as Map<String, dynamic>;
+    expect((tsProjEntry['project'] as Map)['logline'], '电脑端最新梗');
+    expect((tsProjEntry['project'] as Map)['world_bible'], '手机端补充世界观');
+    final tsCh1 = (tsProjEntry['chapters'] as List).first as Map<String, dynamic>;
+    expect(tsCh1['title'], '第1章 电脑新版');
+    expect(tsCh1['content'], '电脑端最新正文');
+
+    // 6. 404 detection helper & ValueNotifier syncRevision
+    expect(ObjectStorageService.isCloudObjectMissingError(Exception('对象存储下载失败 (404): NoSuchKey')), isTrue);
+    expect(ObjectStorageService.isCloudObjectMissingError(Exception('对象存储下载失败 (502): Bad Gateway')), isFalse);
+    expect(ObjectStorageService.isCloudObjectMissingError(Exception('TimeoutException after 12s')), isFalse);
+    expect(ObjectStorageService.instance.syncRevision.value, greaterThanOrEqualTo(0));
+
+    // Recreate originally deleted project clears tombstone
+    final recreated = await db.createProject(
+      NovelProject(title: '移动端墓碑主书', genre: '玄幻', createdAt: '2026-12-31T00:00:00', updatedAt: '2026-12-31T00:00:00'),
+    );
+    expect(recreated.id, isNotNull);
+    final tombsAfterRecreate = await db.loadSyncTombstones();
+    expect(tombsAfterRecreate.any((t) => t['entity_type'] == 'project' && t['entity_key'] == '移动端墓碑主书'), isFalse);
+  });
 }

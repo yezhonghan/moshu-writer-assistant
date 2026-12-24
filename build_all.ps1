@@ -473,6 +473,12 @@ if ($Test) {
             New-Item -ItemType Directory -Path $mobileWebDst -Force | Out-Null
             Copy-Item -Recurse -Force (Join-Path $distSrc "*") $mobileWebDst
         }
+        $sharedRulesSrc = Join-Path $RootDir "shared\engine_rules.json"
+        if (Test-Path $sharedRulesSrc) {
+            $mobileRulesDst = Join-Path $MobileDir "assets\engine_rules.json"
+            New-Item -ItemType Directory -Path (Split-Path -Parent $mobileRulesDst) -Force | Out-Null
+            Copy-Item -Force $sharedRulesSrc $mobileRulesDst
+        }
         Write-Step "[Test 4/4] Running Flutter Analyze & Unit Tests (mobile_app)"
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         Invoke-Native "flutter" @("analyze") $MobileDir
@@ -567,7 +573,7 @@ if ($DoDesktop) {
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('../frontend/dist', 'frontend_dist'), ('../init_pg.sql', '.'), ('app_icon.ico', '.')]
+datas = [('../frontend/dist', 'frontend_dist'), ('../init_pg.sql', '.'), ('../shared/engine_rules.json', 'shared'), ('app_icon.ico', '.')]
 binaries = []
 hiddenimports = []
 tmp_ret = collect_all('jieba')
@@ -717,6 +723,12 @@ if ($DoAndroid) {
         New-Item -ItemType Directory -Path $mobileWebDstForApk -Force | Out-Null
         Copy-Item -Recurse -Force (Join-Path $distSrcForApk "*") $mobileWebDstForApk
         Write-Host "Synced frontend/dist -> mobile_app/assets/web_dist (1:1 Desktop parity on Android tablets)." -ForegroundColor DarkGray
+    }
+    $sharedRulesSrcApk = Join-Path $RootDir "shared\engine_rules.json"
+    if (Test-Path $sharedRulesSrcApk) {
+        $mobileRulesDstApk = Join-Path $MobileDir "assets\engine_rules.json"
+        New-Item -ItemType Directory -Path (Split-Path -Parent $mobileRulesDstApk) -Force | Out-Null
+        Copy-Item -Force $sharedRulesSrcApk $mobileRulesDstApk
     }
 
     if ($Clean) {

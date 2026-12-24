@@ -274,6 +274,17 @@ class LocalDbService {
         updated_at TEXT NOT NULL
       )
     ''');
+    batch.execute('''
+      CREATE TABLE IF NOT EXISTS sync_tombstones (
+        entity_type TEXT NOT NULL,
+        entity_key TEXT NOT NULL,
+        deleted_at TEXT NOT NULL,
+        PRIMARY KEY (entity_type, entity_key)
+      )
+    ''');
+    batch.execute(
+      'CREATE INDEX IF NOT EXISTS idx_sync_tombstones_deleted ON sync_tombstones(deleted_at DESC)',
+    );
     await batch.commit(noResult: true);
     for (final ddl in const [
       "ALTER TABLE book_deconstruct_reports ADD COLUMN cover_url TEXT DEFAULT ''",
@@ -326,6 +337,275 @@ class LocalDbService {
     );
   }
 
+  // ---------------- Sync Deletion Tombstones (Cross-Device Cloud Delete) ----------------
+  static const int _tombstoneRetentionDays = 90;
+
+  static String normSyncTs(Object? raw) {
+    final s = (raw ?? '').toString().trim();
+    if (s.length >= 19 && s[4] == '-' && s[7] == '-') {
+      return s.substring(0, 19).replaceFirst(' ', 'T');
+    }
+    return s;
+  }
+
+  static bool isSyncTsNewerOrEqual(Object? incomingTs, Object? localTs) {
+    final inc = normSyncTs(incomingTs);
+    final loc = normSyncTs(localTs);
+    if (loc.isEmpty) return true;
+    if (inc.isEmpty) return false;
+    return inc.compareTo(loc) >= 0;
+  }
+
+  static bool isTombstoned(
+    Map<(String, String), String> tombMap,
+    String entityType,
+    String entityKey,
+    Object? itemTs,
+  ) {
+    final delTs = tombMap[(entityType, entityKey)];
+    if (delTs == null || delTs.isEmpty) return false;
+    final it = normSyncTs(itemTs);
+    if (it.isEmpty) return true;
+    return delTs.compareTo(it) >= 0;
+  }
+
+  Future<void> recordSyncTombstone(String entityType, String entityKey, {String? deletedAt}) async {
+    final et = entityType.trim();
+    final ek = entityKey.trim();
+    if (et.isEmpty || ek.isEmpty) return;
+    final database = await db;
+    await _ensureDiscoveryTablesOnce(database);
+    final ts = normSyncTs(deletedAt).isNotEmpty
+        ? normSyncTs(deletedAt)
+        : DateTime.now().toIso8601String().substring(0, 19);
+    await database.rawInsert(
+      '''
+      INSERT INTO sync_tombstones (entity_type, entity_key, deleted_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(entity_type, entity_key) DO UPDATE SET
+        deleted_at = CASE WHEN excluded.deleted_at > sync_tombstones.deleted_at
+                          THEN excluded.deleted_at ELSE sync_tombstones.deleted_at END
+      ''',
+      [et, ek, ts],
+    );
+  }
+
+  Future<void> clearSyncTombstone(String entityType, String entityKey) async {
+    final et = entityType.trim();
+    final ek = entityKey.trim();
+    if (et.isEmpty || ek.isEmpty) return;
+    try {
+      final database = await db;
+      await _ensureDiscoveryTablesOnce(database);
+      await database.delete(
+        'sync_tombstones',
+        where: 'entity_type = ? AND entity_key = ?',
+        whereArgs: [et, ek],
+      );
+    } catch (_) {}
+  }
+
+  Future<List<Map<String, String>>> loadSyncTombstones({List<String>? entityTypes}) async {
+    final database = await db;
+    await _ensureDiscoveryTablesOnce(database);
+    final cutoff = DateTime.now()
+        .subtract(const Duration(days: _tombstoneRetentionDays))
+        .toIso8601String()
+        .substring(0, 19);
+    try {
+      await database.delete('sync_tombstones', where: 'deleted_at < ?', whereArgs: [cutoff]);
+    } catch (_) {}
+    List<Map<String, Object?>> rows;
+    if (entityTypes != null && entityTypes.isNotEmpty) {
+      final clean = entityTypes.map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+      if (clean.isEmpty) return const [];
+      final ph = List.filled(clean.length, '?').join(',');
+      rows = await database.rawQuery(
+        'SELECT entity_type, entity_key, deleted_at FROM sync_tombstones WHERE entity_type IN ($ph) ORDER BY deleted_at DESC LIMIT 5000',
+        clean,
+      );
+    } else {
+      rows = await database.rawQuery(
+        'SELECT entity_type, entity_key, deleted_at FROM sync_tombstones ORDER BY deleted_at DESC LIMIT 5000',
+      );
+    }
+    return rows
+        .map((r) => {
+              'entity_type': (r['entity_type'] ?? '').toString(),
+              'entity_key': (r['entity_key'] ?? '').toString(),
+              'deleted_at': (r['deleted_at'] ?? '').toString(),
+            })
+        .toList();
+  }
+
+  Future<Map<(String, String), String>> mergeIncomingTombstones(
+    dynamic rawTombstones, {
+    bool respectLocalTombstones = true,
+    List<String>? entityTypes,
+  }) async {
+    final allowed = entityTypes?.map((e) => e.trim()).where((e) => e.isNotEmpty).toSet();
+    final incomingMap = <(String, String), String>{};
+    if (rawTombstones is List) {
+      for (final item in rawTombstones) {
+        if (item is! Map) continue;
+        final et = (item['entity_type'] ?? '').toString().trim();
+        final ek = (item['entity_key'] ?? '').toString().trim();
+        final dt = normSyncTs(item['deleted_at']);
+        if (et.isEmpty || ek.isEmpty || dt.isEmpty) continue;
+        if (allowed != null && !allowed.contains(et)) continue;
+        await recordSyncTombstone(et, ek, deletedAt: dt);
+        final prev = incomingMap[(et, ek)] ?? '';
+        if (dt.compareTo(prev) > 0) incomingMap[(et, ek)] = dt;
+      }
+    }
+    if (!respectLocalTombstones) return incomingMap;
+    final effMap = <(String, String), String>{...incomingMap};
+    final local = await loadSyncTombstones(entityTypes: entityTypes);
+    for (final t in local) {
+      final k = (t['entity_type'] ?? '', t['entity_key'] ?? '');
+      final dt = normSyncTs(t['deleted_at']);
+      if (dt.compareTo(effMap[k] ?? '') > 0) effMap[k] = dt;
+    }
+    return effMap;
+  }
+
+  Future<int> applyCoreTombstonesToLocalDb(Map<(String, String), String> tombMap) async {
+    if (tombMap.isEmpty) return 0;
+    final database = await db;
+    await _ensureDiscoveryTablesOnce(database);
+    int deleted = 0;
+    for (final entry in tombMap.entries) {
+      final et = entry.key.$1;
+      final ek = entry.key.$2;
+      final delTs = entry.value;
+      if (delTs.isEmpty) continue;
+      if (et == 'project') {
+        final rows = await database.query('projects', columns: ['id', 'updated_at'], where: 'title = ?', whereArgs: [ek]);
+        for (final r in rows) {
+          if (isSyncTsNewerOrEqual(delTs, r['updated_at'])) {
+            await database.delete('projects', where: 'id = ?', whereArgs: [r['id']]);
+            deleted++;
+          }
+        }
+      } else if (et == 'chapter') {
+        final sep = ek.lastIndexOf('::');
+        if (sep <= 0) continue;
+        final pTitle = ek.substring(0, sep);
+        final chNum = int.tryParse(ek.substring(sep + 2));
+        if (chNum == null) continue;
+        final prows = await database.query('projects', columns: ['id'], where: 'title = ?', whereArgs: [pTitle]);
+        for (final pr in prows) {
+          final crows = await database.query(
+            'chapters',
+            columns: ['id', 'updated_at'],
+            where: 'project_id = ? AND chapter_num = ?',
+            whereArgs: [pr['id'], chNum],
+          );
+          for (final cr in crows) {
+            if (isSyncTsNewerOrEqual(delTs, cr['updated_at'])) {
+              await database.delete('chapters', where: 'id = ?', whereArgs: [cr['id']]);
+              deleted++;
+            }
+          }
+        }
+      } else if (et == 'book_report') {
+        final rows = await database.query(
+          'book_deconstruct_reports',
+          columns: ['id', 'updated_at'],
+          where: 'book_key = ?',
+          whereArgs: [ek],
+        );
+        for (final r in rows) {
+          if (isSyncTsNewerOrEqual(delTs, r['updated_at'])) {
+            await database.delete('book_deconstruct_reports', where: 'id = ?', whereArgs: [r['id']]);
+            deleted++;
+          }
+        }
+      } else if (et == 'wind_report') {
+        final sep = ek.lastIndexOf('||');
+        final rows = sep > 0
+            ? await database.query(
+                'trend_wind_reports',
+                columns: ['id', 'updated_at', 'created_at'],
+                where: 'title = ? AND created_at = ?',
+                whereArgs: [ek.substring(0, sep), ek.substring(sep + 2)],
+              )
+            : await database.query(
+                'trend_wind_reports',
+                columns: ['id', 'updated_at', 'created_at'],
+                where: 'title = ?',
+                whereArgs: [ek],
+              );
+        for (final r in rows) {
+          if (isSyncTsNewerOrEqual(delTs, r['updated_at'] ?? r['created_at'])) {
+            await database.delete('trend_wind_reports', where: 'id = ?', whereArgs: [r['id']]);
+            deleted++;
+          }
+        }
+      } else if (et == 'rank_list') {
+        final sep = ek.indexOf('||');
+        final rows = sep > 0
+            ? await database.query(
+                'rank_lists',
+                columns: ['id', 'created_at'],
+                where: 'platform = ? AND source_name = ?',
+                whereArgs: [ek.substring(0, sep), ek.substring(sep + 2)],
+              )
+            : await database.query(
+                'rank_lists',
+                columns: ['id', 'created_at'],
+                where: 'source_name = ?',
+                whereArgs: [ek],
+              );
+        for (final r in rows) {
+          if (isSyncTsNewerOrEqual(delTs, r['created_at'])) {
+            await database.delete('rank_items', where: 'list_id = ?', whereArgs: [r['id']]);
+            await database.delete('rank_lists', where: 'id = ?', whereArgs: [r['id']]);
+            deleted++;
+          }
+        }
+      } else if (et == 'trope_formula') {
+        try {
+          final rows = await database.query('trope_formulas', columns: ['id', 'created_at'], where: 'title = ?', whereArgs: [ek]);
+          for (final r in rows) {
+            if (isSyncTsNewerOrEqual(delTs, r['created_at'])) {
+              await database.delete('trope_formulas', where: 'id = ?', whereArgs: [r['id']]);
+              deleted++;
+            }
+          }
+        } catch (_) {}
+      } else if (et == 'competitor_watch') {
+        try {
+          final rows = await database.query('competitor_watchlist', columns: ['id', 'updated_at'], where: 'book_key = ?', whereArgs: [ek]);
+          for (final r in rows) {
+            if (isSyncTsNewerOrEqual(delTs, r['updated_at'])) {
+              await database.delete('competitor_watchlist', where: 'id = ?', whereArgs: [r['id']]);
+              deleted++;
+            }
+          }
+        } catch (_) {}
+      }
+    }
+    return deleted;
+  }
+
+  Future<int> applyRagTombstonesToLocalDb(Map<(String, String), String> tombMap) async {
+    if (tombMap.isEmpty) return 0;
+    final database = await db;
+    int deleted = 0;
+    for (final entry in tombMap.entries) {
+      if (entry.key.$1 != 'rag_book' || entry.value.isEmpty) continue;
+      final rows = await database.query('rag_books', columns: ['id', 'created_at'], where: 'title = ?', whereArgs: [entry.key.$2]);
+      for (final r in rows) {
+        if (isSyncTsNewerOrEqual(entry.value, r['created_at'])) {
+          await database.delete('rag_books', where: 'id = ?', whereArgs: [r['id']]);
+          deleted++;
+        }
+      }
+    }
+    return deleted;
+  }
+
   // ---------------- Projects ----------------
   Future<List<NovelProject>> listProjects() async {
     final database = await db;
@@ -343,23 +623,54 @@ class LocalDbService {
   Future<NovelProject> createProject(NovelProject project) async {
     final database = await db;
     final id = await database.insert('projects', project.toDbMap());
+    await clearSyncTombstone('project', project.title);
     return project.copyWith(id: id);
   }
 
   Future<void> updateProject(NovelProject project) async {
     if (project.id == null) return;
     final database = await db;
+    final oldRows = await database.query('projects', columns: ['title'], where: 'id = ?', whereArgs: [project.id], limit: 1);
+    final oldTitle = oldRows.isNotEmpty ? (oldRows.first['title'] ?? '').toString().trim() : '';
+    final newTitle = project.title.trim();
+    List<int> chNums = const [];
+    if (oldTitle.isNotEmpty && newTitle.isNotEmpty && oldTitle != newTitle) {
+      final chRows = await database.query('chapters', columns: ['chapter_num'], where: 'project_id = ?', whereArgs: [project.id]);
+      chNums = chRows.map((r) => (r['chapter_num'] as num?)?.toInt()).whereType<int>().toList();
+    }
     await database.update(
       'projects',
       project.toDbMap(),
       where: 'id = ?',
       whereArgs: [project.id],
     );
+    if (oldTitle.isNotEmpty && newTitle.isNotEmpty && oldTitle != newTitle) {
+      await recordSyncTombstone('project', oldTitle);
+      await clearSyncTombstone('project', newTitle);
+      for (final cn in chNums) {
+        await recordSyncTombstone('chapter', '$oldTitle::$cn');
+        await clearSyncTombstone('chapter', '$newTitle::$cn');
+      }
+    }
   }
 
   Future<void> deleteProject(int id) async {
     final database = await db;
+    final rows = await database.query('projects', columns: ['title'], where: 'id = ?', whereArgs: [id], limit: 1);
+    final chRows = await database.query('chapters', columns: ['chapter_num'], where: 'project_id = ?', whereArgs: [id]);
     await database.delete('projects', where: 'id = ?', whereArgs: [id]);
+    if (rows.isNotEmpty) {
+      final title = (rows.first['title'] ?? '').toString().trim();
+      if (title.isNotEmpty) {
+        await recordSyncTombstone('project', title);
+        for (final cr in chRows) {
+          final cn = (cr['chapter_num'] as num?)?.toInt();
+          if (cn != null) {
+            await recordSyncTombstone('chapter', '$title::$cn');
+          }
+        }
+      }
+    }
   }
 
   // ---------------- Chapters ----------------
@@ -380,6 +691,13 @@ class LocalDbService {
     final hash = Chapter.computeContentHash(chapter.content);
     final withWc = chapter.copyWith(wordCount: wc, contentHash: hash);
     final id = await database.insert('chapters', withWc.toDbMap());
+    final prows = await database.query('projects', columns: ['title'], where: 'id = ?', whereArgs: [chapter.projectId], limit: 1);
+    if (prows.isNotEmpty) {
+      final pTitle = (prows.first['title'] ?? '').toString().trim();
+      if (pTitle.isNotEmpty) {
+        await clearSyncTombstone('chapter', '$pTitle::${chapter.chapterNum}');
+      }
+    }
     return withWc.copyWith(id: id);
   }
 
@@ -398,7 +716,18 @@ class LocalDbService {
 
   Future<void> deleteChapter(int id) async {
     final database = await db;
+    final rows = await database.rawQuery(
+      'SELECT c.chapter_num, p.title AS project_title FROM chapters c JOIN projects p ON p.id = c.project_id WHERE c.id = ? LIMIT 1',
+      [id],
+    );
     await database.delete('chapters', where: 'id = ?', whereArgs: [id]);
+    if (rows.isNotEmpty) {
+      final pTitle = (rows.first['project_title'] ?? '').toString().trim();
+      final cNum = (rows.first['chapter_num'] as num?)?.toInt();
+      if (pTitle.isNotEmpty && cNum != null) {
+        await recordSyncTombstone('chapter', '$pTitle::$cNum');
+      }
+    }
   }
 
   // ---------------- Volume Memories (L2 Rolling Memory) ----------------
@@ -474,6 +803,7 @@ class LocalDbService {
       });
     }
     await batch.commit(noResult: true);
+    await clearSyncTombstone('rag_book', title);
 
     return RagBook(
       id: bookId,
@@ -488,7 +818,14 @@ class LocalDbService {
 
   Future<void> deleteRagBook(int bookId) async {
     final database = await db;
+    final rows = await database.query('rag_books', columns: ['title'], where: 'id = ?', whereArgs: [bookId], limit: 1);
     await database.delete('rag_books', where: 'id = ?', whereArgs: [bookId]);
+    if (rows.isNotEmpty) {
+      final title = (rows.first['title'] ?? '').toString().trim();
+      if (title.isNotEmpty) {
+        await recordSyncTombstone('rag_book', title);
+      }
+    }
   }
 
   Future<List<RagChunk>> listBookChunks(int bookId, {int limit = 60}) async {
@@ -665,8 +1002,17 @@ class LocalDbService {
     };
   }
 
-  Future<int> importRagPayloadJson(Map<String, dynamic> payload) async {
+  Future<int> importRagPayloadJson(
+    Map<String, dynamic> payload, {
+    bool respectLocalTombstones = true,
+  }) async {
     final database = await db;
+    final tombMap = await mergeIncomingTombstones(
+      payload['tombstones'],
+      respectLocalTombstones: respectLocalTombstones,
+      entityTypes: const ['rag_book'],
+    );
+    await applyRagTombstonesToLocalDb(tombMap);
     // Support desktop/web Schema v2/v3 (`rag_books`), legacy (`books`), and single-book payloads
     final List entries = payload['rag_books'] is List
         ? (payload['rag_books'] as List)
@@ -682,6 +1028,10 @@ class LocalDbService {
       final chunks = (rawEntry['chunks'] as List?) ?? [];
       final title = (b['title'] ?? '导入参考书').toString().trim();
       if (title.isEmpty) continue;
+      if (isTombstoned(tombMap, 'rag_book', title, b['created_at'])) continue;
+      if (!respectLocalTombstones || tombMap.containsKey(('rag_book', title))) {
+        await clearSyncTombstone('rag_book', title);
+      }
 
       final existing = await database.query('rag_books', where: 'title = ?', whereArgs: [title]);
       if (existing.isNotEmpty) {
@@ -855,6 +1205,7 @@ class LocalDbService {
         );
         localPid = existing.id!;
       }
+      await clearSyncTombstone('project', title);
       projectsCount++;
 
       final localChs = await listChapters(localPid);
@@ -896,6 +1247,7 @@ class LocalDbService {
             ),
           );
         }
+        await clearSyncTombstone('chapter', '$title::$cNum');
         chaptersCount++;
       }
 
@@ -924,17 +1276,36 @@ class LocalDbService {
 
     int ragBooksCount = 0;
     if (bundle['rag_books'] is List && (bundle['rag_books'] as List).isNotEmpty) {
-      ragBooksCount = await importRagPayloadJson({'rag_books': bundle['rag_books']});
+      ragBooksCount = await importRagPayloadJson(
+        {'rag_books': bundle['rag_books']},
+        respectLocalTombstones: false,
+      );
     }
 
     int reportsCount = 0;
     if (bundle['book_deconstruct_reports'] is List && (bundle['book_deconstruct_reports'] as List).isNotEmpty) {
-      reportsCount = await upsertBookReportsFromCloud(bundle['book_deconstruct_reports'] as List);
+      final rawReps = bundle['book_deconstruct_reports'] as List;
+      reportsCount = await upsertBookReportsFromCloud(rawReps);
+      for (final rawRep in rawReps) {
+        if (rawRep is! Map) continue;
+        final bkey = (rawRep['book_key'] ?? '').toString().trim();
+        if (bkey.isNotEmpty) await clearSyncTombstone('book_report', bkey);
+      }
     }
 
     int windCount = 0;
     if (bundle['trend_wind_reports'] is List && (bundle['trend_wind_reports'] as List).isNotEmpty) {
-      windCount = await upsertWindReportsFromCloud(bundle['trend_wind_reports'] as List);
+      final rawWinds = bundle['trend_wind_reports'] as List;
+      windCount = await upsertWindReportsFromCloud(rawWinds);
+      for (final rawW in rawWinds) {
+        if (rawW is! Map) continue;
+        final wt = (rawW['title'] ?? '').toString().trim();
+        final wc = (rawW['created_at'] ?? '').toString().trim();
+        if (wt.isNotEmpty) {
+          await clearSyncTombstone('wind_report', wt);
+          if (wc.isNotEmpty) await clearSyncTombstone('wind_report', '$wt||$wc');
+        }
+      }
     }
 
     return {
@@ -1069,7 +1440,14 @@ class LocalDbService {
 
   Future<void> deleteBookReport(int id) async {
     final database = await db;
+    final rows = await database.query('book_deconstruct_reports', columns: ['book_key'], where: 'id = ?', whereArgs: [id], limit: 1);
     await database.delete('book_deconstruct_reports', where: 'id = ?', whereArgs: [id]);
+    if (rows.isNotEmpty) {
+      final bkey = (rows.first['book_key'] ?? '').toString().trim();
+      if (bkey.isNotEmpty) {
+        await recordSyncTombstone('book_report', bkey);
+      }
+    }
   }
 
   Future<int> upsertWindReportsFromCloud(List rawWinds) async {
@@ -1124,7 +1502,15 @@ class LocalDbService {
 
   Future<void> deleteWindReport(int id) async {
     final database = await db;
+    final rows = await database.query('trend_wind_reports', columns: ['title', 'created_at'], where: 'id = ?', whereArgs: [id], limit: 1);
     await database.delete('trend_wind_reports', where: 'id = ?', whereArgs: [id]);
+    if (rows.isNotEmpty) {
+      final title = (rows.first['title'] ?? '').toString().trim();
+      final createdAt = (rows.first['created_at'] ?? '').toString().trim();
+      if (title.isNotEmpty) {
+        await recordSyncTombstone('wind_report', createdAt.isNotEmpty ? '$title||$createdAt' : title);
+      }
+    }
   }
 
   // ---------------- Mobile Rank Lists & Items ----------------
@@ -1239,8 +1625,16 @@ class LocalDbService {
 
   Future<void> deleteRankList(int listId) async {
     final database = await db;
+    final rows = await database.query('rank_lists', columns: ['platform', 'source_name'], where: 'id = ?', whereArgs: [listId], limit: 1);
     await database.delete('rank_items', where: 'list_id = ?', whereArgs: [listId]);
     await database.delete('rank_lists', where: 'id = ?', whereArgs: [listId]);
+    if (rows.isNotEmpty) {
+      final plat = (rows.first['platform'] ?? 'custom').toString().trim();
+      final sname = (rows.first['source_name'] ?? '').toString().trim();
+      if (sname.isNotEmpty) {
+        await recordSyncTombstone('rank_list', '$plat||$sname');
+      }
+    }
   }
 
   // ---------------- Fanqie 7-day SQLite Plain-Text Cache (matches Desktop `fanqie_book_plain_cache`) ----------------

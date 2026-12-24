@@ -570,7 +570,13 @@ async def maybe_rollup_volume_memory(project_id: int, batch_size: int = 5) -> Op
             ),
         },
     ]
-    raw = await chat_completion(messages, temperature=0.25, tier="fast")
+    raw = await chat_completion(
+        messages,
+        temperature=0.25,
+        tier="fast",
+        scene="project.volume_memory",
+        scene_detail=f"第{ch_start}-{ch_end}章",
+    )
     text = (raw or "").strip()
     if not text:
         return None

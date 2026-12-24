@@ -774,9 +774,12 @@ async def continue_book_report(report_id: int, payload: ContinueDeconstructReque
 
 @router.post("/reports/{report_id}/save-formula")
 def save_formula_from_book_report(report_id: int, payload: SaveFormulaFromReportRequest):
+    from ..services.cloud_sync_service import clear_sync_tombstone
+
     rec = get_book_report(report_id)
     source_book = rec["title"] if rec else "榜单拆书"
     now = datetime.now().isoformat(timespec="seconds")
+    f_title = payload.title.strip()[:80]
     with db_session() as conn:
         cur = conn.execute(
             """
@@ -784,7 +787,7 @@ def save_formula_from_book_report(report_id: int, payload: SaveFormulaFromReport
             VALUES (?, ?, ?, ?, ?, ?)
             """,
             (
-                payload.title.strip()[:80],
+                f_title,
                 payload.category.strip()[:30],
                 source_book,
                 payload.steps_md.strip(),
@@ -792,6 +795,7 @@ def save_formula_from_book_report(report_id: int, payload: SaveFormulaFromReport
                 now,
             ),
         )
+        clear_sync_tombstone(conn, "trope_formula", f_title)
         saved = conn.execute("SELECT * FROM trope_formulas WHERE id = ?", (cur.lastrowid,)).fetchone()
     item = dict(saved)
     item["tags"] = json.loads(item["tags"] or "[]")
@@ -935,6 +939,7 @@ def _save_rank_list_and_items(
     items_data: List[Dict],
     search_meta: Optional[Dict[str, Any]] = None,
 ) -> Dict:
+    from ..services.cloud_sync_service import clear_sync_tombstone
     from ..services.trend_deconstruct_service import _find_existing_book_report, _has_valid_report_json
 
     now = datetime.now().isoformat(timespec="seconds")
@@ -947,6 +952,8 @@ def _save_rank_list_and_items(
             """,
             (source_name, url, platform, top_n, status_code, notice, search_meta_json, now),
         )
+        clear_sync_tombstone(conn, "rank_list", f"{platform}||{source_name}")
+        clear_sync_tombstone(conn, "rank_list", source_name)
         list_id = cur.lastrowid
         for it in items_data:
             rag_id = int(it.get("rag_book_id") or 0)
@@ -1046,8 +1053,18 @@ def get_rank_lists():
 
 @router.delete("/lists/{list_id}")
 def delete_rank_list(list_id: int):
+    from ..services.cloud_sync_service import record_sync_tombstone
+
     with db_session() as conn:
+        rrow = conn.execute(
+            "SELECT platform, source_name FROM rank_lists WHERE id = ?",
+            (list_id,),
+        ).fetchone()
         conn.execute("DELETE FROM rank_lists WHERE id = ?", (list_id,))
+        if rrow and rrow["source_name"]:
+            plat = str(rrow["platform"] or "custom")
+            sname = str(rrow["source_name"])
+            record_sync_tombstone(conn, "rank_list", f"{plat}||{sname}")
     return {"ok": True}
 
 
@@ -1908,6 +1925,9 @@ async def sync_report_chapters_to_rag(report_id: int):
 
 @router.post("/items/{item_id}/save-formula")
 def save_formula_from_deconstruction(item_id: int, payload: SaveFormulaFromReportRequest):
+    from ..services.cloud_sync_service import clear_sync_tombstone
+
+    f_title = payload.title.strip()[:80]
     with db_session() as conn:
         row = conn.execute("SELECT title FROM rank_items WHERE id = ?", (item_id,)).fetchone()
         source_book = row["title"] if row else "榜单拆书"
@@ -1918,7 +1938,7 @@ def save_formula_from_deconstruction(item_id: int, payload: SaveFormulaFromRepor
             VALUES (?, ?, ?, ?, ?, ?)
             """,
             (
-                payload.title.strip()[:80],
+                f_title,
                 payload.category.strip()[:30],
                 source_book,
                 payload.steps_md.strip(),
@@ -1926,6 +1946,7 @@ def save_formula_from_deconstruction(item_id: int, payload: SaveFormulaFromRepor
                 now,
             ),
         )
+        clear_sync_tombstone(conn, "trope_formula", f_title)
         saved = conn.execute("SELECT * FROM trope_formulas WHERE id = ?", (cur.lastrowid,)).fetchone()
     item = dict(saved)
     item["tags"] = json.loads(item["tags"] or "[]")

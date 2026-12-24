@@ -179,11 +179,15 @@ def promote_rag_book_benchmark(book_id: int, payload: Optional[PromoteRagBenchma
 
 @router.delete("/books/{book_id}")
 def delete_book(book_id: int):
+    from ..services.cloud_sync_service import record_sync_tombstone
+
     with db_session() as conn:
-        cur = conn.execute("DELETE FROM rag_books WHERE id = ?", (book_id,))
-        if cur.rowcount == 0:
+        brow = conn.execute("SELECT title FROM rag_books WHERE id = ?", (book_id,)).fetchone()
+        if not brow:
             raise HTTPException(status_code=404, detail="书目不存在")
+        conn.execute("DELETE FROM rag_books WHERE id = ?", (book_id,))
         conn.execute("DELETE FROM rag_chunks_fts WHERE book_id = ?", (book_id,))
+        record_sync_tombstone(conn, "rag_book", str(brow["title"] or ""))
     invalidate_rag_cache()
     return {"ok": True}
 
@@ -248,7 +252,14 @@ async def extract_formula(payload: "FormulaExtractRequest"):
         snippets_text = f"{head}\n\n……[中间略去约 {len(snippets_text) - 3600} 字]……\n\n{tail}"
     source_books = ", ".join(sorted({r["book_title"] for r in rows}))
     messages = build_formula_extract_messages(snippets_text)
-    raw = await chat_completion(messages, temperature=0.35, use_fast=True, json_mode=True)
+    raw = await chat_completion(
+        messages,
+        temperature=0.35,
+        use_fast=True,
+        json_mode=True,
+        scene="rag.extract_formula",
+        scene_detail=source_books[:80],
+    )
     data = parse_json_robust(raw, expect_array=False)
     if not isinstance(data, dict):
         raise HTTPException(status_code=400, detail="未能解析出桥段公式")
@@ -264,6 +275,8 @@ async def extract_formula(payload: "FormulaExtractRequest"):
     if not isinstance(tags, list):
         tags = []
 
+    from ..services.cloud_sync_service import clear_sync_tombstone
+
     with db_session() as conn:
         cur = conn.execute(
             """
@@ -272,6 +285,7 @@ async def extract_formula(payload: "FormulaExtractRequest"):
             """,
             (title, category, source_books, steps_md, json.dumps(tags, ensure_ascii=False), now),
         )
+        clear_sync_tombstone(conn, "trope_formula", title)
         row = conn.execute("SELECT * FROM trope_formulas WHERE id = ?", (cur.lastrowid,)).fetchone()
     item = dict(row)
     item["tags"] = json.loads(item["tags"] or "[]")
@@ -280,10 +294,14 @@ async def extract_formula(payload: "FormulaExtractRequest"):
 
 @router.delete("/formulas/{formula_id}")
 def delete_formula(formula_id: int):
+    from ..services.cloud_sync_service import record_sync_tombstone
+
     with db_session() as conn:
-        cur = conn.execute("DELETE FROM trope_formulas WHERE id = ?", (formula_id,))
-        if cur.rowcount == 0:
+        frow = conn.execute("SELECT title FROM trope_formulas WHERE id = ?", (formula_id,)).fetchone()
+        if not frow:
             raise HTTPException(status_code=404, detail="公式不存在")
+        conn.execute("DELETE FROM trope_formulas WHERE id = ?", (formula_id,))
+        record_sync_tombstone(conn, "trope_formula", str(frow["title"] or ""))
     return {"ok": True}
 
 
@@ -432,9 +450,21 @@ async def fuse_books(payload: FuseBooksRequest):
             "content": f"请融合以下作品生成 3 套差异化新书选题：{focus_line}\n\n{joined}",
         },
     ]
-    raw = await chat_completion(messages, temperature=0.75, tier="architect")
+    raw = await chat_completion(
+        messages,
+        temperature=0.75,
+        tier="architect",
+        scene="rag.fuse_books",
+        scene_detail=" + ".join(source_titles)[:80],
+    )
     if not raw or not raw.strip():
-        raw = await chat_completion(messages, temperature=0.75, tier="writer")
+        raw = await chat_completion(
+            messages,
+            temperature=0.75,
+            tier="writer",
+            scene="rag.fuse_books",
+            scene_detail=" + ".join(source_titles)[:80],
+        )
     data = _repair_and_parse_json_obj(raw)
     if not isinstance(data, dict):
         raise HTTPException(status_code=400, detail="未能解析出融合选题方案，请重试")
@@ -541,9 +571,21 @@ async def refine_fusion_proposals(payload: FusionRefineRequest):
         },
     ]
 
-    raw = await chat_completion(messages, temperature=0.7, tier="architect")
+    raw = await chat_completion(
+        messages,
+        temperature=0.7,
+        tier="architect",
+        scene="rag.fusion_refine",
+        scene_detail=src_line[:80],
+    )
     if not raw or not raw.strip():
-        raw = await chat_completion(messages, temperature=0.7, tier="writer")
+        raw = await chat_completion(
+            messages,
+            temperature=0.7,
+            tier="writer",
+            scene="rag.fusion_refine",
+            scene_detail=src_line[:80],
+        )
     data = _repair_and_parse_json_obj(raw)
     if not isinstance(data, dict) or not isinstance(data.get("proposals"), list) or not data["proposals"]:
         raise HTTPException(status_code=400, detail="融合方案二次调整解析失败，请重试")
@@ -612,6 +654,7 @@ def _export_single_rag_book(book_id: int) -> dict:
 
 
 def _import_rag_book_payload(entry: dict) -> dict:
+    from ..services.cloud_sync_service import clear_sync_tombstone
     from ..services.rag_service import detect_structural_patterns, tokenize_zh
 
     book = entry.get("book") or entry
@@ -645,6 +688,7 @@ def _import_rag_book_payload(entry: dict) -> dict:
                 str(book.get("created_at") or now),
             ),
         )
+        clear_sync_tombstone(conn, "rag_book", title)
         book_id = cur.lastrowid
 
         for idx, c in enumerate(chunks):

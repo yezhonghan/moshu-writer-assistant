@@ -415,7 +415,12 @@ async def _run_beat_de_ai_gate(
             voice_anchor=voice_anchor,
             exit_handoff=exit_handoff,
         )
-        patch_obj = await chat_completion_json(patch_msgs, temperature=0.35, tier="fast")
+        patch_obj = await chat_completion_json(
+            patch_msgs,
+            temperature=0.35,
+            tier="fast",
+            scene="writer.beat_de_ai_patch",
+        )
         raw_patches = patch_obj.get("patches") if isinstance(patch_obj, dict) else []
         located_edits: List[Tuple[int, int, str]] = []
         if isinstance(raw_patches, list):
@@ -461,7 +466,13 @@ async def _update_scene_state_after_beat(
     try:
         msgs = build_scene_state_update_messages(beat_text, prev_state, beat_index)
         res = await asyncio.wait_for(
-            chat_completion_json(msgs, temperature=0.15, tier="fast"),
+            chat_completion_json(
+                msgs,
+                temperature=0.15,
+                tier="fast",
+                scene="writer.scene_state_update",
+                scene_detail=f"第{beat_index}拍",
+            ),
             timeout=8.0,
         )
         if isinstance(res, dict) and res:
@@ -532,7 +543,12 @@ async def plan_director_beats(payload: WriterBeatPlanRequest):
         draft_text=getattr(payload, "draft_text", "") or "",
         genre=ctx["project_genre"],
     )
-    plan_obj = await chat_completion_json(plan_msgs, temperature=0.45, tier="architect")
+    plan_obj = await chat_completion_json(
+        plan_msgs,
+        temperature=0.45,
+        tier="architect",
+        scene="writer.plan_beats",
+    )
     raw_beats = plan_obj.get("beats", []) if isinstance(plan_obj, dict) else []
     chapter_hook_goal = str(plan_obj.get("chapter_hook_goal") or "").strip() if isinstance(plan_obj, dict) else ""
     beats = _normalize_director_beats(
@@ -613,6 +629,8 @@ async def expand_single_beat(payload: WriterExpandBeatRequest, request: Request)
                 presence_penalty=sampling["presence_penalty"],
                 max_tokens=max(400, int(beat_word_budget * 1.8)),
                 tier="writer",
+                scene="writer.expand_beat",
+                scene_detail=f"第{payload.beat_index}/{payload.total_beats}拍 ({b_scene})",
             ):
                 if await request.is_disconnected():
                     return
@@ -704,7 +722,12 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                         draft_text=payload.draft_text or "",
                         genre=ctx["project_genre"],
                     )
-                    plan_obj = await chat_completion_json(plan_msgs, temperature=0.45, tier="architect")
+                    plan_obj = await chat_completion_json(
+                        plan_msgs,
+                        temperature=0.45,
+                        tier="architect",
+                        scene="writer.plan_beats",
+                    )
                     raw_beats = plan_obj.get("beats", []) if isinstance(plan_obj, dict) else []
                     chapter_hook_goal = str(plan_obj.get("chapter_hook_goal") or "").strip() if isinstance(plan_obj, dict) else ""
                     beats = _normalize_director_beats(
@@ -797,6 +820,8 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                         presence_penalty=sampling["presence_penalty"],
                         max_tokens=max(400, int(beat_word_budget * 1.8)),
                         tier="writer",
+                        scene="writer.director_beat_expand",
+                        scene_detail=f"第{idx}/{total_beats}拍 ({b_scene})",
                     ):
                         if await request.is_disconnected():
                             return
@@ -892,12 +917,21 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
     async def event_stream():
         full_text = []
         try:
+            mode_scene_map = {
+                "expand_outline": "writer.generate_expand_outline",
+                "continue": "writer.generate_continue",
+                "beat_sheet": "writer.generate_beat_sheet",
+                "rewrite": "writer.generate_rewrite",
+            }
+            gen_scene = mode_scene_map.get(payload.mode, "writer.generate")
             async for token in stream_chat_completion(
                 messages,
                 temperature=gen_sampling["temperature"],
                 frequency_penalty=gen_sampling["frequency_penalty"],
                 presence_penalty=gen_sampling["presence_penalty"],
                 max_tokens=estimated_tokens,
+                scene=gen_scene,
+                scene_detail=f"{payload.mode} ({detected_scene})",
             ):
                 if await request.is_disconnected():
                     return
@@ -966,8 +1000,8 @@ async def inline_action(payload: WriterVariantsRequest):
             variant_hint=f"【版本B：强情绪张力、感官压迫与环境交互】{author_hint_suffix}",
         )
         v1, v2 = await asyncio.gather(
-            chat_completion(m1, temperature=0.75),
-            chat_completion(m2, temperature=0.85),
+            chat_completion(m1, temperature=0.75, scene="writer.inline_rewrite_variants", scene_detail="版本A"),
+            chat_completion(m2, temperature=0.85, scene="writer.inline_rewrite_variants", scene_detail="版本B"),
         )
         return {"variants": [v1.strip(), v2.strip()], "action": payload.action}
 
@@ -982,6 +1016,8 @@ async def inline_action(payload: WriterVariantsRequest):
         msgs,
         temperature=0.65,
         tier="architect" if payload.action == "check_conflict" else "writer",
+        scene="writer.inline_action",
+        scene_detail=payload.action,
     )
     return {"variants": [res.strip()], "action": payload.action}
 
@@ -998,7 +1034,11 @@ async def rewrite_de_ai(payload: DeAiRewriteRequest, request: Request):
     async def event_stream():
         full_text = []
         try:
-            async for token in stream_chat_completion(messages, temperature=0.55):
+            async for token in stream_chat_completion(
+                messages,
+                temperature=0.55,
+                scene="writer.de_ai_rewrite",
+            ):
                 if await request.is_disconnected():
                     return
                 full_text.append(token)
@@ -1131,7 +1171,12 @@ async def slash_beat(payload: SlashBeatRequest, request: Request):
     async def event_stream():
         full_text: List[str] = []
         try:
-            async for token in stream_chat_completion(messages, temperature=0.78, max_tokens=700):
+            async for token in stream_chat_completion(
+                messages,
+                temperature=0.78,
+                max_tokens=700,
+                scene="writer.slash_beat",
+            ):
                 if await request.is_disconnected():
                     return
                 full_text.append(token)
@@ -1179,7 +1224,13 @@ async def ghost_complete(payload: GhostCompleteRequest):
             "content": f"{f'【本章章纲参考】{payload.chapter_outline[:300]}\n' if payload.chapter_outline else ''}{style_hint}【光标前正文】\n{tail}",
         },
     ]
-    raw = await chat_completion(msgs, temperature=0.72, max_tokens=120, tier="fast")
+    raw = await chat_completion(
+        msgs,
+        temperature=0.72,
+        max_tokens=120,
+        tier="fast",
+        scene="writer.ghost_complete",
+    )
     cleaned = re.sub(r"<think>[\s\S]*?</think>", "", raw or "", flags=re.IGNORECASE).strip()
     cleaned = cleaned.strip("`").strip()
     return {"suggestion": cleaned[:160]}
@@ -1242,7 +1293,15 @@ async def generate_beat_variants(payload: BeatVariantsRequest):
             avoid_phrases=avoid_phrases,
             genre=ctx["project_genre"],
         )
-        raw = await chat_completion(msgs, temperature=temp, frequency_penalty=0.32, presence_penalty=0.22, tier="writer")
+        raw = await chat_completion(
+            msgs,
+            temperature=temp,
+            frequency_penalty=0.32,
+            presence_penalty=0.22,
+            tier="writer",
+            scene="writer.beat_variants",
+            scene_detail=label,
+        )
         clean = re.sub(r"<think>[\s\S]*?</think>", "", raw or "", flags=re.IGNORECASE).strip()
         rep = run_de_ai_check(clean)
         return {
@@ -1296,7 +1355,15 @@ async def run_dialogue_theater(payload: DialogueTheaterRequest):
 {f'\n【人物卡参考】\n{char_matrix}' if char_matrix else ''}""",
         },
     ]
-    raw = await chat_completion(msgs, temperature=0.82, frequency_penalty=0.30, presence_penalty=0.25, tier="writer")
+    raw = await chat_completion(
+        msgs,
+        temperature=0.82,
+        frequency_penalty=0.30,
+        presence_penalty=0.25,
+        tier="writer",
+        scene="writer.dialogue_theater",
+        scene_detail=chars_str[:60],
+    )
     clean = re.sub(r"<think>[\s\S]*?</think>", "", raw or "", flags=re.IGNORECASE).strip()
     rep = run_de_ai_check(clean)
     return {

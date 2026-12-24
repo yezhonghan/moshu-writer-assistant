@@ -2318,7 +2318,13 @@ async def extract_rank_items(
 {plain_text[:9500]}""",
             },
         ]
-        raw_llm = await chat_completion(prompt, temperature=0.1, tier="fast")
+        raw_llm = await chat_completion(
+            prompt,
+            temperature=0.1,
+            tier="fast",
+            scene="trends.rank_fallback_parse",
+            scene_detail=f"Top {top_n}",
+        )
         parsed = parse_json_robust(raw_llm, expect_array=True)
         if isinstance(parsed, list):
             for it in parsed[:top_n]:

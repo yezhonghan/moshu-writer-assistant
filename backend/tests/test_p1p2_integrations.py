@@ -2342,6 +2342,233 @@ class TestP1P2HardeningAndIntegrations(IsolatedDbTestCase):
         first_tail_para = segs_no_overlap[0].split("\n\n")[-1]
         self.assertNotIn(first_tail_para, segs_no_overlap[1])
 
+    def test_fanqie_new_book_show_type_511_ssot_and_incremental_cloud_sync(self):
+        """回归验证：1) 番茄APP新书榜 show_type=511 多层嵌套/DFS解析；2) shared/engine_rules.json 跨端 SSOT 一致性；3) 云同步按时间戳+哈希增量合并与非破坏性实体/账本保留。"""
+        from pathlib import Path
+        from app.services import cloud_sync_service as css
+        from app.services import fanqie_app_rank_service as fars
+        from app.services import moshu_service as ms
+
+        # 1. Fanqie App 新书榜 (algo_type=108, show_type=511) nested sub-cells + multi-book + camelCase
+        new_book_payload = json.dumps(
+            {
+                "code": 0,
+                "data": {
+                    "cell_view": {
+                        "cell_id": "7098235271900037133",
+                        "show_type": 511,
+                        "cell_name": "新书榜",
+                        "sub_cells": [
+                            {
+                                "tab_name": "热门新书",
+                                "card_list": [
+                                    {
+                                        "book_data": [
+                                            {
+                                                "book_id": "7799001122",
+                                                "book_name": "我在诡异世界修仙",
+                                                "author": "青灯客",
+                                                "category": "玄幻脑洞",
+                                                "word_number": "126000",
+                                                "read_count": "52000",
+                                                "rank_score": "980万新书热度",
+                                            },
+                                            {
+                                                "bookId": "7799003344",
+                                                "bookName": "大明开局退婚锦衣卫",
+                                                "authorName": "墨山河",
+                                                "categoryName": "历史脑洞",
+                                                "wordNumber": "89000",
+                                                "readCount": "31000",
+                                            },
+                                        ]
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                },
+            },
+            ensure_ascii=False,
+        )
+        parsed_511 = fars.parse_fanqie_app_rank_json(new_book_payload, algo_type="108", top_n=20)
+        self.assertEqual(len(parsed_511), 2)
+        self.assertEqual(parsed_511[0]["title"], "我在诡异世界修仙")
+        self.assertEqual(parsed_511[1]["title"], "大明开局退婚锦衣卫")
+        self.assertEqual(parsed_511[1]["book_id"], "7799003344")
+
+        # Deep JSON-string fallback (DFS path)
+        deep_payload = json.dumps(
+            {
+                "code": 0,
+                "data": {
+                    "cell_view": {
+                        "show_type": 511,
+                        "extra_blob": json.dumps(
+                            {
+                                "wrapped": {
+                                    "payload": [
+                                        {
+                                            "book_id": "7799005566",
+                                            "book_name": "序列零号玩家",
+                                            "author": "深空行者",
+                                            "word_number": "150000",
+                                        }
+                                    ]
+                                }
+                            },
+                            ensure_ascii=False,
+                        ),
+                    }
+                },
+            },
+            ensure_ascii=False,
+        )
+        parsed_dfs = fars.parse_fanqie_app_rank_json(deep_payload, algo_type="108", top_n=10)
+        self.assertEqual(len(parsed_dfs), 1)
+        self.assertEqual(parsed_dfs[0]["title"], "序列零号玩家")
+
+        # Must NEVER treat Fanqie `static_configs` UI DSL card templates ({'key': '#book_name_0'}) as real books
+        dsl_template_payload = json.dumps(
+            {
+                "code": 0,
+                "message": "SUCCESS",
+                "data": {
+                    "cell_view": {
+                        "cell_id": 7098235271900037133,
+                        "show_type": 511,
+                        "cell_name": "新书榜",
+                        "algo": 108,
+                    },
+                    "has_more": False,
+                    "static_configs": {
+                        "publishing_rank_card": {
+                            "ConfigValue": {
+                                "rootElement": {
+                                    "displayEvent": {
+                                        "reportMapper": {
+                                            "book_name": {"key": "#book_name_0"},
+                                            "book_id": {"key": "#book_id_0"},
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                },
+            },
+            ensure_ascii=False,
+        )
+        self.assertEqual(fars.parse_fanqie_app_rank_json(dsl_template_payload, algo_type="108", top_n=20), [])
+
+        # 2. P0 SSOT parity: shared/engine_rules.json == mobile_app/assets/engine_rules.json and loaded into moshu_service
+        repo_root = Path(__file__).resolve().parents[2]
+        shared_path = repo_root / "shared" / "engine_rules.json"
+        mobile_path = repo_root / "mobile_app" / "assets" / "engine_rules.json"
+        self.assertTrue(shared_path.is_file())
+        self.assertTrue(mobile_path.is_file())
+        self.assertEqual(shared_path.read_text(encoding="utf-8"), mobile_path.read_text(encoding="utf-8"))
+        rules_data = json.loads(shared_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(ms.GENRE_TRACK_PROFILES), len(rules_data["genre_tracks"]))
+        self.assertEqual(len(ms.POSITIVE_CRAFT_EXAMPLES), len(rules_data["positive_craft_examples"]))
+        self.assertEqual(len(ms.AI_BLACKLIST_PATTERNS), len(rules_data["de_ai"]["blacklist_patterns"]))
+
+        # 3. P1a Cloud Sync incremental merge: keeps newer local chapter + preserves remote conflict snapshot + preserves local entities
+        with database.db_session() as conn:
+            pid = conn.execute(
+                """
+                INSERT INTO projects (title, genre, logline, world_bible, created_at, updated_at)
+                VALUES ('增量同步测试书', '悬疑诡异', '本地新版核心梗', '本地世界观', '2026-12-20T10:00:00', '2026-12-23T12:00:00')
+                """
+            ).lastrowid
+            conn.execute(
+                """
+                INSERT INTO chapters (project_id, chapter_num, title, outline, content, summary, content_hash, word_count, updated_at)
+                VALUES (?, 1, '第1章 本地新版', '细纲', '这是本地较新的第一章正文内容。', '摘要', '', 15, '2026-12-23T12:00:00')
+                """,
+                (pid,),
+            )
+            conn.execute(
+                """
+                INSERT INTO chapters (project_id, chapter_num, title, outline, content, summary, content_hash, word_count, updated_at)
+                VALUES (?, 2, '第2章 本地旧版', '细纲', '这是本地较旧的第二章正文。', '摘要', '', 12, '2026-12-21T08:00:00')
+                """,
+                (pid,),
+            )
+            conn.execute(
+                """
+                INSERT INTO entities (project_id, name, category, status, description, updated_at)
+                VALUES (?, '本地离线新角色', '角色', '活跃', '本地离线新建', '2026-12-23T11:00:00')
+                """,
+                (pid,),
+            )
+
+        incoming_bundle = {
+            "projects": [
+                {
+                    "project": {
+                        "title": "增量同步测试书",
+                        "genre": "悬疑诡异",
+                        "logline": "远端较旧核心梗",
+                        "world_bible": "远端旧世界观",
+                        "character_matrix": "远端补齐人物卡",
+                        "updated_at": "2026-12-22T09:00:00",
+                    },
+                    "chapters": [
+                        {
+                            "chapter_num": 1,
+                            "title": "第1章 远端旧版",
+                            "outline": "细纲",
+                            "content": "这是远端较旧的第一章正文。",
+                            "summary": "摘要",
+                            "word_count": 12,
+                            "updated_at": "2026-12-22T09:00:00",
+                        },
+                        {
+                            "chapter_num": 2,
+                            "title": "第2章 远端新版",
+                            "outline": "细纲",
+                            "content": "这是远端较新的第二章完整正文。",
+                            "summary": "新摘要",
+                            "word_count": 15,
+                            "updated_at": "2026-12-23T10:00:00",
+                        },
+                    ],
+                    "entities": [
+                        {
+                            "name": "远端同步角色",
+                            "category": "角色",
+                            "status": "活跃",
+                            "description": "来自云端",
+                            "updated_at": "2026-12-23T10:00:00",
+                        }
+                    ],
+                }
+            ]
+        }
+        res1 = css.apply_core_sync_payload(incoming_bundle)
+        self.assertEqual(res1["projects_skipped_count"], 1)
+        self.assertEqual(res1["conflicts_preserved_count"], 2)
+
+        # Re-applying identical bundle must skip unchanged chapters & NOT duplicate conflict snapshots
+        res2 = css.apply_core_sync_payload(incoming_bundle)
+        self.assertEqual(res2["conflicts_preserved_count"], 0)
+        self.assertGreaterEqual(res2["chapters_unchanged_count"], 2)
+
+        with database.db_session() as conn:
+            proj = conn.execute("SELECT logline, character_matrix FROM projects WHERE id=?", (pid,)).fetchone()
+            self.assertEqual(proj["logline"], "本地新版核心梗")
+            self.assertEqual(proj["character_matrix"], "远端补齐人物卡")
+            ch1 = conn.execute("SELECT content FROM chapters WHERE project_id=? AND chapter_num=1", (pid,)).fetchone()
+            ch2 = conn.execute("SELECT content FROM chapters WHERE project_id=? AND chapter_num=2", (pid,)).fetchone()
+            self.assertEqual(ch1["content"], "这是本地较新的第一章正文内容。")
+            self.assertEqual(ch2["content"], "这是远端较新的第二章完整正文。")
+            ent_names = {
+                r["name"] for r in conn.execute("SELECT name FROM entities WHERE project_id=?", (pid,)).fetchall()
+            }
+            self.assertIn("本地离线新角色", ent_names)
+            self.assertIn("远端同步角色", ent_names)
+
 
 if __name__ == "__main__":
     unittest.main()

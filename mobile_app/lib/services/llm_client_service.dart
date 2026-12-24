@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 import '../models/app_models.dart';
+import 'mobile_intel_log_service.dart';
 
 class LlmEndpointConfig {
   final String baseUrl;
@@ -97,7 +98,73 @@ class LlmClientService {
 
   bool _isRetryableStatus(int code) => code == 429 || code == 502 || code == 503 || code == 504;
 
-  bool _isReasoningModel(String model) {
+  static const List<String> _hybridDeepSeekTokens = [
+    'deepseek-flash',
+    'deepseek-v4-flash',
+    'deepseek-v4.1-flash',
+    'deepseek-v4-pro',
+    'deepseek-v3.1',
+    'deepseek-v3.2',
+  ];
+
+  static const List<String> _hybridQwenTokens = [
+    'qwen3',
+    'qwen-flash',
+    'qwen-plus',
+    'qwen-turbo',
+    'qwen-max',
+  ];
+
+  static bool isHybridDeepSeekModel(String model) {
+    final low = model.trim().toLowerCase();
+    if (low.isEmpty || low.contains('deepseek-chat') || low.contains('deepseek-reasoner')) return false;
+    return _hybridDeepSeekTokens.any((t) => low.contains(t));
+  }
+
+  static bool isHybridQwenModel(String model) {
+    final low = model.trim().toLowerCase();
+    return _hybridQwenTokens.any((t) => low.contains(t));
+  }
+
+  static ({Map<String, dynamic>? extraParams, bool? thinkingActive}) resolveThinkingControl(
+    AppSettings settings,
+    String tier,
+    String model,
+  ) {
+    final mode = switch (tier) {
+      'architect' => settings.architectThinkingMode,
+      'fast' => settings.fastThinkingMode,
+      _ => settings.writerThinkingMode,
+    }
+        .trim()
+        .toLowerCase();
+    if (mode == 'default') return (extraParams: null, thinkingActive: null);
+
+    bool? targetEnabled;
+    if (mode == 'enabled') {
+      targetEnabled = true;
+    } else if (mode == 'disabled') {
+      targetEnabled = false;
+    } else if (mode == 'auto') {
+      if (isHybridDeepSeekModel(model)) {
+        targetEnabled = tier == 'architect';
+      }
+    }
+    if (targetEnabled == null) return (extraParams: null, thinkingActive: null);
+
+    if (isHybridQwenModel(model)) {
+      return (extraParams: {'enable_thinking': targetEnabled}, thinkingActive: targetEnabled);
+    }
+    return (
+      extraParams: {
+        'thinking': {'type': targetEnabled ? 'enabled' : 'disabled'},
+      },
+      thinkingActive: targetEnabled,
+    );
+  }
+
+  bool _isReasoningModel(String model, {bool? thinkingOverride}) {
+    if (thinkingOverride != null) return thinkingOverride;
     final low = model.trim().toLowerCase();
     if (low.isEmpty) return false;
     if (low.contains('reasoner') ||
@@ -106,7 +173,10 @@ class LlmClientService {
         low.contains('_thinking') ||
         low.contains(':thinking') ||
         low.contains('-r1') ||
-        low.contains('/r1')) {
+        low.contains('/r1') ||
+        low.contains('deepseek-flash') ||
+        low.contains('deepseek-v4-flash') ||
+        low.contains('deepseek-v4-pro')) {
       return true;
     }
     return low.startsWith('o1') || low.startsWith('o3') || low.startsWith('o4-');
@@ -139,6 +209,90 @@ class LlmClientService {
     return Uri.parse('$clean/chat/completions');
   }
 
+  int _readInt(Map<String, dynamic>? m, List<String> keys) {
+    if (m == null) return 0;
+    for (final k in keys) {
+      final v = m[k];
+      if (v is num && v > 0) return v.toInt();
+      if (v != null) {
+        final p = int.tryParse(v.toString());
+        if (p != null && p > 0) return p;
+      }
+    }
+    return 0;
+  }
+
+  ({
+    int prompt,
+    int completion,
+    int cached,
+    int cacheCreation,
+    int reasoning,
+    int total,
+    bool hasReal,
+  }) _extractUsage(dynamic usageRaw) {
+    if (usageRaw is! Map) {
+      return (prompt: 0, completion: 0, cached: 0, cacheCreation: 0, reasoning: 0, total: 0, hasReal: false);
+    }
+    final u = Map<String, dynamic>.from(usageRaw);
+    final pt = _readInt(u, const ['prompt_tokens', 'input_tokens']);
+    final ct = _readInt(u, const ['completion_tokens', 'output_tokens']);
+
+    final pDetails = u['prompt_tokens_details'] is Map
+        ? Map<String, dynamic>.from(u['prompt_tokens_details'] as Map)
+        : (u['input_tokens_details'] is Map ? Map<String, dynamic>.from(u['input_tokens_details'] as Map) : null);
+    var cached = _readInt(pDetails, const ['cached_tokens', 'cache_read_input_tokens', 'cached_content_token_count', 'prompt_cache_hit_tokens']);
+    if (cached == 0) {
+      cached = _readInt(u, const ['prompt_cache_hit_tokens', 'cache_read_input_tokens', 'cached_tokens', 'cached_content_token_count']);
+    }
+    if (cached == 0 && pt > 0) {
+      final miss = _readInt(u, const ['prompt_cache_miss_tokens']);
+      if (miss > 0 && miss < pt) cached = pt - miss;
+    }
+
+    var cacheCreation = _readInt(pDetails, const ['cache_creation_tokens', 'cache_creation_input_tokens']);
+    if (cacheCreation == 0 && pDetails != null && pDetails['cache_creation'] is Map) {
+      for (final v in (pDetails['cache_creation'] as Map).values) {
+        if (v is num && v > 0) cacheCreation += v.toInt();
+      }
+    }
+    if (cacheCreation == 0) {
+      cacheCreation = _readInt(u, const ['cache_creation_input_tokens', 'prompt_cache_write_tokens', 'cache_creation_tokens']);
+    }
+
+    final cDetails = u['completion_tokens_details'] is Map
+        ? Map<String, dynamic>.from(u['completion_tokens_details'] as Map)
+        : (u['output_tokens_details'] is Map ? Map<String, dynamic>.from(u['output_tokens_details'] as Map) : null);
+    var reasoning = _readInt(cDetails, const ['reasoning_tokens', 'thoughts_token_count']);
+    if (reasoning == 0) {
+      reasoning = _readInt(u, const ['reasoning_tokens', 'thoughts_token_count']);
+    }
+
+    var tot = _readInt(u, const ['total_tokens']);
+    if (tot <= 0 && (pt > 0 || ct > 0)) tot = pt + ct;
+    final hasReal = pt > 0 || ct > 0 || tot > 0 || cached > 0;
+    return (
+      prompt: pt,
+      completion: ct,
+      cached: cached,
+      cacheCreation: cacheCreation,
+      reasoning: reasoning,
+      total: tot,
+      hasReal: hasReal,
+    );
+  }
+
+  int _estimateMessagesTokens(List<Map<String, String>> messages) {
+    int chars = 0;
+    for (final m in messages) {
+      chars += (m['content'] ?? '').length;
+    }
+    return chars > 0 ? ((chars * 0.75).round().clamp(1, 10000000)) : 0;
+  }
+
+  int _estimateTextTokens(String text) =>
+      text.isEmpty ? 0 : ((text.length * 0.75).round().clamp(1, 10000000));
+
   Future<String> chatCompletion(
     AppSettings settings,
     List<Map<String, String>> messages, {
@@ -148,6 +302,8 @@ class LlmClientService {
     double? frequencyPenalty,
     double? presencePenalty,
     bool stripThink = true,
+    String scene = '',
+    String sceneDetail = '',
   }) async {
     final cfg = resolveTier(settings, tier);
     if (cfg.baseUrl.isEmpty || cfg.apiKey.isEmpty || cfg.model.isEmpty) {
@@ -158,9 +314,12 @@ class LlmClientService {
       'Content-Type': 'application/json',
       'Authorization': 'Bearer ${cfg.apiKey}',
     };
+    final thinkCtrl = resolveThinkingControl(settings, tier, cfg.model);
     final int? effMax = maxTokens == null
         ? null
-        : (_isReasoningModel(cfg.model) ? (maxTokens * 2 < 2400 ? 2400 : maxTokens * 2) : maxTokens);
+        : (_isReasoningModel(cfg.model, thinkingOverride: thinkCtrl.thinkingActive)
+            ? (maxTokens * 2 < 2400 ? 2400 : maxTokens * 2)
+            : maxTokens);
     final payloadMap = <String, dynamic>{
       'model': cfg.model,
       'messages': messages,
@@ -169,61 +328,110 @@ class LlmClientService {
       if (effMax != null) 'max_tokens': effMax,
       if (frequencyPenalty != null) 'frequency_penalty': frequencyPenalty,
       if (presencePenalty != null) 'presence_penalty': presencePenalty,
+      ...?thinkCtrl.extraParams,
     };
 
+    final sw = Stopwatch()..start();
     http.Response? res;
     Object? lastErr;
-    for (int attempt = 0; attempt < 4; attempt++) {
-      try {
-        res = await _sharedClient
-            .post(uri, headers: headers, body: jsonEncode(payloadMap))
-            .timeout(const Duration(seconds: 90));
-        if (res.statusCode >= 200 && res.statusCode < 300) {
-          break;
+    try {
+      for (int attempt = 0; attempt < 4; attempt++) {
+        try {
+          res = await _sharedClient
+              .post(uri, headers: headers, body: jsonEncode(payloadMap))
+              .timeout(const Duration(seconds: 90));
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            break;
+          }
+          final errLow = res.body.toLowerCase();
+          if ((payloadMap.containsKey('thinking') || payloadMap.containsKey('enable_thinking')) &&
+              (res.statusCode == 400 || errLow.contains('thinking') || errLow.contains('unknown parameter') || errLow.contains('unrecognized'))) {
+            payloadMap.remove('thinking');
+            payloadMap.remove('enable_thinking');
+            continue;
+          }
+          if ((payloadMap.containsKey('frequency_penalty') || payloadMap.containsKey('presence_penalty')) &&
+              (res.statusCode == 400 || errLow.contains('penalty') || errLow.contains('unsupported'))) {
+            payloadMap.remove('frequency_penalty');
+            payloadMap.remove('presence_penalty');
+            continue;
+          }
+          if (_isRetryableStatus(res.statusCode) && attempt < 3) {
+            await Future.delayed(Duration(milliseconds: 1200 * (attempt + 1)));
+            continue;
+          }
+          throw Exception('模型请求失败 (${res.statusCode}): ${res.body}');
+        } on TimeoutException catch (e) {
+          lastErr = e;
+          if (attempt < 3) {
+            await Future.delayed(Duration(milliseconds: 1200 * (attempt + 1)));
+            continue;
+          }
+          rethrow;
+        } catch (e) {
+          lastErr = e;
+          if (attempt < 3 && (e.toString().contains('429') || e.toString().contains('SocketException'))) {
+            await Future.delayed(Duration(milliseconds: 1200 * (attempt + 1)));
+            continue;
+          }
+          rethrow;
         }
-        final errLow = res.body.toLowerCase();
-        if ((payloadMap.containsKey('frequency_penalty') || payloadMap.containsKey('presence_penalty')) &&
-            (res.statusCode == 400 || errLow.contains('penalty') || errLow.contains('unsupported'))) {
-          payloadMap.remove('frequency_penalty');
-          payloadMap.remove('presence_penalty');
-          continue;
-        }
-        if (_isRetryableStatus(res.statusCode) && attempt < 3) {
-          await Future.delayed(Duration(milliseconds: 1200 * (attempt + 1)));
-          continue;
-        }
-        throw Exception('模型请求失败 (${res.statusCode}): ${res.body}');
-      } on TimeoutException catch (e) {
-        lastErr = e;
-        if (attempt < 3) {
-          await Future.delayed(Duration(milliseconds: 1200 * (attempt + 1)));
-          continue;
-        }
-        rethrow;
-      } catch (e) {
-        lastErr = e;
-        if (attempt < 3 && (e.toString().contains('429') || e.toString().contains('SocketException'))) {
-          await Future.delayed(Duration(milliseconds: 1200 * (attempt + 1)));
-          continue;
-        }
-        rethrow;
       }
-    }
-    if (res == null) {
-      throw Exception('模型请求失败: $lastErr');
-    }
+      if (res == null) {
+        throw Exception('模型请求失败: $lastErr');
+      }
 
-    final data = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
-    final choices = data['choices'] as List?;
-    if (choices == null || choices.isEmpty) {
-      throw Exception('模型未返回有效内容');
+      final data = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+      final choices = data['choices'] as List?;
+      if (choices == null || choices.isEmpty) {
+        throw Exception('模型未返回有效内容');
+      }
+      final msg = choices.first['message'] as Map<String, dynamic>?;
+      String content = (msg?['content'] ?? '').toString();
+      if (content.trim().isEmpty && msg?['reasoning_content'] != null) {
+        content = msg!['reasoning_content'].toString();
+      }
+      final rawUJson = data['usage'] is Map ? jsonEncode(data['usage']) : '';
+      final u = _extractUsage(data['usage']);
+      final est = !u.hasReal;
+      final pt = est ? _estimateMessagesTokens(messages) : u.prompt;
+      final ct = est ? _estimateTextTokens(content) : u.completion;
+      final tot = est ? (pt + ct) : (u.total > 0 ? u.total : pt + ct);
+      unawaited(
+        MobileIntelLogService.instance.recordLlmUsage(
+          tier: tier,
+          model: cfg.model,
+          callType: 'chat',
+          latencyMs: sw.elapsedMilliseconds,
+          promptTokens: pt,
+          completionTokens: ct,
+          cachedTokens: u.cached,
+          cacheCreationTokens: u.cacheCreation,
+          reasoningTokens: u.reasoning,
+          totalTokens: tot,
+          usageEstimated: est,
+          rawUsageJson: rawUJson,
+          scene: scene,
+          sceneDetail: sceneDetail,
+          ok: true,
+        ),
+      );
+      return stripThink ? ThinkTagStreamFilter.stripAll(content) : content;
+    } catch (e) {
+      unawaited(
+        MobileIntelLogService.instance.recordLlmUsage(
+          tier: tier,
+          model: cfg.model,
+          callType: 'chat',
+          latencyMs: sw.elapsedMilliseconds,
+          scene: scene,
+          sceneDetail: sceneDetail,
+          ok: false,
+          errorMsg: e.toString(),
+        ),
+      );
+      rethrow;
     }
-    final msg = choices.first['message'] as Map<String, dynamic>?;
-    String content = (msg?['content'] ?? '').toString();
-    if (content.trim().isEmpty && msg?['reasoning_content'] != null) {
-      content = msg!['reasoning_content'].toString();
-    }
-    return stripThink ? ThinkTagStreamFilter.stripAll(content) : content;
   }
 
   Stream<String> streamChatCompletion(
@@ -235,29 +443,46 @@ class LlmClientService {
     double? frequencyPenalty,
     double? presencePenalty,
     bool stripThink = true,
+    String scene = '',
+    String sceneDetail = '',
   }) async* {
     final cfg = resolveTier(settings, tier);
     if (cfg.baseUrl.isEmpty || cfg.apiKey.isEmpty || cfg.model.isEmpty) {
       throw Exception('请先在「模型与存储设置」中配置外接模型 Base URL、API Key 与模型名称');
     }
 
+    final thinkCtrl = resolveThinkingControl(settings, tier, cfg.model);
     final int? effMax = maxTokens == null
         ? null
-        : (_isReasoningModel(cfg.model) ? (maxTokens * 2 < 2400 ? 2400 : maxTokens * 2) : maxTokens);
+        : (_isReasoningModel(cfg.model, thinkingOverride: thinkCtrl.thinkingActive)
+            ? (maxTokens * 2 < 2400 ? 2400 : maxTokens * 2)
+            : maxTokens);
     final payloadMap = <String, dynamic>{
       'model': cfg.model,
       'messages': messages,
       'temperature': temperature,
       'stream': true,
+      'stream_options': {'include_usage': true},
       if (effMax != null) 'max_tokens': effMax,
       if (frequencyPenalty != null) 'frequency_penalty': frequencyPenalty,
       if (presencePenalty != null) 'presence_penalty': presencePenalty,
+      ...?thinkCtrl.extraParams,
     };
 
+    final sw = Stopwatch()..start();
     final client = http.Client();
+    int accPt = 0;
+    int accCt = 0;
+    int accCached = 0;
+    int accCacheCreate = 0;
+    int accReasoning = 0;
+    int accTotal = 0;
+    bool sawRealUsage = false;
+    String lastRawUsageJson = '';
+    int totalEmittedChars = 0;
     try {
       Future<http.StreamedResponse?> openStream() async {
-        for (int attempt = 0; attempt < 4; attempt++) {
+        for (int attempt = 0; attempt < 5; attempt++) {
           final req = http.Request('POST', _chatUri(cfg.baseUrl));
           req.headers['Content-Type'] = 'application/json';
           req.headers['Authorization'] = 'Bearer ${cfg.apiKey}';
@@ -269,10 +494,21 @@ class LlmClientService {
             }
             final errBody = await resp.stream.bytesToString();
             final errLow = errBody.toLowerCase();
+            if ((payloadMap.containsKey('thinking') || payloadMap.containsKey('enable_thinking')) &&
+                (resp.statusCode == 400 || errLow.contains('thinking') || errLow.contains('unknown parameter') || errLow.contains('unrecognized'))) {
+              payloadMap.remove('thinking');
+              payloadMap.remove('enable_thinking');
+              continue;
+            }
             if ((payloadMap.containsKey('frequency_penalty') || payloadMap.containsKey('presence_penalty')) &&
                 (resp.statusCode == 400 || errLow.contains('penalty') || errLow.contains('unsupported'))) {
               payloadMap.remove('frequency_penalty');
               payloadMap.remove('presence_penalty');
+              continue;
+            }
+            if (payloadMap.containsKey('stream_options') &&
+                (resp.statusCode == 400 || errLow.contains('stream_options') || errLow.contains('include_usage'))) {
+              payloadMap.remove('stream_options');
               continue;
             }
             if (_isRetryableStatus(resp.statusCode) && attempt < 3) {
@@ -300,6 +536,7 @@ class LlmClientService {
         String? finishReason;
         int emittedChars = 0;
         bool sawDone = false;
+        dynamic passUsage;
 
         await for (final chunk in streamed.stream.transform(utf8.decoder)) {
           buffer += chunk;
@@ -315,6 +552,9 @@ class LlmClientService {
             }
             try {
               final jsonObj = jsonDecode(payload) as Map<String, dynamic>;
+              if (jsonObj['usage'] != null) {
+                passUsage = jsonObj['usage'];
+              }
               final choices = jsonObj['choices'] as List?;
               if (choices != null && choices.isNotEmpty) {
                 final c0 = choices.first as Map<String, dynamic>;
@@ -328,10 +568,12 @@ class LlmClientService {
                     final cleaned = filter.feed(token);
                     if (cleaned.isNotEmpty) {
                       emittedChars += cleaned.length;
+                      totalEmittedChars += cleaned.length;
                       yield cleaned;
                     }
                   } else {
                     emittedChars += token.length;
+                    totalEmittedChars += token.length;
                     yield token;
                   }
                 }
@@ -344,8 +586,20 @@ class LlmClientService {
           final tail = filter.flush();
           if (tail.isNotEmpty) {
             emittedChars += tail.length;
+            totalEmittedChars += tail.length;
             yield tail;
           }
+        }
+        if (passUsage != null) {
+          if (passUsage is Map) lastRawUsageJson = jsonEncode(passUsage);
+          final u = _extractUsage(passUsage);
+          accPt += u.prompt;
+          accCt += u.completion;
+          accCached += u.cached;
+          accCacheCreate += u.cacheCreation;
+          accReasoning += u.reasoning;
+          accTotal += u.total;
+          sawRealUsage = sawRealUsage || u.hasReal;
         }
         if (streamPass == 0 &&
             emittedChars == 0 &&
@@ -354,8 +608,51 @@ class LlmClientService {
           payloadMap.remove('max_tokens');
           continue;
         }
-        return;
+        break;
       }
+
+      final est = !sawRealUsage;
+      if (est) {
+        accPt = _estimateMessagesTokens(messages);
+        accCt = totalEmittedChars > 0 ? ((totalEmittedChars * 0.75).round().clamp(1, 10000000)) : 0;
+        accTotal = accPt + accCt;
+      } else if (accCt == 0 && totalEmittedChars > 0) {
+        accCt = (totalEmittedChars * 0.75).round().clamp(1, 10000000);
+        if (accTotal < accPt + accCt) accTotal = accPt + accCt;
+      }
+      unawaited(
+        MobileIntelLogService.instance.recordLlmUsage(
+          tier: tier,
+          model: cfg.model,
+          callType: 'stream',
+          latencyMs: sw.elapsedMilliseconds,
+          promptTokens: accPt,
+          completionTokens: accCt,
+          cachedTokens: accCached,
+          cacheCreationTokens: accCacheCreate,
+          reasoningTokens: accReasoning,
+          totalTokens: accTotal > 0 ? accTotal : (accPt + accCt),
+          usageEstimated: est,
+          rawUsageJson: lastRawUsageJson,
+          scene: scene,
+          sceneDetail: sceneDetail,
+          ok: true,
+        ),
+      );
+    } catch (e) {
+      unawaited(
+        MobileIntelLogService.instance.recordLlmUsage(
+          tier: tier,
+          model: cfg.model,
+          callType: 'stream',
+          latencyMs: sw.elapsedMilliseconds,
+          scene: scene,
+          sceneDetail: sceneDetail,
+          ok: false,
+          errorMsg: e.toString(),
+        ),
+      );
+      rethrow;
     } finally {
       client.close();
     }
@@ -370,6 +667,8 @@ class LlmClientService {
       ],
       tier: tier,
       temperature: 0.1,
+      scene: 'settings.connectivity_test',
+      sceneDetail: '校验 $tier 挡位',
     );
     return '[${cfg.model}] 连接成功：${reply.trim()}';
   }

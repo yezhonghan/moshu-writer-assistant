@@ -1,10 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Activity,
   Brain,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   Cloud,
   Database,
   Download,
@@ -12,31 +9,40 @@ import {
   EyeOff,
   KeyRound,
   Loader2,
-  RefreshCw,
   Save,
   Server,
   ShieldCheck,
   Sparkles,
-  Trash2,
   Upload,
   Wifi,
   XCircle,
   Zap,
 } from 'lucide-react';
 import { api, trendsApi } from '../api';
+import { LlmUsagePanel } from './LlmUsagePanel';
 import { SystemLogsPanel } from './SystemLogsPanel';
 import { toast as globalToast } from '../utils/toast';
-import type { AppSettings, LlmMetricsSummary, StorageConfig } from '../types';
+import type { AppSettings, StorageConfig, ThinkingMode } from '../types';
 
 type TierKey = 'architect' | 'writer' | 'fast' | 'embedding';
 type TierStatus = { ok: boolean; msg: string } | null;
-type SettingsSection = 'all' | 'models' | 'storage' | 'logs';
+type SettingsSection = 'all' | 'models' | 'usage' | 'storage' | 'logs';
 
 const PROVIDER_PRESETS = [
-  { label: 'DeepSeek-V3', url: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+  { label: 'DeepSeek-Flash (V4.1)', url: 'https://api.deepseek.com/v1', model: 'deepseek-flash' },
+  { label: 'DeepSeek-V4-Pro', url: 'https://api.deepseek.com/v1', model: 'deepseek-v4-pro' },
+  { label: 'DeepSeek-Chat (兼容别名)', url: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
   { label: '通义 Qwen-Plus', url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
+  { label: '通义 Qwen-Flash', url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-flash' },
   { label: 'Kimi Moonshot', url: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-32k' },
   { label: '智谱 GLM-4', url: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-plus' },
+];
+
+const THINKING_MODE_OPTIONS: { value: ThinkingMode; label: string }[] = [
+  { value: 'auto', label: '自动区分（DeepSeek V4/Flash: T1开 · T2/T3关）' },
+  { value: 'enabled', label: '强制开启思考模式（深度推理）' },
+  { value: 'disabled', label: '强制关闭思考模式（直出更快）' },
+  { value: 'default', label: '跟随上游默认（不传思考开关参数）' },
 ];
 
 const INITIAL_FORM: AppSettings = {
@@ -49,6 +55,9 @@ const INITIAL_FORM: AppSettings = {
   fast_llm_base_url: '',
   fast_llm_api_key: '',
   fast_llm_model: '',
+  architect_thinking_mode: 'auto',
+  writer_thinking_mode: 'auto',
+  fast_thinking_mode: 'auto',
   embedding_mode: 'local_hybrid',
   embedding_base_url: 'https://api.openai.com/v1',
   embedding_api_key: '',
@@ -81,6 +90,7 @@ export function SettingsView({ initialSection = 'all' }: SettingsViewProps) {
     obj_region: 'auto',
     obj_access_key: '',
     obj_secret_key: '',
+    auto_cloud_sync: 'true',
   });
   const [storageStatus, setStorageStatus] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
   const [pgGuideOpen, setPgGuideOpen] = useState(false);
@@ -92,11 +102,9 @@ export function SettingsView({ initialSection = 'all' }: SettingsViewProps) {
     setActiveSection(initialSection);
   }, [initialSection]);
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
-  const [llmMetrics, setLlmMetrics] = useState<LlmMetricsSummary | null>(null);
-  const [metricsLoading, setMetricsLoading] = useState(false);
-  const [showRecentCalls, setShowRecentCalls] = useState(false);
   const [modelDirty, setModelDirty] = useState(false);
   const [storageDirty, setStorageDirty] = useState(false);
+  const [usageReloadKey, setUsageReloadKey] = useState(0);
 
   const mountedRef = useRef(true);
   const userEditedModelRef = useRef(false);
@@ -127,17 +135,6 @@ export function SettingsView({ initialSection = 'all' }: SettingsViewProps) {
   const toggleReveal = (key: string) =>
     setRevealed((prev) => ({ ...prev, [key]: !prev[key] }));
 
-  const loadMetrics = useCallback(async () => {
-    setMetricsLoading(true);
-    try {
-      const m = await api.getLlmMetrics(100);
-      if (mountedRef.current) setLlmMetrics(m);
-    } catch {
-    } finally {
-      if (mountedRef.current) setMetricsLoading(false);
-    }
-  }, []);
-
   useEffect(() => {
     mountedRef.current = true;
     api
@@ -156,11 +153,10 @@ export function SettingsView({ initialSection = 'all' }: SettingsViewProps) {
         }
       })
       .catch(() => {});
-    void loadMetrics();
     return () => {
       mountedRef.current = false;
     };
-  }, [loadMetrics]);
+  }, []);
 
   const handleSave = useCallback(async () => {
     setSaving(true);
@@ -292,6 +288,7 @@ export function SettingsView({ initialSection = 'all' }: SettingsViewProps) {
   };
 
   const showModels = activeSection === 'all' || activeSection === 'models';
+  const showUsage = activeSection === 'all' || activeSection === 'usage';
   const showStorage = activeSection === 'all' || activeSection === 'storage';
   const showLogs = activeSection === 'all' || activeSection === 'logs';
 
@@ -315,6 +312,7 @@ export function SettingsView({ initialSection = 'all' }: SettingsViewProps) {
                 [
                   ['all', '全部'],
                   ['models', '模型路由'],
+                  ['usage', 'AI 调用与成本'],
                   ['storage', '云端同步'],
                   ['logs', '系统日志'],
                 ] as const
@@ -453,24 +451,40 @@ export function SettingsView({ initialSection = 'all' }: SettingsViewProps) {
                   </div>
                 </div>
 
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1.5">API Key</label>
-                  <div className="relative">
-                    <KeyRound className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      type={revealed.writer ? 'text' : 'password'}
-                      value={form.llm_api_key || ''}
-                      onChange={(e) => patchForm({ llm_api_key: e.target.value })}
-                      placeholder="sk-..."
-                      className="w-full rounded-lg border border-slate-800 bg-slate-950 pl-9 pr-9 py-2 text-xs text-slate-100 placeholder:text-slate-500 font-mono"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => toggleReveal('writer')}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-200 cursor-pointer"
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1.5">API Key</label>
+                    <div className="relative">
+                      <KeyRound className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type={revealed.writer ? 'text' : 'password'}
+                        value={form.llm_api_key || ''}
+                        onChange={(e) => patchForm({ llm_api_key: e.target.value })}
+                        placeholder="sk-..."
+                        className="w-full rounded-lg border border-slate-800 bg-slate-950 pl-9 pr-9 py-2 text-xs text-slate-100 placeholder:text-slate-500 font-mono"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => toggleReveal('writer')}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-200 cursor-pointer"
+                      >
+                        {revealed.writer ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1.5">思考模式控制（适配 DeepSeek-Flash / Qwen）</label>
+                    <select
+                      value={form.writer_thinking_mode || 'auto'}
+                      onChange={(e) => patchForm({ writer_thinking_mode: e.target.value as ThinkingMode })}
+                      className="w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-slate-100"
                     >
-                      {revealed.writer ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                    </button>
+                      {THINKING_MODE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                 </div>
                 {renderTierBadge('writer')}
@@ -542,6 +556,22 @@ export function SettingsView({ initialSection = 'all' }: SettingsViewProps) {
                     </div>
                   </div>
                 </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <span className="text-[11px] text-slate-500">
+                    全挡位同配 <code className="font-mono text-slate-300">deepseek-flash</code> 时，自动模式将为 T1 开启深度思考
+                  </span>
+                  <select
+                    value={form.architect_thinking_mode || 'auto'}
+                    onChange={(e) => patchForm({ architect_thinking_mode: e.target.value as ThinkingMode })}
+                    className="rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200"
+                  >
+                    {THINKING_MODE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        T1 思考：{opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
                 {renderTierBadge('architect')}
               </div>
 
@@ -610,6 +640,22 @@ export function SettingsView({ initialSection = 'all' }: SettingsViewProps) {
                       </button>
                     </div>
                   </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <span className="text-[11px] text-slate-500">
+                    全挡位同配 <code className="font-mono text-slate-300">deepseek-flash</code> 时，自动模式将为 T3 关闭思考加速批处理
+                  </span>
+                  <select
+                    value={form.fast_thinking_mode || 'auto'}
+                    onChange={(e) => patchForm({ fast_thinking_mode: e.target.value as ThinkingMode })}
+                    className="rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200"
+                  >
+                    {THINKING_MODE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        T3 思考：{opt.label}
+                      </option>
+                    ))}
+                  </select>
                 </div>
                 {renderTierBadge('fast')}
               </div>
@@ -773,164 +819,10 @@ export function SettingsView({ initialSection = 'all' }: SettingsViewProps) {
                   <span>{(form.reviews_in_ai_enabled ?? 'true') !== 'false' ? '已开启' : '已关闭'}</span>
                 </label>
               </div>
-
-              {/* LLM Observability Panel */}
-              <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-4">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Activity className="w-4 h-4 text-slate-300" />
-                    <span className="text-sm font-semibold text-slate-100">
-                      LLM 调用观测台（近 100 次 · 耗时 / Token / Prefix 缓存）
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={metricsLoading}
-                      onClick={loadMetrics}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1 text-[11px] text-slate-300 hover:text-slate-100 hover:border-slate-700 cursor-pointer"
-                    >
-                      <RefreshCw className={`w-3 h-3 ${metricsLoading ? 'animate-spin' : ''}`} />
-                      刷新
-                    </button>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        if (!window.confirm('确定清空全部 LLM 观测统计日志吗？')) return;
-                        try {
-                          await api.clearLlmMetrics();
-                          await loadMetrics();
-                          globalToast.success('已清空 LLM 观测统计');
-                        } catch (err) {
-                          globalToast.error(`清空失败：${(err as Error).message}`);
-                        }
-                      }}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1 text-[11px] text-slate-400 hover:text-rose-400 hover:border-rose-500/40 cursor-pointer"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                      清空
-                    </button>
-                  </div>
-                </div>
-
-                {llmMetrics && llmMetrics.total_calls > 0 ? (
-                  <div className="space-y-3">
-                    <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
-                      <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
-                        <div className="text-[11px] text-slate-500">总调用 / 成功率</div>
-                        <div className="mt-1 text-sm font-semibold text-slate-100 tabular-nums">
-                          {llmMetrics.total_calls} 次 · {Math.round(llmMetrics.success_rate * 100)}%
-                        </div>
-                      </div>
-                      <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
-                        <div className="text-[11px] text-slate-500">平均响应耗时</div>
-                        <div className="mt-1 text-sm font-semibold text-slate-100 tabular-nums">
-                          {(llmMetrics.avg_latency_ms / 1000).toFixed(2)} s
-                        </div>
-                      </div>
-                      <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
-                        <div className="text-[11px] text-slate-500">累计输入 / 输出 Token</div>
-                        <div className="mt-1 text-sm font-semibold text-slate-100 tabular-nums">
-                          {llmMetrics.total_prompt_tokens.toLocaleString()} / {llmMetrics.total_completion_tokens.toLocaleString()}
-                        </div>
-                      </div>
-                      <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
-                        <div className="text-[11px] text-slate-500">Prefix Cache 命中率</div>
-                        <div className="mt-1 text-sm font-semibold text-emerald-400 tabular-nums">
-                          {Math.round(llmMetrics.cache_hit_ratio * 100)}% ({llmMetrics.total_cached_tokens.toLocaleString()})
-                        </div>
-                      </div>
-                    </div>
-
-                    {llmMetrics.by_tier.length > 0 && (
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
-                        {llmMetrics.by_tier.map((t) => {
-                          const tierCachePct =
-                            t.prompt_tokens > 0 ? Math.round((t.cached_tokens / t.prompt_tokens) * 100) : 0;
-                          return (
-                            <div key={t.tier} className="rounded-lg border border-slate-800/80 bg-slate-950/70 px-3 py-2 text-[11px] space-y-1">
-                              <div className="flex items-center justify-between">
-                                <span className="font-mono font-semibold text-slate-200 uppercase">{t.tier}</span>
-                                <span className={`tabular-nums ${t.success_rate < 0.95 ? 'text-amber-400' : 'text-emerald-400'}`}>
-                                  成功 {Math.round(t.success_rate * 100)}%
-                                </span>
-                              </div>
-                              <div className="text-slate-400 tabular-nums flex items-center justify-between">
-                                <span>{t.calls}次 · {(t.avg_latency_ms / 1000).toFixed(1)}s</span>
-                                <span>{(t.prompt_tokens + t.completion_tokens).toLocaleString()} tok · 缓存{tierCachePct}%</span>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    {llmMetrics.recent && llmMetrics.recent.length > 0 && (
-                      <div className="rounded-lg border border-slate-800/80 bg-slate-950/60 overflow-hidden">
-                        <button
-                          type="button"
-                          onClick={() => setShowRecentCalls((v) => !v)}
-                          className="w-full px-3 py-2 flex items-center justify-between text-[11px] text-slate-300 hover:text-slate-100 cursor-pointer"
-                        >
-                          <span>
-                            近 {llmMetrics.recent.length} 次调用明细与错误追踪
-                            {llmMetrics.recent.some((r) => !r.ok) ? (
-                              <span className="ml-2 rounded bg-rose-500/15 border border-rose-500/30 px-1.5 py-0.2 text-[10px] text-rose-300">
-                                含 {llmMetrics.recent.filter((r) => !r.ok).length} 条失败
-                              </span>
-                            ) : null}
-                          </span>
-                          {showRecentCalls ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                        </button>
-                        {showRecentCalls && (
-                          <div className="border-t border-slate-800 max-h-60 overflow-y-auto divide-y divide-slate-800/60 text-[11px]">
-                            {llmMetrics.recent.map((r) => (
-                              <div
-                                key={r.id}
-                                className={`px-3 py-1.5 space-y-0.5 ${!r.ok ? 'bg-rose-500/5' : ''}`}
-                              >
-                                <div className="flex flex-wrap items-center justify-between gap-2 tabular-nums">
-                                  <div className="flex items-center gap-1.5 min-w-0">
-                                    <span
-                                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                                        r.ok ? 'bg-emerald-400' : 'bg-rose-400'
-                                      }`}
-                                    />
-                                    <span className="font-mono uppercase text-[10px] text-slate-300">{r.tier}</span>
-                                    <span className="font-mono text-slate-400 truncate max-w-44">{r.model}</span>
-                                    <span className="rounded bg-slate-900 border border-slate-800 px-1 text-[10px] text-slate-500">
-                                      {r.call_type}
-                                    </span>
-                                  </div>
-                                  <div className="text-slate-400 flex items-center gap-2 shrink-0">
-                                    <span>{(r.latency_ms / 1000).toFixed(2)}s</span>
-                                    <span>{r.prompt_tokens}/{r.completion_tokens} tok</span>
-                                    {r.cached_tokens > 0 && (
-                                      <span className="text-emerald-400">cache {r.cached_tokens}</span>
-                                    )}
-                                    <span className="text-slate-500">{r.created_at.slice(11, 19)}</span>
-                                  </div>
-                                </div>
-                                {!r.ok && r.error_msg && (
-                                  <div className="text-[10px] text-rose-300 break-all pl-3">
-                                    错误：{r.error_msg}
-                                  </div>
-                                )}
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="rounded-lg border border-dashed border-slate-800 bg-slate-950/50 p-4 text-xs text-slate-500 text-center">
-                    暂无模型调用记录。执行任意生成、拆书或审稿操作后，将在此自动统计各档位延迟、Token 消耗与 Prefix 缓存命中率。
-                  </div>
-                )}
-              </div>
             </>
           )}
+
+          {showUsage && <LlmUsagePanel key={usageReloadKey} />}
 
           {showStorage && (
             <>
@@ -940,7 +832,7 @@ export function SettingsView({ initialSection = 'all' }: SettingsViewProps) {
                   <div>
                     <div className="text-sm font-semibold text-slate-100">配置文件导入与导出（跨设备迁移）</div>
                     <div className="text-xs text-slate-500 mt-0.5">
-                      将模型路由（T1/T2/T3/E1）、远程数据库与对象存储配置导出为 JSON，或在 Web / 桌面 / 安卓端间一键导入。
+                      将模型路由（T1/T2/T3/E1 与思考模式）、模型单价规则、远程数据库与对象存储配置导出为 JSON，或在 Web / 桌面 / 安卓端间一键导入。
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -1011,7 +903,8 @@ export function SettingsView({ initialSection = 'all' }: SettingsViewProps) {
                             setStorageCfg(newSt);
                             setModelDirty(false);
                             setStorageDirty(false);
-                            setStorageOk('配置导入成功，已立即生效');
+                            setUsageReloadKey((k) => k + 1);
+                            setStorageOk('配置导入成功（含模型路由与单价规则），已立即生效');
                           } catch (err) {
                             setStorageErr(`导入失败: ${(err as Error).message}`);
                           }
@@ -1280,6 +1173,27 @@ export function SettingsView({ initialSection = 'all' }: SettingsViewProps) {
                         </button>
                       </div>
                     </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-950/60 px-3 py-2">
+                    <div>
+                      <div className="text-xs font-medium text-slate-200">
+                        启动后后台静默拉取 · 关闭前后台静默推送（支持删除同步）
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        已配置对象存储凭证时，不阻塞应用秒开，在后台静默拉取云端最新数据合并；关闭后在后台静默推送全库并同步删除墓碑；无网络时自动降级本地离线。
+                      </div>
+                    </div>
+                    <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer shrink-0">
+                      <input
+                        type="checkbox"
+                        checked={(storageCfg.auto_cloud_sync ?? 'true') !== 'false'}
+                        onChange={(e) =>
+                          patchStorage({ auto_cloud_sync: e.target.checked ? 'true' : 'false' })
+                        }
+                        className="rounded border-slate-700 bg-slate-900 accent-amber-400"
+                      />
+                      <span>{(storageCfg.auto_cloud_sync ?? 'true') !== 'false' ? '已开启' : '已关闭'}</span>
+                    </label>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <button

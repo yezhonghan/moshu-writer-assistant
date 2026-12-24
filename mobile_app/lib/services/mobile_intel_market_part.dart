@@ -741,7 +741,15 @@ extension MobileIntelMarketExtension on MobileIntelLogService {
 
   Future<bool> removeWatch(int id) async {
     final db = await readyDb();
-    return (await db.delete('competitor_watchlist', where: 'id = ?', whereArgs: [id])) > 0;
+    final rows = await db.query('competitor_watchlist', columns: ['book_key'], where: 'id = ?', whereArgs: [id], limit: 1);
+    final deleted = (await db.delete('competitor_watchlist', where: 'id = ?', whereArgs: [id])) > 0;
+    if (deleted && rows.isNotEmpty) {
+      final bkey = (rows.first['book_key'] ?? '').toString().trim();
+      if (bkey.isNotEmpty) {
+        await _db.recordSyncTombstone('competitor_watch', bkey);
+      }
+    }
+    return deleted;
   }
 
   Future<Map<String, dynamic>> refreshWatchlist() async {
@@ -902,6 +910,8 @@ extension MobileIntelMarketExtension on MobileIntelLogService {
         ],
         tier: 'architect',
         temperature: 0.45,
+        scene: 'trends.morning_briefing',
+        sceneDetail: today,
       );
       if (aiNote.trim().isNotEmpty) {
         reportMd = '$reportMd\n\n---\n\n${aiNote.trim()}';
@@ -979,6 +989,8 @@ extension MobileIntelMarketExtension on MobileIntelLogService {
         ],
         tier: 'architect',
         temperature: 0.5,
+        scene: 'trends.draft_benchmark',
+        sceneDetail: platform,
       );
     }
     return {

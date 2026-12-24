@@ -92,8 +92,8 @@ def main() -> None:
     t = threading.Thread(target=server.run, daemon=True)
     t.start()
 
-    # Wait for uvicorn socket readiness (up to 6s)
-    for _ in range(60):
+    # Wait for uvicorn socket readiness (startup cloud sync runs silently in background)
+    for _ in range(80):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             if s.connect_ex(("127.0.0.1", port)) == 0:
                 break
@@ -122,7 +122,8 @@ def main() -> None:
         webview.start(**start_kwargs)
     finally:
         server.should_exit = True
-        t.join(timeout=3.0)
+        # Window is already closed; wait silently in background for cloud sync push to finish
+        t.join(timeout=26.0)
         try:
             from app.services.browser_fetch_service import shutdown_browser_daemon
 

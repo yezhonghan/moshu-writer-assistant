@@ -32,6 +32,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String _logSortBy = 'recent';
   bool _logsLoading = false;
 
+  Map<String, dynamic>? _usageData;
+  int _usageDays = 30; // 1 | 7 | 30 | 0
+  String _usageTab = 'models'; // 'models' | 'scenes' | 'logs'
+  bool _usageLoading = false;
+
   final _t2Url = TextEditingController();
   final _t2Key = TextEditingController();
   final _t2Model = TextEditingController();
@@ -56,15 +61,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String _storageMode = 'local';
   String _objProvider = 's3';
   String _activeSection = 'all'; // 'all' | 'models' | 'storage'
+  String _t2ThinkingMode = 'auto';
+  String _t1ThinkingMode = 'auto';
+  String _t3ThinkingMode = 'auto';
   bool _autoSyncMarkdown = true;
+  bool _autoCloudSync = true;
   bool _complianceEnabled = true;
   bool _reviewsInAiEnabled = true;
 
   static const _providerPresets = [
-    (label: 'DeepSeek', url: 'https://api.deepseek.com/v1', model: 'deepseek-chat'),
+    (label: 'DeepSeek-Flash', url: 'https://api.deepseek.com/v1', model: 'deepseek-flash'),
+    (label: 'DeepSeek-V4-Pro', url: 'https://api.deepseek.com/v1', model: 'deepseek-v4-pro'),
+    (label: 'DeepSeek-Chat', url: 'https://api.deepseek.com/v1', model: 'deepseek-chat'),
     (label: '通义 Qwen-Plus', url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus'),
+    (label: '通义 Qwen-Flash', url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-flash'),
     (label: 'Kimi Moonshot', url: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-32k'),
     (label: '智谱 GLM-4', url: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-plus'),
+  ];
+
+  static const _thinkingModeOptions = [
+    ('auto', '自动区分（DeepSeek V4/Flash: T1开 · T2/T3关）'),
+    ('enabled', '强制开启思考模式（深度推理）'),
+    ('disabled', '强制关闭思考模式（直出更快）'),
+    ('default', '跟随上游默认（不传开关参数）'),
   ];
   String _testStatus = '';
   String _remoteStatus = '';
@@ -84,6 +103,51 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _initAsync() async {
     await _load();
     await _loadSystemLogs(silent: true);
+    await _loadUsageMetrics(silent: true);
+  }
+
+  Future<void> _loadUsageMetrics({bool silent = false}) async {
+    if (_usageLoading) return;
+    if (!silent) setState(() => _usageLoading = true);
+    try {
+      final res = await _logsSvc.getLlmMetricsSummary(
+        limit: 80,
+        days: _usageDays > 0 ? _usageDays : null,
+      );
+      if (mounted) setState(() => _usageData = res);
+    } finally {
+      if (!silent && mounted) setState(() => _usageLoading = false);
+    }
+  }
+
+  Future<void> _exportUsageFile(String fmt) async {
+    try {
+      final exp = await _logsSvc.exportLlmUsage(
+        fmt: fmt,
+        days: _usageDays > 0 ? _usageDays : null,
+        limit: 20000,
+      );
+      final saved = await _storage.savePlainTextFile(
+        filename: exp.filename,
+        content: exp.content,
+        customDirPath: _storageDirPath,
+      );
+      _showSnack('AI 调用记录已导出至：\n$saved');
+    } catch (e) {
+      _showSnack('导出调用记录失败: $e');
+    }
+  }
+
+  String _fmtTok(int v) {
+    if (v >= 1000000) return '${(v / 1000000).toStringAsFixed(2)}M';
+    if (v >= 10000) return '${(v / 1000).toStringAsFixed(1)}K';
+    return '$v';
+  }
+
+  String _fmtRmb(double v) {
+    if (v <= 0) return '¥0.00';
+    if (v < 0.01) return '¥${v.toStringAsFixed(4)}';
+    return '¥${v.toStringAsFixed(2)}';
   }
 
   Future<void> _loadSystemLogs({bool silent = false}) async {
@@ -153,6 +217,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _t3Url.text = s.fastBaseUrl;
       _t3Key.text = s.fastApiKey;
       _t3Model.text = s.fastModel;
+      _t2ThinkingMode = s.writerThinkingMode;
+      _t1ThinkingMode = s.architectThinkingMode;
+      _t3ThinkingMode = s.fastThinkingMode;
       _storageDirPath = s.storageDirPath;
       _storageMode = s.storageMode;
       _remoteUrlCtrl.text = s.remoteDbUrl;
@@ -164,6 +231,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _objKeyCtrl.text = s.objAccessKey;
       _objSecretCtrl.text = s.objSecretKey;
       _autoSyncMarkdown = s.autoSyncMarkdown;
+      _autoCloudSync = s.autoCloudSync;
       _complianceEnabled = s.complianceEnabled;
       _reviewsInAiEnabled = s.reviewsInAiEnabled;
     });
@@ -179,6 +247,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
         fastBaseUrl: _t3Url.text.trim(),
         fastApiKey: _t3Key.text.trim(),
         fastModel: _t3Model.text.trim(),
+        architectThinkingMode: _t1ThinkingMode,
+        writerThinkingMode: _t2ThinkingMode,
+        fastThinkingMode: _t3ThinkingMode,
         storageDirPath: _storageDirPath,
         storageMode: _storageMode,
         remoteDbUrl: _remoteUrlCtrl.text.trim(),
@@ -190,6 +261,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         objAccessKey: _objKeyCtrl.text.trim(),
         objSecretKey: _objSecretCtrl.text.trim(),
         autoSyncMarkdown: _autoSyncMarkdown,
+        autoCloudSync: _autoCloudSync,
         complianceEnabled: _complianceEnabled,
         reviewsInAiEnabled: _reviewsInAiEnabled,
       );
@@ -624,6 +696,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                   ),
                   EditorialActionTile(
+                    icon: Icons.bar_chart_outlined,
+                    title: 'AI 调用记录与成本',
+                    subtitle: '按场景/模型查询输入、输出、缓存命中 Token 与估算成本',
+                    trailingText: '${(_usageData?['total_calls'] as num?)?.toInt() ?? 0} 次',
+                    trailingColor: AppTheme.accentOf(context),
+                    showDivider: true,
+                    onTap: () async {
+                      await _loadUsageMetrics();
+                      if (!mounted) return;
+                      _pushPhoneSettingsSubPage(
+                        title: 'AI 调用与成本',
+                        subtitle: '本地持久化记录 · 支持按场景/模型分析与 CSV/JSON 导出',
+                        showSaveAction: false,
+                        contentBuilder: (ctx, setPageState) => _buildLlmUsageCard(
+                          onStateUpdated: () => setPageState(() {}),
+                        ),
+                      );
+                    },
+                  ),
+                  EditorialActionTile(
                     icon: Icons.bug_report_outlined,
                     title: '系统错误与解析日志',
                     subtitle: '自动捕获报错、解析异常与 >1s 慢请求，支持脱敏导出',
@@ -671,7 +763,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           children: [
             const Text('配置文件导入 / 导出（跨端迁移）', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold)),
             const SizedBox(height: 6),
-            Text('可将模型路由、远程库与对象存储配置导出为 JSON，或在 Web/手机/平板间一键导入。', style: TextStyle(fontSize: 11.5, color: AppTheme.mutedOf(context))),
+            Text('可将模型路由、模型单价规则、远程库与对象存储配置导出为 JSON，或在 Web/手机/平板间一键导入。', style: TextStyle(fontSize: 11.5, color: AppTheme.mutedOf(context))),
             const SizedBox(height: 10),
             Wrap(
               spacing: 8,
@@ -681,12 +773,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   onPressed: () async {
                     final s = _collectSettings();
                     await _db.saveSettings(s);
+                    final savedPricing = (await _db.getSettingValue('llm_pricing_rules_json'))?.trim() ?? '';
+                    final pricingJson = savedPricing.isNotEmpty
+                        ? savedPricing
+                        : jsonEncode(await _logsSvc.loadLlmPricingRules());
                     final expMap = s.toSettingsMap()
                       ..['pg_dsn'] = s.remoteDbUrl
                       ..['embedding_mode'] = (await _db.getSettingValue('embedding_mode')) ?? 'local_hybrid'
                       ..['embedding_base_url'] = (await _db.getSettingValue('embedding_base_url')) ?? ''
                       ..['embedding_api_key'] = (await _db.getSettingValue('embedding_api_key')) ?? ''
-                      ..['embedding_model'] = (await _db.getSettingValue('embedding_model')) ?? '';
+                      ..['embedding_model'] = (await _db.getSettingValue('embedding_model')) ?? ''
+                      ..['llm_pricing_rules_json'] = pricingJson;
                     final path = await _storage.exportConfigJson(
                       settingsMap: expMap,
                       customDirPath: _storageDirPath,
@@ -712,7 +809,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           await _db.setSettingValue(ek, normMap[ek]!);
                         }
                       }
+                      if (rawMap.containsKey('llm_pricing_rules_json')) {
+                        final rawPricing = rawMap['llm_pricing_rules_json'];
+                        final pricingStr = rawPricing is List
+                            ? jsonEncode(rawPricing)
+                            : (rawPricing ?? '').toString().trim();
+                        await _db.setSettingValue('llm_pricing_rules_json', pricingStr);
+                      }
                       await _load();
+                      await _loadUsageMetrics(silent: true);
                       onStateUpdated?.call();
                       _showSnack('配置导入成功，已立即生效！');
                     } catch (e) {
@@ -778,7 +883,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 suffixIcon: _buildSecretRevealButton('obj_secret', onLocalChange: onStateUpdated),
               ),
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 6),
+            SwitchListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              title: Text(
+                '启动后后台静默拉取 · 关闭前后台静默推送（支持删除同步）',
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: AppTheme.inkOf(context)),
+              ),
+              subtitle: Text(
+                '不阻塞应用秒开，后台静默合并并在推送时同步清除云端已删条目',
+                style: TextStyle(fontSize: 11, color: AppTheme.mutedOf(context)),
+              ),
+              value: _autoCloudSync,
+              onChanged: (v) async {
+                setState(() => _autoCloudSync = v);
+                await _db.saveSettings(_collectSettings());
+                onStateUpdated?.call();
+              },
+            ),
+            const SizedBox(height: 8),
             Wrap(
               spacing: 8,
               runSpacing: 8,
@@ -1124,6 +1248,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final ink = AppTheme.inkOf(context);
     final muted = AppTheme.mutedOf(context);
     final showModels = !isWide || _activeSection == 'all' || _activeSection == 'models';
+    final showUsage = !isWide || _activeSection == 'all' || _activeSection == 'usage';
     final showStorage = !isWide || _activeSection == 'all' || _activeSection == 'storage';
     final showLogs = !isWide || _activeSection == 'all' || _activeSection == 'logs';
 
@@ -1280,7 +1405,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       children: [
                         const Text('配置文件导入 / 导出（跨端迁移）', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold)),
                         const SizedBox(height: 6),
-                        Text('可将模型路由、远程库与对象存储配置导出为 JSON，或在 Web/手机/平板间一键导入。', style: TextStyle(fontSize: 11, color: AppTheme.mutedOf(context))),
+                        Text('可将模型路由、模型单价规则、远程库与对象存储配置导出为 JSON，或在 Web/手机/平板间一键导入。', style: TextStyle(fontSize: 11, color: AppTheme.mutedOf(context))),
                         const SizedBox(height: 8),
                         Wrap(
                           spacing: 8,
@@ -1290,8 +1415,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               onPressed: () async {
                                 final s = _collectSettings();
                                 await _db.saveSettings(s);
+                                final savedPricing = (await _db.getSettingValue('llm_pricing_rules_json'))?.trim() ?? '';
+                                final pricingJson = savedPricing.isNotEmpty
+                                    ? savedPricing
+                                    : jsonEncode(await _logsSvc.loadLlmPricingRules());
+                                final expMap = s.toSettingsMap()
+                                  ..['pg_dsn'] = s.remoteDbUrl
+                                  ..['embedding_mode'] = (await _db.getSettingValue('embedding_mode')) ?? 'local_hybrid'
+                                  ..['embedding_base_url'] = (await _db.getSettingValue('embedding_base_url')) ?? ''
+                                  ..['embedding_api_key'] = (await _db.getSettingValue('embedding_api_key')) ?? ''
+                                  ..['embedding_model'] = (await _db.getSettingValue('embedding_model')) ?? ''
+                                  ..['llm_pricing_rules_json'] = pricingJson;
                                 final path = await _storage.exportConfigJson(
-                                  settingsMap: s.toSettingsMap(),
+                                  settingsMap: expMap,
                                   customDirPath: _storageDirPath,
                                 );
                                 _showSnack('配置已导出至：\n$path');
@@ -1308,9 +1444,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   final rawMap = parsed['settings'] is Map
                                       ? Map<String, dynamic>.from(parsed['settings'] as Map)
                                       : parsed;
-                                  final strMap = rawMap.map((k, v) => MapEntry(k.toString(), v.toString()));
-                                  await _db.saveSettings(AppSettings.fromMap(strMap));
+                                  final normMap = AppSettings.normalizeImportedMap(rawMap);
+                                  await _db.saveSettings(AppSettings.fromMap(normMap));
+                                  for (final ek in const ['embedding_mode', 'embedding_base_url', 'embedding_api_key', 'embedding_model']) {
+                                    if (normMap.containsKey(ek)) {
+                                      await _db.setSettingValue(ek, normMap[ek]!);
+                                    }
+                                  }
+                                  if (rawMap.containsKey('llm_pricing_rules_json')) {
+                                    final rawPricing = rawMap['llm_pricing_rules_json'];
+                                    final pricingStr = rawPricing is List
+                                        ? jsonEncode(rawPricing)
+                                        : (rawPricing ?? '').toString().trim();
+                                    await _db.setSettingValue('llm_pricing_rules_json', pricingStr);
+                                  }
                                   await _load();
+                                  await _loadUsageMetrics(silent: true);
                                   _showSnack('配置导入成功，已立即生效！');
                                 } catch (e) {
                                   _showSnack('配置导入失败: $e');
@@ -1358,7 +1507,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         TextField(controller: _objKeyCtrl, obscureText: true, decoration: const InputDecoration(labelText: 'Access Key / Supabase Key')),
                         const SizedBox(height: 8),
                         TextField(controller: _objSecretCtrl, obscureText: true, decoration: const InputDecoration(labelText: 'Secret Key（Supabase 可留空）')),
-                        const SizedBox(height: 8),
+                        const SizedBox(height: 4),
+                        SwitchListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text(
+                            '启动后后台静默拉取 · 关闭前后台静默推送（支持删除同步）',
+                            style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                          ),
+                          subtitle: const Text(
+                            '不阻塞应用秒开，后台静默合并并在推送时同步清除云端已删条目',
+                            style: TextStyle(fontSize: 11),
+                          ),
+                          value: _autoCloudSync,
+                          onChanged: (v) async {
+                            setState(() => _autoCloudSync = v);
+                            await _db.saveSettings(_collectSettings());
+                          },
+                        ),
+                        const SizedBox(height: 6),
                         Wrap(
                           spacing: 8,
                           runSpacing: 8,
@@ -1655,6 +1822,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 const SizedBox(height: 12),
               ],
+              if (showUsage) ...[
+                _buildLlmUsageCard(),
+                const SizedBox(height: 12),
+              ],
               if (showLogs) ...[
                 _buildSystemLogsCard(),
                 const SizedBox(height: 12),
@@ -1712,6 +1883,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       for (final sec in const [
                         ('all', '全部'),
                         ('models', '模型路由'),
+                        ('usage', 'AI 调用与成本'),
                         ('storage', '云端同步'),
                         ('logs', '系统日志'),
                       ])
@@ -1722,6 +1894,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           onSelected: (_) {
                             setState(() => _activeSection = sec.$1);
                             if (sec.$1 == 'logs' || sec.$1 == 'all') _loadSystemLogs();
+                            if (sec.$1 == 'usage' || sec.$1 == 'all') _loadUsageMetrics();
                           },
                         ),
                       OutlinedButton.icon(
@@ -1747,6 +1920,409 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         Expanded(child: scrollBody),
       ],
+    );
+  }
+
+  Widget _buildLlmUsageCard({VoidCallback? onStateUpdated}) {
+    final data = _usageData;
+    final totalCalls = (data?['total_calls'] as num?)?.toInt() ?? 0;
+    final successRate = (data?['success_rate'] as num?)?.toDouble() ?? 1.0;
+    final avgLatencyMs = (data?['avg_latency_ms'] as num?)?.toInt() ?? 0;
+    final totalPrompt = (data?['total_prompt_tokens'] as num?)?.toInt() ?? 0;
+    final totalCompletion = (data?['total_completion_tokens'] as num?)?.toInt() ?? 0;
+    final totalCached = (data?['total_cached_tokens'] as num?)?.toInt() ?? 0;
+    final totalReasoning = (data?['total_reasoning_tokens'] as num?)?.toInt() ?? 0;
+    final totalTokens = (data?['total_tokens'] as num?)?.toInt() ?? (totalPrompt + totalCompletion);
+    final cacheHitRatio = (data?['cache_hit_ratio'] as num?)?.toDouble() ?? 0.0;
+
+    final byModel = ((data?['by_model'] as List?) ?? const []).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+    final byScene = ((data?['by_scene'] as List?) ?? const []).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+    final items = ((data?['items'] as List?) ?? const []).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+
+    final totalCost = (data?['estimated_cost_rmb'] as num?)?.toDouble() ?? 0.0;
+    final totalSaved = (data?['cache_saved_rmb'] as num?)?.toDouble() ?? 0.0;
+    final totalOffPeakSaved = (data?['off_peak_saved_rmb'] as num?)?.toDouble() ?? 0.0;
+    final unmatchedModels = ((data?['unmatched_models'] as List?) ?? const []).map((e) => e.toString()).toList();
+    final costSubParts = <String>[
+      if (totalSaved > 0) '缓存省 ${_fmtRmb(totalSaved)}',
+      if (totalOffPeakSaved > 0) '空闲省 ${_fmtRmb(totalOffPeakSaved)}',
+      if (unmatchedModels.isNotEmpty) '含${unmatchedModels.length}未定价',
+    ];
+    final costSubText = costSubParts.isNotEmpty ? costSubParts.join(' · ') : '含分时与长度阶梯核算';
+
+    final ink = AppTheme.inkOf(context);
+    final muted = AppTheme.mutedOf(context);
+    final border = AppTheme.borderOf(context);
+    final accent = AppTheme.accentOf(context);
+
+    Widget kpiBox(String label, String value, String sub, {Color? valueColor}) {
+      return Expanded(
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            border: Border.all(color: border),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(label, style: TextStyle(fontSize: 10.5, color: muted)),
+              const SizedBox(height: 3),
+              Text(
+                value,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: valueColor ?? ink),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                sub,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 10, color: muted),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('AI 调用记录与成本分析', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: ink)),
+                      const SizedBox(height: 2),
+                      Text(
+                        '本地记录全部 AI 调用场景、模型与输入/输出/缓存 Token 明细',
+                        style: TextStyle(fontSize: 11, color: muted),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: '刷新统计',
+                  onPressed: _usageLoading
+                      ? null
+                      : () async {
+                          await _loadUsageMetrics();
+                          onStateUpdated?.call();
+                        },
+                  icon: _usageLoading
+                      ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.refresh, size: 18),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                for (final d in const [(1, '今日'), (7, '近7天'), (30, '近30天'), (0, '全部')])
+                  ChoiceChip(
+                    label: Text(d.$2, style: const TextStyle(fontSize: 11)),
+                    visualDensity: VisualDensity.compact,
+                    selected: _usageDays == d.$1,
+                    onSelected: (_) async {
+                      setState(() => _usageDays = d.$1);
+                      onStateUpdated?.call();
+                      await _loadUsageMetrics();
+                      onStateUpdated?.call();
+                    },
+                  ),
+                OutlinedButton.icon(
+                  onPressed: () => _exportUsageFile('csv'),
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    minimumSize: Size.zero,
+                  ),
+                  icon: const Icon(Icons.download, size: 14),
+                  label: const Text('导出 CSV', style: TextStyle(fontSize: 11)),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => _exportUsageFile('json'),
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    minimumSize: Size.zero,
+                  ),
+                  icon: const Icon(Icons.code, size: 14),
+                  label: const Text('JSON', style: TextStyle(fontSize: 11)),
+                ),
+                TextButton(
+                  onPressed: () async {
+                    final ok = await showDialog<bool>(
+                      context: context,
+                      builder: (dCtx) => AlertDialog(
+                        title: const Text('清空 AI 调用记录'),
+                        content: const Text('确定清空本地全部 AI 调用与 Token 消耗记录吗？此操作不可恢复。'),
+                        actions: [
+                          TextButton(onPressed: () => Navigator.pop(dCtx, false), child: const Text('取消')),
+                          FilledButton(onPressed: () => Navigator.pop(dCtx, true), child: const Text('确认清空')),
+                        ],
+                      ),
+                    );
+                    if (ok != true) return;
+                    final deleted = await _logsSvc.clearLlmMetrics();
+                    await _loadUsageMetrics();
+                    onStateUpdated?.call();
+                    _showSnack('已清空 $deleted 条 AI 调用记录');
+                  },
+                  child: const Text('清空', style: TextStyle(fontSize: 11.5, color: AppTheme.dangerRose)),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                kpiBox(
+                  '调用 / 成功率',
+                  '$totalCalls 次 · ${(successRate * 100).round()}%',
+                  '均耗 ${(avgLatencyMs / 1000).toStringAsFixed(2)}s',
+                ),
+                const SizedBox(width: 8),
+                kpiBox(
+                  '总 Token',
+                  _fmtTok(totalTokens),
+                  '入 ${_fmtTok(totalPrompt)} / 出 ${_fmtTok(totalCompletion)}${totalReasoning > 0 ? ' / 思 ${_fmtTok(totalReasoning)}' : ''}',
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                kpiBox(
+                  '缓存命中率',
+                  '${(cacheHitRatio * 100).toStringAsFixed(1)}%',
+                  '命中 ${_fmtTok(totalCached)} tok',
+                  valueColor: AppTheme.emeraldAccent,
+                ),
+                const SizedBox(width: 8),
+                kpiBox(
+                  '估算成本（分时/阶梯）',
+                  _fmtRmb(totalCost),
+                  costSubText,
+                  valueColor: AppTheme.warmAmber,
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            EditorialSegmentedControl<String>(
+              items: [
+                ('models', '按模型 (${byModel.length})'),
+                ('scenes', '按场景 (${byScene.length})'),
+                ('logs', '调用流水 (${items.length})'),
+              ],
+              selected: _usageTab,
+              onChanged: (v) {
+                setState(() => _usageTab = v);
+                onStateUpdated?.call();
+              },
+            ),
+            const SizedBox(height: 10),
+            if (totalCalls == 0)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 20),
+                child: Center(
+                  child: Text(
+                    '暂无 AI 调用记录。执行任意写作、拆书或模型测试后将自动入库统计。',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 12, color: muted),
+                  ),
+                ),
+              )
+            else if (_usageTab == 'models')
+              Column(
+                children: [
+                  for (int i = 0; i < byModel.length; i++) ...[
+                    if (i > 0) Divider(height: 1, thickness: 0.7, color: border),
+                    Builder(builder: (_) {
+                      final m = byModel[i];
+                      final modelName = (m['model'] ?? '').toString();
+                      final calls = (m['calls'] as num?)?.toInt() ?? 0;
+                      final pt = (m['prompt_tokens'] as num?)?.toInt() ?? 0;
+                      final ct = (m['completion_tokens'] as num?)?.toInt() ?? 0;
+                      final cached = (m['cached_tokens'] as num?)?.toInt() ?? 0;
+                      final reas = (m['reasoning_tokens'] as num?)?.toInt() ?? 0;
+                      final hitPct = ((m['cache_hit_ratio'] as num?)?.toDouble() ?? 0) * 100;
+                      final matched = m['pricing_matched'] == true;
+                      final mCost = (m['estimated_cost_rmb'] as num?)?.toDouble() ?? 0.0;
+                      final mOffPeak = (m['off_peak_saved_rmb'] as num?)?.toDouble() ?? 0.0;
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    modelName,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, fontFamily: 'monospace', color: ink),
+                                  ),
+                                ),
+                                Text(
+                                  matched ? _fmtRmb(mCost) : '未定价',
+                                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: matched ? AppTheme.warmAmber : muted),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              '$calls 次 · 入 ${_fmtTok(pt)} · 缓存 ${_fmtTok(cached)} (${hitPct.toStringAsFixed(0)}%) · 出 ${_fmtTok(ct)}${reas > 0 ? ' · 思考 ${_fmtTok(reas)}' : ''}${mOffPeak > 0 ? ' · 空闲省${_fmtRmb(mOffPeak)}' : ''}',
+                              style: TextStyle(fontSize: 11, color: muted),
+                            ),
+                          ],
+                        ),
+                      );
+                    }),
+                  ],
+                ],
+              )
+            else if (_usageTab == 'scenes')
+              Column(
+                children: [
+                  for (int i = 0; i < byScene.length; i++) ...[
+                    if (i > 0) Divider(height: 1, thickness: 0.7, color: border),
+                    Builder(builder: (_) {
+                      final s = byScene[i];
+                      final calls = (s['calls'] as num?)?.toInt() ?? 0;
+                      final pt = (s['prompt_tokens'] as num?)?.toInt() ?? 0;
+                      final ct = (s['completion_tokens'] as num?)?.toInt() ?? 0;
+                      final cached = (s['cached_tokens'] as num?)?.toInt() ?? 0;
+                      final tot = (s['total_tokens'] as num?)?.toInt() ?? (pt + ct);
+                      final sCost = (s['estimated_cost_rmb'] as num?)?.toDouble() ?? 0.0;
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                                  decoration: BoxDecoration(
+                                    color: accent.withAlpha(24),
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: Text(
+                                    (s['scene_category'] ?? '其他').toString(),
+                                    style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: accent),
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    (s['scene_label'] ?? s['scene'] ?? '').toString(),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: ink),
+                                  ),
+                                ),
+                                Text(
+                                  '$calls 次 · ${_fmtTok(tot)}${sCost > 0 ? ' · ${_fmtRmb(sCost)}' : ''}',
+                                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: ink),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              '入 ${_fmtTok(pt)} · 缓存 ${_fmtTok(cached)} · 出 ${_fmtTok(ct)} · ${(s['models'] as List? ?? const []).join(', ')}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 10.5, color: muted),
+                            ),
+                          ],
+                        ),
+                      );
+                    }),
+                  ],
+                ],
+              )
+            else
+              Column(
+                children: [
+                  for (int i = 0; i < items.length; i++) ...[
+                    if (i > 0) Divider(height: 1, thickness: 0.7, color: border),
+                    Builder(builder: (_) {
+                      final r = items[i];
+                      final ok = ((r['ok'] as num?)?.toInt() ?? 1) == 1;
+                      final pt = (r['prompt_tokens'] as num?)?.toInt() ?? 0;
+                      final ct = (r['completion_tokens'] as num?)?.toInt() ?? 0;
+                      final cached = (r['cached_tokens'] as num?)?.toInt() ?? 0;
+                      final reas = (r['reasoning_tokens'] as num?)?.toInt() ?? 0;
+                      final lat = (r['latency_ms'] as num?)?.toInt() ?? 0;
+                      final modelName = (r['model'] ?? '').toString();
+                      final detail = (r['scene_detail'] ?? '').toString();
+                      final rMatched = r['pricing_matched'] == true;
+                      final rCost = (r['estimated_cost_rmb'] as num?)?.toDouble() ?? 0.0;
+                      final rBadge = (r['pricing_badge'] ?? '').toString().trim();
+                      final rOffPeak = (r['off_peak_saved_rmb'] as num?)?.toDouble() ?? 0.0;
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Icon(
+                                  ok ? Icons.check_circle_outline : Icons.error_outline,
+                                  size: 13,
+                                  color: ok ? AppTheme.emeraldAccent : AppTheme.dangerRose,
+                                ),
+                                const SizedBox(width: 5),
+                                Expanded(
+                                  child: Text(
+                                    '${r['scene_label'] ?? r['scene'] ?? 'AI调用'}${detail.isNotEmpty ? ' · $detail' : ''}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: ink),
+                                  ),
+                                ),
+                                Text(
+                                  (r['created_at'] ?? '').toString().replaceFirst('T', ' ').substring(
+                                        0,
+                                        (r['created_at'] ?? '').toString().length >= 16 ? 16 : (r['created_at'] ?? '').toString().length,
+                                      ),
+                                  style: TextStyle(fontSize: 10, color: muted),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              '$modelName (${r['call_type'] ?? 'chat'}) · ${(lat / 1000).toStringAsFixed(1)}s · 总${pt + ct}（入$pt / 未命中${pt > cached ? pt - cached : 0} / 缓存$cached / 出$ct${reas > 0 ? ' [正${ct > reas ? ct - reas : 0}+思$reas]' : ''}）${rBadge.isNotEmpty ? ' · [$rBadge]' : ''}${rMatched ? ' · ${_fmtRmb(rCost)}' : ''}${rOffPeak > 0 ? ' (空闲省${_fmtRmb(rOffPeak)})' : ''}',
+                              style: TextStyle(fontSize: 10.5, color: muted),
+                            ),
+                            if (!ok && (r['error_msg'] ?? '').toString().isNotEmpty) ...[
+                              const SizedBox(height: 2),
+                              Text(
+                                '错误：${r['error_msg']}',
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 10.5, color: AppTheme.dangerRose),
+                              ),
+                            ],
+                          ],
+                        ),
+                      );
+                    }),
+                  ],
+                ],
+              ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -2011,9 +2587,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
               controller: modelCtrl,
               decoration: InputDecoration(
                 labelText: switch (tierKey) {
-                  'architect' => 'Model（如 deepseek-reasoner，留空复用 T2）',
-                  'fast' => 'Model（如 qwen-flash，留空复用 T2）',
-                  _ => 'Model (如 deepseek-chat)',
+                  'architect' => 'Model（如 deepseek-flash / deepseek-reasoner，留空复用 T2）',
+                  'fast' => 'Model（如 qwen-flash / deepseek-flash，留空复用 T2）',
+                  _ => 'Model (如 deepseek-flash / deepseek-chat)',
                 },
               ),
             ),
@@ -2025,6 +2601,44 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 labelText: tierKey == 'writer' ? 'API Key' : 'API Key（留空复用 T2）',
                 suffixIcon: _buildSecretRevealButton(tierKey, onLocalChange: onLocalChange),
               ),
+            ),
+            const SizedBox(height: 8),
+            Builder(
+              builder: (_) {
+                final curMode = switch (tierKey) {
+                  'architect' => _t1ThinkingMode,
+                  'fast' => _t3ThinkingMode,
+                  _ => _t2ThinkingMode,
+                };
+                return DropdownButtonFormField<String>(
+                  key: ValueKey('thinking_${tierKey}_$curMode'),
+                  initialValue: curMode,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    labelText: '思考模式控制（适配 DeepSeek-Flash / Qwen）',
+                  ),
+                  items: [
+                    for (final opt in _thinkingModeOptions)
+                      DropdownMenuItem<String>(
+                        value: opt.$1,
+                        child: Text(opt.$2, style: const TextStyle(fontSize: 12), overflow: TextOverflow.ellipsis),
+                      ),
+                  ],
+                  onChanged: (v) {
+                    if (v == null) return;
+                    setState(() {
+                      if (tierKey == 'architect') {
+                        _t1ThinkingMode = v;
+                      } else if (tierKey == 'fast') {
+                        _t3ThinkingMode = v;
+                      } else {
+                        _t2ThinkingMode = v;
+                      }
+                    });
+                    onLocalChange?.call();
+                  },
+                );
+              },
             ),
           ],
         ),
