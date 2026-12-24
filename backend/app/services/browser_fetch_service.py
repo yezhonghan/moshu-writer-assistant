@@ -59,23 +59,27 @@ _DEFAULT_READY_JS = (
 
 
 def find_local_browser() -> Optional[str]:
-    """Locate Microsoft Edge or Google Chrome executable on Windows / macOS / Linux."""
+    """Locate Google Chrome or Microsoft Edge executable on Windows / macOS / Linux.
+
+    Prefer Chrome over Edge on Windows because Edge's WindowTabManager can register
+    even `--headless=new` tabs into Windows 11 Alt+Tab when not explicitly disabled.
+    """
     candidates = [
-        # Windows Edge
-        os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
-        os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"),
-        # Windows Chrome
+        # Windows Chrome (preferred: never registers headless tabs into Windows Alt+Tab)
         os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
         os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
         os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe"),
+        # Windows Edge fallback
+        os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
+        os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"),
         # macOS
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
     ]
     for path in candidates:
         if path and os.path.isfile(path):
             return path
-    for name in ("msedge", "microsoft-edge", "google-chrome", "chromium", "chromium-browser", "chrome"):
+    for name in ("google-chrome", "chromium", "chromium-browser", "chrome", "msedge", "microsoft-edge"):
         found = shutil.which(name)
         if found:
             return found
@@ -569,7 +573,7 @@ class _PersistentBrowserDaemon:
                 "--disable-sync",
                 "--metrics-recording-only",
                 "--disable-blink-features=AutomationControlled",
-                "--disable-features=msEdgeStartupBoost,msEdgeEnableNurturingFramework,OptimizationHints,Translate",
+                "--disable-features=msWindowTabManagerPublic,msWindowTabManager,msEdgeStartupBoost,msEdgeEnableNurturingFramework,OptimizationHints,Translate",
                 "--window-size=1440,2200",
                 "--lang=zh-CN",
                 "about:blank",
@@ -1115,7 +1119,7 @@ def _sync_browser_dump_dom_cli(
                 "--disable-crash-reporter",
                 "--no-crash-upload",
                 "--disable-blink-features=AutomationControlled",
-                "--disable-features=msEdgeStartupBoost,msEdgeEnableNurturingFramework,OptimizationHints,Translate",
+                "--disable-features=msWindowTabManagerPublic,msWindowTabManager,msEdgeStartupBoost,msEdgeEnableNurturingFramework,OptimizationHints,Translate",
                 "--blink-settings=imagesEnabled=false",
                 "--window-size=1440,2200",
                 "--lang=zh-CN",
