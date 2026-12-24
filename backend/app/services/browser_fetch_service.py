@@ -363,10 +363,45 @@ class _WinJobObject:
             pass
 
 
-def _try_cdp_browser_close(port: int) -> None:
-    """Ask the headless browser to exit gracefully via Browser.close so profile locks release cleanly."""
+def _win_hidden_startupinfo() -> Optional[Any]:
+    """Return a Windows STARTUPINFO configured to keep child browser windows hidden."""
+    if os.name != "nt":
+        return None
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
+    si.wShowWindow = 0  # SW_HIDE
+    return si
+
+
+def _try_cdp_close_all_tabs(port: int) -> None:
+    """Best-effort close open page targets so Windows Alt+Tab unregisters them cleanly before exit."""
     if port <= 0:
         return
+    try:
+        status, targets = _cdp_local_request(port, "/json/list", timeout=1.0)
+        if status != 200 or not isinstance(targets, list):
+            return
+        for target in targets[:16]:
+            if not isinstance(target, dict):
+                continue
+            if target.get("type") != "page":
+                continue
+            tid = str(target.get("id") or "").strip()
+            if not tid:
+                continue
+            try:
+                _cdp_local_request(port, f"/json/close/{tid}", timeout=0.6)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _try_cdp_browser_close(port: int) -> None:
+    """Close open CDP tabs and ask the headless browser to exit gracefully via Browser.close."""
+    if port <= 0:
+        return
+    _try_cdp_close_all_tabs(port)
     try:
         status, ver = _cdp_local_request(port, "/json/version", timeout=1.2)
         if status != 200 or not isinstance(ver, dict):
@@ -393,7 +428,7 @@ def _kill_process_tree(
         _try_cdp_browser_close(port)
         if proc is not None and proc.poll() is None:
             try:
-                proc.wait(timeout=1.5)
+                proc.wait(timeout=3.0)
             except Exception:
                 pass
 
@@ -574,6 +609,7 @@ class _PersistentBrowserDaemon:
                 "--metrics-recording-only",
                 "--disable-blink-features=AutomationControlled",
                 "--disable-features=msWindowTabManagerPublic,msWindowTabManager,msEdgeStartupBoost,msEdgeEnableNurturingFramework,OptimizationHints,Translate",
+                "--window-position=-32000,-32000",
                 "--window-size=1440,2200",
                 "--lang=zh-CN",
                 "about:blank",
@@ -585,6 +621,7 @@ class _PersistentBrowserDaemon:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 creationflags=creationflags,
+                startupinfo=_win_hidden_startupinfo(),
             )
             job.assign_process(proc)
             self._proc = proc
@@ -1121,6 +1158,7 @@ def _sync_browser_dump_dom_cli(
                 "--disable-blink-features=AutomationControlled",
                 "--disable-features=msWindowTabManagerPublic,msWindowTabManager,msEdgeStartupBoost,msEdgeEnableNurturingFramework,OptimizationHints,Translate",
                 "--blink-settings=imagesEnabled=false",
+                "--window-position=-32000,-32000",
                 "--window-size=1440,2200",
                 "--lang=zh-CN",
                 f"--virtual-time-budget={int(virtual_time_budget_ms)}",
@@ -1134,6 +1172,7 @@ def _sync_browser_dump_dom_cli(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 creationflags=creationflags,
+                startupinfo=_win_hidden_startupinfo(),
             )
             job.assign_process(proc)
             stdout_b, stderr_b = proc.communicate(timeout=timeout_sec)
