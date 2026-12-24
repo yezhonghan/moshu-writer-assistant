@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+import logging
 from pathlib import Path
 import re
 import sys
@@ -11,6 +12,8 @@ from fastapi.staticfiles import StaticFiles
 
 from .database import init_db
 from .routers import projects, rag, settings, tasks, trends, writer
+
+logger = logging.getLogger(__name__)
 
 
 async def _daily_category_sync_loop() -> None:
@@ -24,7 +27,7 @@ async def _daily_category_sync_loop() -> None:
         except asyncio.CancelledError:
             break
         except Exception:
-            pass
+            logger.warning("Daily category sync failed", exc_info=True)
         try:
             await asyncio.sleep(6 * 3600)
         except asyncio.CancelledError:
@@ -52,7 +55,7 @@ async def _warmup_browser_on_startup() -> None:
     except asyncio.CancelledError:
         return
     except Exception:
-        pass
+        logger.warning("Browser warmup on startup failed", exc_info=True)
 
 
 @asynccontextmanager
@@ -63,13 +66,13 @@ async def lifespan(app: FastAPI):
 
         install_system_log_handler()
     except Exception:
-        pass
+        logger.warning("Failed to install system log handler", exc_info=True)
     try:
         from .services.task_manager import mark_stale_tasks_on_startup
 
         mark_stale_tasks_on_startup()
     except Exception:
-        pass
+        logger.warning("Failed to mark stale tasks on startup", exc_info=True)
     try:
         # P2-5: 服务重启后内存态 TREND_JOBS 丢失，从 SQLite 任务表重建中断的拆书任务，
         # 避免任务列表有记录但 /jobs/{id} 返回 404 的前后端不一致。
@@ -77,7 +80,7 @@ async def lifespan(app: FastAPI):
 
         rehydrate_trend_jobs_from_task_store()
     except Exception:
-        pass
+        logger.warning("Failed to rehydrate trend jobs from task store", exc_info=True)
     try:
         from .services.llm_service import load_settings
         from .services.pg_sync_service import init_pg_schema
@@ -86,7 +89,7 @@ async def lifespan(app: FastAPI):
         if cfg.get("pg_dsn", "").strip():
             init_pg_schema(cfg["pg_dsn"])
     except Exception:
-        pass
+        logger.warning("Failed to initialize PostgreSQL schema on startup", exc_info=True)
     from .services.cloud_sync_service import auto_pull_from_cloud_on_startup
 
     startup_cloud_pull_task = asyncio.create_task(auto_pull_from_cloud_on_startup(timeout_sec=15.0))
@@ -125,41 +128,41 @@ async def lifespan(app: FastAPI):
             except asyncio.CancelledError:
                 pass
             except Exception:
-                pass
+                logger.warning("Background task %s raised during shutdown", t.get_name(), exc_info=True)
         try:
             await flush_drought_cloud_sync_on_shutdown(timeout_sec=8.0)
         except Exception:
-            pass
+            logger.warning("Failed to flush drought cloud sync on shutdown", exc_info=True)
         try:
             from .services.cloud_sync_service import auto_push_to_cloud_on_shutdown
 
             await auto_push_to_cloud_on_shutdown(timeout_sec=15.0)
         except Exception:
-            pass
+            logger.warning("Failed to auto-push to cloud on shutdown", exc_info=True)
         try:
             from .services.task_manager import cancel_all_background_tasks
 
             await cancel_all_background_tasks(timeout_sec=2.5)
         except Exception:
-            pass
+            logger.warning("Failed to cancel all background tasks on shutdown", exc_info=True)
         try:
             from .services.browser_fetch_service import shutdown_browser_daemon
 
             shutdown_browser_daemon()
         except Exception:
-            pass
+            logger.warning("Failed to shut down browser daemon", exc_info=True)
         try:
             from .services.outbound_service import close_outbound_clients
 
             await close_outbound_clients()
         except Exception:
-            pass
+            logger.warning("Failed to close outbound HTTP clients", exc_info=True)
         try:
             from .services.llm_service import close_llm_clients
 
             await close_llm_clients()
         except Exception:
-            pass
+            logger.warning("Failed to close LLM clients", exc_info=True)
 
 
 app = FastAPI(
@@ -210,6 +213,7 @@ async def add_private_network_header(request: Request, call_next):
 
         slow_flag_token = reset_request_slow_log_flag()
     except Exception:
+        logger.debug("Failed to reset request slow log flag", exc_info=True)
         slow_flag_token = None
     try:
         response = await call_next(request)
@@ -231,14 +235,14 @@ async def add_private_network_header(request: Request, call_next):
                 },
             )
         except Exception:
-            pass
+            logger.debug("Failed to record uncaught API exception in system log", exc_info=True)
         if slow_flag_token is not None:
             try:
                 from .services.system_log_service import restore_request_slow_log_flag
 
                 restore_request_slow_log_flag(slow_flag_token)
             except Exception:
-                pass
+                logger.debug("Failed to restore request slow log flag", exc_info=True)
         raise
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
     try:
@@ -264,7 +268,7 @@ async def add_private_network_header(request: Request, call_next):
                     },
                 )
             except Exception:
-                pass
+                logger.debug("Failed to record HTTP 500 error in system log", exc_info=True)
         elif elapsed_ms >= 1000.0 and request.url.path.startswith("/api/"):
             try:
                 from .services.system_log_service import (
@@ -288,7 +292,7 @@ async def add_private_network_header(request: Request, call_next):
                         },
                     )
             except Exception:
-                pass
+                logger.debug("Failed to record slow request in system log", exc_info=True)
     finally:
         if slow_flag_token is not None:
             try:
@@ -296,7 +300,7 @@ async def add_private_network_header(request: Request, call_next):
 
                 restore_request_slow_log_flag(slow_flag_token)
             except Exception:
-                pass
+                logger.debug("Failed to restore request slow log flag", exc_info=True)
     if origin and is_trusted:
         response.headers["Access-Control-Allow-Private-Network"] = "true"
     return response
