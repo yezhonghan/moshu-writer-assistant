@@ -92,29 +92,57 @@ export async function streamSSE(
   let buffer = '';
   let full = '';
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split('\n\n');
-    buffer = lines.pop() || '';
+  let completed = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n\n');
+      buffer = lines.pop() || '';
 
-    for (const block of lines) {
-      const dataLine = block.split('\n').find((l) => l.startsWith('data: '));
-      if (!dataLine) continue;
-      const payload = JSON.parse(dataLine.slice(6));
-      if (payload.type === 'token') {
-        full += payload.content;
-        onToken(payload.content);
-      } else if (payload.type === 'done') {
-        full = payload.content ?? full;
-        onDone?.(full);
-      } else if (payload.type === 'error') {
-        throw new Error(payload.detail || '生成失败');
+      for (const block of lines) {
+        const dataLine = block.split('\n').find((l) => l.startsWith('data: '));
+        if (!dataLine) continue;
+        const payload = JSON.parse(dataLine.slice(6));
+        if (payload.type === 'token') {
+          full += payload.content;
+          onToken(payload.content);
+        } else if (payload.type === 'done') {
+          full = payload.content ?? full;
+          onDone?.(full);
+        } else if (payload.type === 'error') {
+          throw new Error(payload.detail || '生成失败');
+        }
       }
     }
+    if (buffer.trim()) {
+      const dataLine = buffer.split(String.fromCharCode(10)).find((l) => l.startsWith("data: "));
+      if (dataLine) {
+        const payload = JSON.parse(dataLine.slice(6));
+        if (payload.type === "token") {
+          full += payload.content;
+          onToken(payload.content);
+        } else if (payload.type === "done") {
+          full = payload.content ?? full;
+          onDone?.(full);
+        } else if (payload.type === "error") {
+          throw new Error(payload.detail || "生成失败");
+        }
+      }
+    }
+    completed = true;
+    return full;
+  } finally {
+    if (!completed) {
+      await reader.cancel().catch(() => {});
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // reader may already be released
+    }
   }
-  return full;
 }
 
 export const api = {
@@ -407,6 +435,15 @@ export const api = {
   // Close-loop & Versions
   closeLoopChapter: (projectId: number, chapterId: number) =>
     request<CloseLoopReport>(`/api/projects/${projectId}/chapters/${chapterId}/close-loop`, { method: 'POST' }),
+  repairChapterAudit: (
+    projectId: number,
+    chapterId: number,
+    payload?: { consistency_issues?: CloseLoopReport['consistency_issues']; apply?: boolean; max_patches?: number }
+  ) =>
+    request<import('./types').AuditRepairResponse>(
+      `/api/projects/${projectId}/chapters/${chapterId}/repair-audit`,
+      { method: 'POST', body: JSON.stringify(payload ?? {}) }
+    ),
   listChapterVersions: (projectId: number, chapterId: number) =>
     request<ChapterVersion[]>(`/api/projects/${projectId}/chapters/${chapterId}/versions`),
 

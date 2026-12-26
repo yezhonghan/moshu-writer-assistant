@@ -201,6 +201,8 @@ export interface CloseLoopReport {
   summary: string;
   consistency_issues: {
     severity: 'high' | 'medium' | 'low';
+    category?: string;
+    evidence?: string;
     issue: string;
     suggestion: string;
   }[];
@@ -1704,3 +1706,25 @@ export interface AiGenerationHistoryItem {
 }
 
 
+
+export interface AuditRepairPatch {
+  id: number;
+  issue_type: string;
+  category?: string;
+  original_excerpt: string;
+  revised_excerpt: string;
+  reason: string;
+  match_tier: string;
+  applied: boolean;
+}
+
+export interface AuditRepairResponse {
+  patched_content: string;
+  applied_patches: AuditRepairPatch[];
+  patches_proposed: number;
+  patches_applied: number;
+  skipped_count: number;
+  preservation_ratio: number;
+  applied_to_chapter: boolean;
+  source_issues_count: number;
+}

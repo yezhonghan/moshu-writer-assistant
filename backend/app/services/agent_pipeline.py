@@ -211,7 +211,7 @@ async def _reverify_logic_ooc_patches(
 只列出仍然存在的 **high** 级问题；已修复或仅 medium 的不要列出；若全部修复返回空数组。
 
 【设定约束（严禁违背）】
-{context_hint or '（暂无）'}
+{(context_hint or '').strip() or '（暂无）'}
 
 【待复核补丁】
 {chr(10).join(patch_lines)}
@@ -450,6 +450,11 @@ async def run_director_pipeline(
     3. 3-Cluster Parallel Review (Continuity Critic / 3-Persona Reader Cluster / Dialogue Voice Guard)
     4. Conflict-Free Non-Overlapping Reverse-Order Atomic Diff Patcher + Post-Patch Re-verification Gate
     """
+    world_bible = (world_bible or "").strip()
+    ledger_text = (ledger_text or "").strip()
+    graph_context = (graph_context or "").strip()
+    character_matrix = (character_matrix or "").strip()
+    style_fingerprint = (style_fingerprint or "").strip()
     pre_de_ai = run_de_ai_check(text)
     telemetry_block = _format_style_telemetry(pre_de_ai)
     track = resolve_genre_track(genre)
@@ -478,7 +483,7 @@ async def run_director_pipeline(
 {world_bible[:1800] or '（暂无）'}
 
 【主角数值与资产硬账本】
-{ledger_text[:900] or '（暂无）'}
+{(ledger_text or '').strip()[:900] or '（暂无）'}
 
 【动态知识图谱与前文记忆】
 {graph_context or '（暂无）'}
@@ -492,7 +497,7 @@ async def run_director_pipeline(
             {
                 "role": "system",
                 "content": (
-                    f"你是三人职业网文试读评审团（当前赛道：{track['label']}），严格返回 JSON，不要多余文字。\n"
+                    "你是三人职业网文试读评审团，严格返回 JSON，不要多余文字。\n"
                     "【客观评分铁律】：严禁无脑吹捧，也严禁为了压分而硬凑莫须有的毒点！\n"
                     "- 85~95 分：逻辑严密、节奏流畅、有清晰高光且无明显 AI 味（直接肯定亮点，无需强凑修改项）；\n"
                     "- 72~84 分：存在具体拖沓、套壳词、比喻模板或铺垫不足，须精准指出句段；\n"
@@ -501,12 +506,10 @@ async def run_director_pipeline(
             },
             {
                 "role": "user",
-                "content": f"""请结合以下客观文体体检指标与赛道标准（{track['craft_rule']}），分别以三位读者视角给文末【待审正文】打分（0-100）并给出客观评价：
-1. 老白追更党（看重期待感、情绪推进与读完是否想点下一章）
-2. 细节考据党（看重物理动作质感、环境交互、对话不塑料、无心理直述与廉价比喻）
-3. 试读编辑（看重手机端短段节奏、句长错落感、钩子吸引力、无AI套壳词）
-
-{telemetry_block}
+                "content": f"""请结合当前赛道（{track['label']}）与赛道标准（{track['craft_rule']}），分别以三位读者视角给文末【待审正文】打分（0-100）并给出客观评价：
+1. 老白追更党（看重期待感、主角人味与讨喜度、题材核心看点是否兑现——如脑洞奇观/词条反馈或热血情绪张力，以及追更钩子吸引力）
+2. 细节考据党（看重场景自然可信、详略得当、对话不塑料、无廉价AI套壳与微距凑字动作，同时允许贴合题材的内心吐槽与热血蓄势）
+3. 试读编辑（看重符合当前平台的段落呼吸感、句长错落感、鲜活声音与章尾定格张力）
 
 {f'【本书目标文风规范参考】\n{style_fingerprint[:900]}\n' if style_fingerprint else ''}返回严格 JSON：
 {{
@@ -519,6 +522,9 @@ async def run_director_pipeline(
     {{"persona": "试读编辑", "score": 82, "comment": "具体亮点或需改处"}}
   ]
 }}
+
+【客观文体体检指标】
+{telemetry_block}
 
 【待审正文{seg_label}】
 {seg_text}""",
@@ -691,8 +697,8 @@ async def run_director_pipeline(
             context_hint = ""
             if world_bible:
                 context_hint += f"\n【世界观战力刻度】\n{world_bible[:900]}\n"
-            if ledger_text:
-                context_hint += f"\n【主角硬账本】\n{ledger_text[:600]}\n"
+            if (ledger_text or "").strip():
+                context_hint += f"\n【主角硬账本】\n{ledger_text.strip()[:600]}\n"
             if graph_context:
                 context_hint += f"\n【关键设定与图谱约束（严禁违背）】\n{graph_context[:1200]}\n"
             if character_matrix:
@@ -706,7 +712,7 @@ async def run_director_pipeline(
                     "role": "system",
                     "content": (
                         "你是白金级网文精修主笔。禁止重写整章！请针对审稿团指出的具体毒点、逻辑漏洞、OOC 台词、抽象心理直述和 AI 味句子，"
-                        "输出 2~8 条**互不重叠的精准局部替换补丁**，只修改有问题的原句或原段，最大程度保留作者原有的高光笔法与篇幅。\n"
+                        "输出 2~8 条**互不重叠的精准局部替换补丁**，只修改有问题的原句或原段，最大程度保留作者原有的高光笔法与篇幅。严禁把轻喜剧吐槽、鲜活损友互怼或热血蓄势句式修平为冷面监控腔，也严禁借“细节感”硬塞反复端茶/前踏半寸等微距凑字动作或无意义精密小数。\n"
                         "严格返回 JSON 对象：\n"
                         '{"patches":[{"issue_type":"logic|ooc|pacing|de_ai","original_excerpt":"原文中一字不差的原句或原段","revised_excerpt":"精修替换后的高质量文本","reason":"修改原因（20字以内）"}]}'
                     ),

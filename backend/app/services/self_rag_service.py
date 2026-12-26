@@ -273,7 +273,7 @@ def load_character_voices_block(project_id: int, hint_text: str = "", limit: int
             if isinstance(addr, dict) and addr:
                 addr_s = "、".join(f"称{k}为「{val}」" for k, val in list(addr.items())[:4])
                 parts.append(f"称呼：{addr_s}")
-        except Exception:
+        except (json.JSONDecodeError, TypeError, ValueError):
             pass
         try:
             samples = json.loads(v.get("sample_lines_json") or "[]")
@@ -281,7 +281,7 @@ def load_character_voices_block(project_id: int, hint_text: str = "", limit: int
                 s_str = " / ".join(f"「{str(x).strip()[:40]}」" for x in samples[:2] if str(x).strip())
                 if s_str:
                     parts.append(f"例句：{s_str}")
-        except Exception:
+        except (json.JSONDecodeError, TypeError, ValueError):
             pass
         lines.append(" | ".join(parts))
     return "\n".join(lines)

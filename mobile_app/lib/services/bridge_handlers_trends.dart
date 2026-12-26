@@ -381,6 +381,7 @@ class BridgeTrendsHandler {
     if (path == '/api/trends/intel/drought-fusion' && m == 'POST') {
       final body = await BridgeHttp.readJsonBody(req);
       final tid = (body['topic_id'] ?? '').toString();
+      final extraFocus = (body['extra_focus'] ?? '').toString().trim();
       final db = await _intel.readyDb();
       final rows = await db.query('fanqie_drought_topics', where: 'topic_id = ?', whereArgs: [tid], limit: 1);
       if (rows.isEmpty) {
@@ -388,17 +389,69 @@ class BridgeTrendsHandler {
         return true;
       }
       final t = rows.first;
+      final tTitle = (t['title'] ?? '').toString();
+      final tDesc = (t['description'] ?? '').toString();
+      final reps = await _db.listBookReports();
+      final sourceTitles = <String>[];
+      final sourceLines = <String>[];
+      final scored = <(int, SyncedBookReport)>[];
+      for (final r in reps) {
+        final blob = '${r.title} ${r.category} ${r.synopsis}';
+        var sc = 0;
+        for (final ch in tTitle.split(RegExp(r'[\s，。、；！？/]+'))) {
+          if (ch.length >= 2 && blob.contains(ch)) sc += 3;
+        }
+        scored.add((sc, r));
+      }
+      scored.sort((a, b) => b.$1.compareTo(a.$1));
+      for (final item in scored.take(3)) {
+        final r = item.$2;
+        sourceTitles.add(r.title);
+        final lines = <String>[];
+        try {
+          final dec = jsonDecode(r.reportJson);
+          if (dec is Map) {
+            final v = (dec['summary_verdict'] ?? '').toString().trim();
+            if (v.isNotEmpty) lines.add('核心商业判断：${v.length > 180 ? v.substring(0, 180) : v}');
+            final pkg = dec['commercial_packaging'];
+            if (pkg is Map && (pkg['goldfinger_loop'] ?? '').toString().trim().isNotEmpty) {
+              lines.add('金手指：${pkg['goldfinger_grade'] ?? ''} ${pkg['goldfinger_loop']}');
+            }
+            final pc = dec['pacing_and_expectation'];
+            if (pc is Map && (pc['climax_cycle'] ?? '').toString().trim().isNotEmpty) {
+              lines.add('节奏周期：${pc['climax_cycle']}');
+            }
+            final rfa = dec['reader_feedback_audit'];
+            if (rfa is Map && rfa['poison_points'] is List) {
+              final pp = (rfa['poison_points'] as List).take(4).map((e) => e is Map ? (e['issue'] ?? e['desc'] ?? '').toString().trim() : e.toString().trim()).where((e) => e.isNotEmpty).toList();
+              if (pp.isNotEmpty) lines.add('读者毒点避坑：${pp.join('；')}');
+            }
+          }
+        } catch (_) {}
+        if (lines.isEmpty && r.synopsis.isNotEmpty) {
+          lines.add(r.synopsis.length > 200 ? r.synopsis.substring(0, 200) : r.synopsis);
+        }
+        sourceLines.add('- 《${r.title}》（${r.category.isNotEmpty ? r.category : '未分类'}）：${lines.join(' | ')}');
+      }
+      final sourceBlock = sourceLines.isNotEmpty ? sourceLines.join('\n') : '- （暂无同题材已拆书样本，纯蓝海首创融合）';
       final settings = await _db.getSettings();
       final raw = await _llm.chatCompletion(
         settings,
         [
-          {'role': 'system', 'content': '你是网文融书总编。请严格返回 JSON: {"proposals":[{"title":"","genre":"","logline":"","goldfinger":"","conflict":"","fusion_notes":"","viability_score":88}]}'},
-          {'role': 'user', 'content': '请围绕读者书荒需求「${t['title']}」（${t['description']}）融合高留存爆款结构，生成 3 套差异化定向融书开书方案 JSON。'},
+          {
+            'role': 'system',
+            'content':
+                '你是顶级网文总编与融书架构师，擅长把『书荒广场真实读者痛点』与『多本在榜爆款的黄金三章结构』做结构化化学熔炼，产出可直接开书的商业方案。\n1. 赛道解耦：允许种田发育/悬疑推理/脑洞日常/情感拉扯/权谋博弈等多元节奏，严禁向非打脸赛道强行套用打脸、装逼或系统面板公式。\n2. 结构化化学反应（拒绝A设定+B背景生硬拼贴）：每套方案须明确主骨架来源（节奏周期与冲突引擎）、金手指/核心机制的代价与上限约束、融合后新增的原创矛盾，以及黄金三章的具体节拍。\n3. 毒点避坑：若样本提供了读者毒点，须在 fusion_notes 与 risk_audit 中给出具体规避措施。\n4. 严禁捏造留存率、追读率、均订、畅销榜排名等虚构商业指标；viability_score 须客观分布在 60-95 区间。\n严格返回合法 JSON: {"proposals":[{"title":"","genre":"","logline":"","goldfinger":"","conflict":"","fusion_notes":"","viability_score":82,"risk_audit":""}]}',
+          },
+          {
+            'role': 'user',
+            'content': '【目标书荒话题】$tTitle\n【读者具体诉求】$tDesc\n【作者附加偏好】${extraFocus.isNotEmpty ? extraFocus : '无'}\n\n【本地已匹配拆书样本】\n$sourceBlock\n\n请生成 3 套差异化定向融书开书方案 JSON。',
+          },
         ],
         tier: 'architect',
         temperature: 0.65,
         scene: 'trends.drought_fusion',
-        sceneDetail: '${t['title'] ?? ''}',
+        sceneDetail: tTitle,
       );
       final obj = BridgeHttp.extractJsonObject(raw);
       final props = obj['proposals'] is List ? obj['proposals'] as List : [];
@@ -406,12 +459,23 @@ class BridgeTrendsHandler {
         await BridgeHttp.sendError(res, 400, '模型未返回有效融书方案，请检查模型配置');
         return true;
       }
+      var historyId = 0;
+      try {
+        final sdb = await _store.readyDb();
+        historyId = await sdb.insert('fusion_history', {
+          'source_books_json': jsonEncode(sourceTitles),
+          'extra_focus': '【书荒定向融书】$tTitle${extraFocus.isNotEmpty ? ' | $extraFocus' : ''}',
+          'note': 'topic_id=$tid',
+          'proposals_json': jsonEncode(props),
+          'created_at': _store.nowIso(),
+        });
+      } catch (_) {}
       await BridgeHttp.sendJson(res, {
         'ok': true,
-        'history_id': 0,
+        'history_id': historyId,
         'topic_id': tid,
-        'topic_title': t['title'],
-        'source_books': <String>['番茄高热爆款基因'],
+        'topic_title': tTitle,
+        'source_books': sourceTitles,
         'proposals': props,
         'generated_at': _store.nowIso(),
       });

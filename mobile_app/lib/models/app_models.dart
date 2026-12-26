@@ -532,6 +532,8 @@ class FusionProposal {
   final String goldfinger;
   final String conflict;
   final String fusionNotes;
+  final int? viabilityScore;
+  final String riskAudit;
 
   FusionProposal({
     required this.title,
@@ -540,6 +542,8 @@ class FusionProposal {
     required this.goldfinger,
     required this.conflict,
     required this.fusionNotes,
+    this.viabilityScore,
+    this.riskAudit = '',
   });
 
   factory FusionProposal.fromJson(Map<String, dynamic> j) => FusionProposal(
@@ -549,6 +553,8 @@ class FusionProposal {
         goldfinger: (j['goldfinger'] ?? '').toString(),
         conflict: (j['conflict'] ?? '').toString(),
         fusionNotes: (j['fusion_notes'] ?? '').toString(),
+        viabilityScore: j['viability_score'] is num ? (j['viability_score'] as num).round() : int.tryParse((j['viability_score'] ?? '').toString()),
+        riskAudit: (j['risk_audit'] ?? '').toString(),
       );
 }
 

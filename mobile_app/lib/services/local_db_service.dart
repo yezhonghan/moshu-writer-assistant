@@ -9,6 +9,7 @@ import 'webnovel_engine.dart';
 class LocalDbService {
   LocalDbService._();
   static final LocalDbService instance = LocalDbService._();
+  static int _aiHistoryUidSeq = 0;
 
   Database? _db;
   Future<Database>? _dbInitFuture;
@@ -1920,7 +1921,7 @@ class LocalDbService {
     final now = DateTime.now().toIso8601String().substring(0, 19);
     final uid = (recordUid ?? '').trim().isNotEmpty
         ? recordUid!.trim()
-        : '${DateTime.now().microsecondsSinceEpoch}_${cleanKind.hashCode.abs()}';
+        : '${DateTime.now().microsecondsSinceEpoch}_${++_aiHistoryUidSeq}_${cleanKind.hashCode.abs()}';
     final metaStr = jsonEncode(meta ?? const <String, dynamic>{});
     await database.rawInsert(
       '''

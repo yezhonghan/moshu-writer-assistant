@@ -4,6 +4,7 @@ import { api } from './api';
 import { TaskCenterButton } from './components/TaskCenterDrawer';
 import { GlobalTooltip } from './components/ui/GlobalTooltip';
 import { WriterWorkbench } from './components/WriterWorkbench';
+import type { OutlineDeepLink } from './utils/outlineStages';
 import { ToastViewport } from './utils/toast';
 
 const DiscoveryHubView = lazy(() =>
@@ -26,6 +27,7 @@ export default function App() {
   const [unreadLogCount, setUnreadLogCount] = useState<number>(0);
   const [activeProjectId, setActiveProjectId] = useState<number | null>(null);
   const [activeChapterId, setActiveChapterId] = useState<number | null>(null);
+  const [outlineDeepLink, setOutlineDeepLink] = useState<OutlineDeepLink | null>(null);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdQuery, setCmdQuery] = useState('');
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -49,6 +51,12 @@ export default function App() {
     setActiveProjectId(projectId);
     setActiveChapterId(chapterId ?? null);
     setNav('writer');
+  };
+
+  const handleJumpToOutlines = (projectId: number, opts?: { chapterNum?: number; stageStart?: number; stageEnd?: number }) => {
+    setActiveProjectId(projectId);
+    setOutlineDeepLink({ projectId, ...opts, nonce: Date.now() });
+    setNav('projects');
   };
 
   useEffect(() => {
@@ -253,6 +261,7 @@ export default function App() {
             activeChapterId={activeChapterId}
             onSelectProject={setActiveProjectId}
             onSelectChapter={setActiveChapterId}
+            onJumpToOutlines={handleJumpToOutlines}
           />
         )}
         <Suspense
@@ -268,6 +277,8 @@ export default function App() {
               activeProjectId={activeProjectId}
               onSelectProject={setActiveProjectId}
               onJumpToWriter={handleJumpToWriter}
+              outlineDeepLink={outlineDeepLink}
+              onConsumeOutlineDeepLink={() => setOutlineDeepLink(null)}
             />
           )}
           {nav === 'discover' && (

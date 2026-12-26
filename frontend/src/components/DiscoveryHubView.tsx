@@ -151,7 +151,9 @@ export function DiscoveryHubView({ initialSubTab = 'rag', onProjectCreated }: Pr
     setCreatingIdx(idx);
     setError('');
     try {
-      const combinedLogline = `${p.logline}\n\n【金手指】${p.goldfinger}\n【核心冲突】${p.conflict}\n【融合拆解】${p.fusion_notes}`;
+      const riskPart = p.risk_audit ? `\n【风险排雷】${p.risk_audit}` : "";
+      const scorePart = p.viability_score ? `\n【商业潜力】${p.viability_score} 分` : "";
+      const combinedLogline = `${p.logline}\n\n【金手指】${p.goldfinger}\n【核心冲突】${p.conflict}\n【融合拆解】${p.fusion_notes}${scorePart}${riskPart}`;
       const created = await api.createProject({
         title: p.title,
         genre: p.genre,
@@ -708,11 +710,16 @@ export function DiscoveryHubView({ initialSubTab = 'rag', onProjectCreated }: Pr
                               <span className="rounded-md border border-slate-800 bg-slate-950 px-2 py-0.5 text-[11px] text-slate-400">
                                 {p.genre}
                               </span>
+                              {typeof p.viability_score === "number" && p.viability_score > 0 && (
+                                <span className="rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-semibold text-emerald-400 tabular-nums">
+                                  {p.viability_score} 分
+                                </span>
+                              )}
                             </div>
                             <button
                               type="button"
                               onClick={() => {
-                                const summary = `《${p.title}》（${p.genre}）\n核心梗：${p.logline}\n金手指：${p.goldfinger}\n核心冲突：${p.conflict}\n融合拆解：${p.fusion_notes}`;
+                                const summary = `《${p.title}》（${p.genre}）${p.viability_score ? ` · 商业潜力 ${p.viability_score} 分` : ""}\n核心梗：${p.logline}\n金手指：${p.goldfinger}\n核心冲突：${p.conflict}\n融合拆解：${p.fusion_notes}${p.risk_audit ? `\n风险排雷：${p.risk_audit}` : ""}`;
                                 navigator.clipboard.writeText(summary);
                                 setCopiedIdx(idx);
                                 setTimeout(() => setCopiedIdx(null), 2000);
@@ -744,6 +751,12 @@ export function DiscoveryHubView({ initialSubTab = 'rag', onProjectCreated }: Pr
                               <span className="text-slate-500 font-medium">融合拆解：</span>
                               {p.fusion_notes}
                             </div>
+                            {p.risk_audit && (
+                              <div className="rounded-lg border border-amber-500/25 bg-amber-500/5 px-2.5 py-2 text-[11px] text-slate-300 leading-relaxed">
+                                <span className="text-amber-400 font-medium">风险排雷：</span>
+                                {p.risk_audit}
+                              </div>
+                            )}
                           </div>
                         </div>
 

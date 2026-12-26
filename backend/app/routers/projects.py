@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import re
 from typing import Any, Dict, Optional
@@ -565,6 +565,44 @@ def delete_chapter(project_id: int, chapter_id: int):
     return {"ok": True}
 
 
+def _load_outline_entity_state(conn, project_id: int, before_chapter: int) -> str:
+    """Load compact entity status & relation snapshot effective before the target chapter."""
+    ent_rows = conn.execute(
+        """
+        SELECT id, name, category, status, description, last_updated_chapter
+        FROM entities
+        WHERE project_id = ? AND (last_updated_chapter IS NULL OR last_updated_chapter < ?)
+        ORDER BY last_updated_chapter DESC, id DESC
+        LIMIT 24
+        """,
+        (project_id, before_chapter),
+    ).fetchall()
+    name_by_id = {int(r["id"]): str(r["name"]) for r in ent_rows}
+    rel_rows = conn.execute(
+        """
+        SELECT source_id, target_id, relation_type, description, effective_chapter
+        FROM entity_relations
+        WHERE project_id = ? AND (effective_chapter IS NULL OR effective_chapter < ?)
+        ORDER BY effective_chapter DESC, id DESC
+        LIMIT 16
+        """,
+        (project_id, before_chapter),
+    ).fetchall()
+    lines = []
+    for r in ent_rows:
+        desc = (r["description"] or "").strip().replace("\n", " ")[:60]
+        status = (r["status"] or "").strip()
+        ch = r["last_updated_chapter"]
+        tag = f"·第{ch}章" if ch else ""
+        lines.append(f"- [{r['category']}{tag}] {r['name']}（{status or '未标状态'}）：{desc}")
+    for rel in rel_rows:
+        src = name_by_id.get(int(rel["source_id"]), f"实体#{rel['source_id']}")
+        tgt = name_by_id.get(int(rel["target_id"]), f"实体#{rel['target_id']}")
+        rdesc = (rel["description"] or "").strip().replace("\n", " ")[:50]
+        lines.append(f"- 关系：{src} →[{rel['relation_type']}]→ {tgt}：{rdesc}")
+    return "\n".join(lines)
+
+
 @router.post("/{project_id}/generate-chapter-outline")
 async def generate_chapter_outline(project_id: int, payload: ChapterOutlineGenerateRequest):
     from ..services.memory_service import collect_permanent_foreshadows, load_benchmark_pacing_guide
@@ -599,6 +637,7 @@ async def generate_chapter_outline(project_id: int, payload: ChapterOutlineGener
         open_foreshadows = collect_permanent_foreshadows(
             conn, project_id, vol_rows=vol_rows, current_ch_num=payload.chapter_num
         )
+        entities_state_text = _load_outline_entity_state(conn, project_id, payload.chapter_num)
 
     prev_summaries = "\n".join(
         f"第{r['chapter_num']}章《{r['title']}》：{r['summary']}" for r in reversed(prev_rows)
@@ -624,6 +663,7 @@ async def generate_chapter_outline(project_id: int, payload: ChapterOutlineGener
         open_foreshadows=open_foreshadows,
         ledger_text=ledger_text,
         benchmark_guide=benchmark_guide,
+        entities_state_text=entities_state_text,
     )
 
     async def event_stream():
@@ -682,16 +722,18 @@ async def generate_batch_chapter_outlines(project_id: int, payload: BatchChapter
         open_foreshadows = collect_permanent_foreshadows(
             conn, project_id, vol_rows=vol_rows, current_ch_num=payload.start_chapter
         )
+        entities_state_text = _load_outline_entity_state(conn, project_id, payload.start_chapter)
 
     prev_summaries = "\n".join(
         f"第{r['chapter_num']}章《{r['title']}》：{r['summary']}" for r in reversed(prev_rows)
     )
     volume_memory = "\n".join(
         f"- 第{vr['chapter_start']}–{vr['chapter_end']}章卷级总记忆：{vr['summary']}"
+        + (f"（未回收伏笔：{vr['open_foreshadows']}）" if (vr["open_foreshadows"] or "").strip() else "")
         for vr in vol_rows[-4:]
     )
     ledger_text = "\n".join(
-        f"- [{l['category']}] {l['item_name']}: {l['text_value'] or str(l['numeric_value']) + str(l['unit'])}"
+        f"- [{l['category']}] {l['item_name']}: {l['text_value'] or str(l['numeric_value']) + str(l['unit'])} ({l['notes']})"
         for l in led_rows
     )
     benchmark_guide = load_benchmark_pacing_guide(int(project.get("benchmark_report_id") or 0))
@@ -706,6 +748,7 @@ async def generate_batch_chapter_outlines(project_id: int, payload: BatchChapter
         open_foreshadows=open_foreshadows,
         ledger_text=ledger_text,
         benchmark_guide=benchmark_guide,
+        entities_state_text=entities_state_text,
     )
     data = await chat_completion_json(
         msgs,
@@ -1573,6 +1616,90 @@ async def _close_loop_chapter_impl(project_id: int, chapter_id: int):
     except Exception:
         pass
     return result_payload
+
+
+
+class AuditRepairRequest(BaseModel):
+    consistency_issues: Optional[list] = None
+    apply: bool = False
+    max_patches: int = Field(default=6, ge=1, le=12)
+
+
+@router.post("/{project_id}/chapters/{chapter_id}/repair-audit")
+async def repair_chapter_audit(project_id: int, chapter_id: int, payload: Optional[AuditRepairRequest] = None):
+    import difflib
+    from ..services.agent_pipeline import apply_non_overlapping_surgical_patches
+    from ..services.ai_history_service import save_ai_history
+    from ..services.llm_service import chat_completion_json
+    from ..services.moshu_service import build_audit_repair_messages, filter_audit_repair_issues
+
+    req = payload or AuditRepairRequest()
+    with db_session() as conn:
+        ch = conn.execute("SELECT id, chapter_num, title, content FROM chapters WHERE id = ? AND project_id = ?", (chapter_id, project_id)).fetchone()
+        if not ch:
+            raise HTTPException(status_code=404, detail="章节不存在")
+        content = str(ch["content"] or "")
+        if not content.strip():
+            raise HTTPException(status_code=400, detail="章节正文为空")
+        proj = conn.execute("SELECT genre FROM projects WHERE id = ?", (project_id,)).fetchone()
+        genre = str((proj["genre"] if proj else "") or "")
+        issues = req.consistency_issues
+        if issues is None:
+            row = conn.execute("SELECT content_json FROM ai_history WHERE kind = ? AND project_id = ? AND chapter_id = ? ORDER BY id DESC LIMIT 1", ("close_loop", project_id, chapter_id)).fetchone()
+            if row and row["content_json"]:
+                try:
+                    hist = json.loads(row["content_json"])
+                    issues = hist.get("consistency_issues") or []
+                except Exception:
+                    issues = []
+            else:
+                issues = []
+        clean_issues = filter_audit_repair_issues(issues or [], max_items=req.max_patches)
+
+    if not clean_issues:
+        return {
+            "patched_content": content,
+            "applied_patches": [],
+            "patches_proposed": 0,
+            "patches_applied": 0,
+            "skipped_count": 0,
+            "preservation_ratio": 1.0,
+            "applied_to_chapter": False,
+            "source_issues_count": 0,
+        }
+
+    msgs = build_audit_repair_messages(content, clean_issues[: req.max_patches], genre=genre)
+    raw = await chat_completion_json(msgs, temperature=0.2, tier="writer", scene="project.audit_repair", scene_detail=f"第{ch['chapter_num']}章")
+    proposed = raw.get("patches") if isinstance(raw, dict) else []
+    if not isinstance(proposed, list):
+        proposed = []
+    proposed = proposed[: req.max_patches]
+    patched_content, patch_details = apply_non_overlapping_surgical_patches(content, proposed)
+    applied_patches = [p for p in patch_details if p.get("applied")]
+    skipped_count = len(proposed) - len(applied_patches)
+    preservation_ratio = round(difflib.SequenceMatcher(None, content, patched_content).ratio(), 4) if content else 1.0
+    applied_to_chapter = False
+    if req.apply and applied_patches and patched_content != content:
+        now = datetime.now(timezone.utc).isoformat()
+        with db_session() as conn:
+            conn.execute("INSERT INTO chapter_versions (chapter_id, label, content, created_at) VALUES (?, ?, ?, ?)", (chapter_id, f"闭环修补前 ({len(applied_patches)}处)", content, now))
+            conn.execute("UPDATE chapters SET content = ?, word_count = ?, updated_at = ? WHERE id = ? AND project_id = ?", (patched_content, len(re.sub(r"\s+", "", patched_content)), now, chapter_id, project_id))
+        applied_to_chapter = True
+        try:
+            save_ai_history(kind="audit_repair", content={"patches_applied": len(applied_patches), "skipped_count": skipped_count, "preservation_ratio": preservation_ratio, "applied_patches": applied_patches}, title=f"闭环外科修补 · 第{ch['chapter_num']}章 ({len(applied_patches)}/{len(proposed)})", project_id=project_id, chapter_id=chapter_id)
+        except Exception:
+            pass
+
+    return {
+        "patched_content": patched_content,
+        "applied_patches": applied_patches,
+        "patches_proposed": len(proposed),
+        "patches_applied": len(applied_patches),
+        "skipped_count": skipped_count,
+        "preservation_ratio": preservation_ratio,
+        "applied_to_chapter": applied_to_chapter,
+        "source_issues_count": len(clean_issues),
+    }
 
 
 @router.get("/{project_id}/chapters/{chapter_id}/versions")

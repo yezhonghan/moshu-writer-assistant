@@ -2846,6 +2846,630 @@ class TestEvolution40Suite(IsolatedDbTestCase):
         )
         self.assertIn("故事推进与行文流畅第一", b_msgs[0]["content"])
 
+    def test_v41_six_tracks_proper_noun_guard_and_scene_beats(self):
+        from app.services.moshu_service import (
+            TRACK_CRAFT_EXAMPLES,
+            build_beat_expand_messages,
+            build_director_beat_plan_messages,
+            build_writer_messages,
+            detect_chapter_type,
+            extract_overused_phrases_local,
+            resolve_genre_track,
+            run_de_ai_check,
+        )
+
+        # 1. 6-track routing parity
+        self.assertEqual(resolve_genre_track("全民神域种田")["key"], "brainhole_farming")
+        self.assertEqual(resolve_genre_track("历史权谋争霸")["key"], "history_intrigue")
+        self.assertEqual(resolve_genre_track("玄幻")["label"], "经典玄幻/升级")
+
+        # 2. Proper-noun false-positive protection & boundary function-word filter
+        sample = (
+            "云霄仙府的灵脉今天又涨了一截。周屿站在云霄仙府门口数着灵石，"
+            "赵明凑过来说云霄仙府的蜜蜂居然在开会。周屿笑着拍了拍赵明，转身回云霄仙府继续推演。"
+        )
+        raw_hits = extract_overused_phrases_local(sample, min_count=3)
+        self.assertNotIn("云霄仙府", extract_overused_phrases_local(sample, min_count=3, ignore_terms=["云霄仙府", "周屿", "赵明"]))
+        de_ai = run_de_ai_check(sample, platform_style="qidian_classic", ignore_terms=["云霄仙府", "周屿", "赵明"])
+        self.assertGreaterEqual(de_ai["score"], 95)
+        self.assertIsInstance(raw_hits, list)
+
+        # 3. Elastic chapter type & consolidated 3-4 full-scene beat plan
+        self.assertEqual(detect_chapter_type("词条变异与福地发育", "", "全民地仙"), "脑洞发育")
+        plan_msgs = build_director_beat_plan_messages(
+            chapter_outline="周屿在福地推演变异词条",
+            platform_style="qidian_classic",
+            world_bible="",
+            character_matrix="",
+            prev_memory="",
+            volume_memory="",
+            benchmark_guide="",
+            lorebook_text="",
+            ledger_text="",
+            instruction="",
+            target_words=2500,
+            genre="全民地仙",
+        )
+        plan_text = plan_msgs[0]["content"] + plan_msgs[1]["content"]
+        self.assertIn("4", plan_text)
+
+        # 4. Track craft examples injected into static prefix while system stays cache-stable
+        self.assertIn("brainhole_farming", TRACK_CRAFT_EXAMPLES)
+        w1 = build_writer_messages(
+            mode="expand_outline",
+            platform_style="qidian_classic",
+            reference_focus="rhythm_action",
+            target_words=2000,
+            instruction="",
+            draft_text="",
+            selected_text="",
+            chapter_outline="福地变异",
+            reference_snippets=[],
+            world_bible="",
+            character_matrix="",
+            genre="全民地仙",
+        )
+        w2 = build_writer_messages(
+            mode="expand_outline",
+            platform_style="qidian_classic",
+            reference_focus="rhythm_action",
+            target_words=2500,
+            instruction="",
+            draft_text="已写段落。",
+            selected_text="",
+            chapter_outline="日常互怼",
+            reference_snippets=[],
+            world_bible="",
+            character_matrix="",
+            genre="全民地仙",
+        )
+        self.assertEqual(w1[0]["content"], w2[0]["content"])
+        self.assertIn("脑洞人味", w1[1]["content"])
+        b1 = build_beat_expand_messages(
+            beat={"beat_no": 1, "scene_type": "daily", "goal": "演化", "target_words": 750},
+            beat_index=1,
+            total_beats=3,
+            written_so_far="",
+            platform_style="qidian_classic",
+            style_block="",
+            character_matrix="",
+            lorebook_text="",
+            ledger_text="",
+            benchmark_guide="",
+            genre="全民地仙",
+        )
+        b2 = build_beat_expand_messages(
+            beat={"beat_no": 2, "scene_type": "thrill", "goal": "兑现", "target_words": 800},
+            beat_index=2,
+            total_beats=3,
+            written_so_far="前拍正文。",
+            platform_style="qidian_classic",
+            style_block="",
+            character_matrix="",
+            lorebook_text="",
+            ledger_text="",
+            benchmark_guide="",
+            genre="全民地仙",
+        )
+        self.assertEqual(b1[0]["content"], b2[0]["content"])
+        self.assertIn("脑洞人味", b1[1]["content"])
 
 
+    def test_overused_phrases_suppresses_overlapping_ngrams(self):
+        from app.services.moshu_service import extract_overused_phrases_local
+        sample = "\n".join(["他握紧五粒碎灵砂，那五粒碎灵砂发白。" for _ in range(5)]) + "\n" + "\n".join(["少年练成三段斗之气，三段斗之气微微震颤。" for _ in range(5)])
+        res = extract_overused_phrases_local(sample, min_count=3)
+        self.assertNotIn("五粒碎", res)
+        self.assertNotIn("粒碎灵", res)
+        self.assertNotIn("段斗之", res)
+        self.assertTrue(len(res) <= 3, res)
 
+    def test_build_audit_repair_messages_and_patch_isolation(self):
+        from app.services.moshu_service import build_audit_repair_messages
+        from app.services.agent_pipeline import apply_non_overlapping_surgical_patches
+        text = "他笑着吐槽了一句。林渊把第二粒灵石收进袖里。林渊从袖中摸出第二粒灵石，捏碎。门外风声依旧。"
+        issues = [{"severity": "low", "category": "时间动线", "issue": "动作重复", "evidence": "收进袖里", "suggestion": "改为直接捏碎"}]
+        msgs = build_audit_repair_messages(text, issues, genre="东方玄幻")
+        self.assertIn("严禁抹平原有文风", msgs[0]["content"])
+        self.assertIn("时间动线", msgs[1]["content"])
+        patched, applied = apply_non_overlapping_surgical_patches(text, [{"issue_type": "logic", "original_excerpt": "林渊把第二粒灵石收进袖里。林渊从袖中摸出第二粒灵石，捏碎。", "revised_excerpt": "林渊咬牙从袖中摸出第二粒灵石，一把捏碎。"}])
+        self.assertEqual(len(applied), 1)
+        self.assertIn("他笑着吐槽了一句。", patched)
+        self.assertIn("门外风声依旧。", patched)
+        self.assertIn("咬牙从袖中摸出", patched)
+
+
+    def test_repair_chapter_audit_endpoint_noop_and_apply(self):
+        import asyncio, tempfile, os, shutil
+        from unittest.mock import patch
+        from app.database import init_db, db_session
+        from app.routers.projects import repair_chapter_audit, AuditRepairRequest
+        tmp = tempfile.mkdtemp(prefix="moshu_rep_")
+        try:
+            with patch.dict(os.environ, {"MOSHU_DATA_DIR": tmp}):
+                init_db()
+                orig = "第一段保留不动。\n\n林渊账本写了五十四粒，实收不足十八粒，亏空三十六粒有余。\n\n结尾风声依旧。"
+                with db_session() as conn:
+                    cur = conn.execute("INSERT INTO projects (title, genre, created_at, updated_at) VALUES (?, ?, ?, ?)", ("测试书", "东方玄幻", "2026-01-01", "2026-01-01"))
+                    pid = cur.lastrowid
+                    cur2 = conn.execute("INSERT INTO chapters (project_id, chapter_num, title, content, word_count, updated_at) VALUES (?, ?, ?, ?, ?, ?)", (pid, 1, "测试章", orig, len(orig), "2026-01-01"))
+                    cid = cur2.lastrowid
+                noop = asyncio.run(repair_chapter_audit(pid, cid, AuditRepairRequest(consistency_issues=[])))
+                self.assertEqual(noop["patches_applied"], 0)
+                self.assertEqual(noop["preservation_ratio"], 1.0)
+                self.assertEqual(noop["patched_content"], orig)
+                fake_resp = {"patches": [{"issue_type": "logic", "original_excerpt": "实收不足十八粒，亏空三十六粒有余。", "revised_excerpt": "实收十三粒碎砂，连同折耗亏空共四十一粒。", "reason": "统一账本口径"}]}
+                async def _fake(*args, **kwargs):
+                    return fake_resp
+                from app.routers.projects import get_ai_generation_history
+                with patch("app.services.llm_service.chat_completion_json", side_effect=_fake):
+                    dry = asyncio.run(repair_chapter_audit(pid, cid, AuditRepairRequest(consistency_issues=[{"severity": "medium", "category": "价格账本", "issue": "加总矛盾"}], apply=False)))
+                    self.assertFalse(dry["applied_to_chapter"])
+                    self.assertEqual(dry["patches_applied"], 1)
+                    with db_session() as conn:
+                        dry_ch = conn.execute("SELECT content FROM chapters WHERE id = ?", (cid,)).fetchone()[0]
+                        dry_vcnt = conn.execute("SELECT COUNT(*) FROM chapter_versions WHERE chapter_id = ?", (cid,)).fetchone()[0]
+                    self.assertEqual(dry_ch, orig)
+                    self.assertEqual(dry_vcnt, 0)
+                    self.assertEqual(len(get_ai_generation_history(kind="audit_repair", project_id=pid, chapter_id=cid)["items"]), 0)
+                    res = asyncio.run(repair_chapter_audit(pid, cid, AuditRepairRequest(consistency_issues=[{"severity": "medium", "category": "价格账本", "issue": "加总矛盾"}], apply=True)))
+                self.assertEqual(res["patches_applied"], 1)
+                self.assertTrue(res["applied_to_chapter"])
+                self.assertIn("第一段保留不动。", res["patched_content"])
+                self.assertIn("结尾风声依旧。", res["patched_content"])
+                self.assertIn("实收十三粒碎砂", res["patched_content"])
+                self.assertGreater(res["preservation_ratio"], 0.65)
+                with db_session() as conn:
+                    v_cnt = conn.execute("SELECT COUNT(*) FROM chapter_versions WHERE chapter_id = ?", (cid,)).fetchone()[0]
+                self.assertEqual(v_cnt, 1)
+                hist_items = get_ai_generation_history(kind="audit_repair", project_id=pid, chapter_id=cid)["items"]
+                self.assertEqual(len(hist_items), 1)
+                self.assertEqual(hist_items[0]["kind"], "audit_repair")
+                self.assertIn("闭环外科修补", hist_items[0]["title"])
+                import json as _json
+                saved = _json.loads(hist_items[0]["content"]) if isinstance(hist_items[0]["content"], str) else hist_items[0]["content"]
+                self.assertEqual(saved["patches_applied"], 1)
+                self.assertEqual(saved["skipped_count"], 0)
+                self.assertGreater(saved["preservation_ratio"], 0.65)
+                self.assertEqual(len(saved["applied_patches"]), 1)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+    def test_drought_and_market_intel_prompt_hygiene(self):
+        import os
+        base = os.path.join(os.path.dirname(__file__), "..", "app", "services")
+        with open(os.path.join(base, "book_drought_service.py"), encoding="utf-8") as f:
+            drought_src = f.read()
+        with open(os.path.join(base, "market_intel_service.py"), encoding="utf-8") as f:
+            market_src = f.read()
+        self.assertIn("严禁空洞套话与脱离输入数据的臆造数字", drought_src)
+        self.assertIn("忌硬塞降智打脸", market_src)
+        self.assertNotIn("第3章首轮打脸与大地图钩子", market_src)
+        self.assertIn("严禁章章硬套打脸公式", market_src)
+
+
+    def test_trend_deconstruct_prompt_hygiene(self):
+        import os
+        p = os.path.join(os.path.dirname(__file__), "..", "app", "services", "trend_deconstruct_service.py")
+        with open(p, encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("脑洞发育/奇观演化/群像日常/悬疑解密/收益结算", src)
+        self.assertGreaterEqual(src.count("【证据锚定铁律】"), 2)
+        self.assertIn("严禁空洞套话与脱离输入盘面的臆造指标", src)
+        self.assertIn("严禁编造原文未出现的年份、日期、编号或包装标签", src)
+
+    def test_break_long_paragraphs_lossless_guard(self):
+        from app.services.moshu_service import break_long_paragraphs
+        normal = "第一段正常长度。\n\n第二段也完全正常，不该被拆分。"
+        self.assertEqual(break_long_paragraphs(normal), normal)
+        wall = "夜色沉了下来，雨点顺着铁皮雨棚不断滚落。" * 15
+        self.assertGreater(len(wall), 280)
+        out = break_long_paragraphs(wall)
+        self.assertGreater(len(out.split("\n")), 1)
+        self.assertEqual("".join(out.split("\n")), wall)
+        self.assertTrue(all(len(p) <= 220 for p in out.split("\n")))
+        quoted = '他说：“第一句话很长。第二句话也很长！”然后他停顿了一下。' * 12
+        qout = break_long_paragraphs(quoted)
+        self.assertEqual("".join(qout.split("\n")), quoted)
+        for seg in qout.split("\n"):
+            self.assertEqual(seg.count('“'), seg.count('”'))
+
+
+    def test_backend_static_system_prompt_purity(self):
+        import os, re
+        app_dir = os.path.join(os.path.dirname(__file__), "..", "app")
+        allowed_exprs = {"POSITIVE_CRAFT_EXAMPLES[0]", "plastic_example", "platinum_example"}
+        fstr_assign_re = re.compile(r'^\s*system(?:_prompt)?\s*=\s*f(["\']{1,3})(.*)', re.DOTALL)
+        inline_role_re = re.compile(r'["\']role["\']\s*:\s*["\']system["\'].*?\bf["\']')
+        violations = []
+        for sub in ("services", "routers"):
+            d = os.path.join(app_dir, sub)
+            if not os.path.isdir(d):
+                continue
+            for fn in sorted(os.listdir(d)):
+                if not fn.endswith(".py"):
+                    continue
+                path = os.path.join(d, fn)
+                with open(path, encoding="utf-8") as f:
+                    lines = f.read().splitlines()
+                for idx, line in enumerate(lines):
+                    if inline_role_re.search(line):
+                        violations.append(f"{sub}/{fn}:{idx+1}: inline f-string system role")
+                    m = re.match(r'^\s*system(?:_prompt)?\s*=\s*f(["\']{1,3})', line)
+                    if m:
+                        delim = m.group(1)
+                        chunk = line[m.end():]
+                        j = idx
+                        while delim not in chunk and j + 1 < len(lines):
+                            j += 1
+                            chunk += "\n" + lines[j]
+                        body = chunk.split(delim, 1)[0]
+                        for expr in re.findall(r'\{([^{}]+)\}', body):
+                            if expr.strip() not in allowed_exprs:
+                                violations.append(f"{sub}/{fn}:{idx+1}: disallowed {{{expr.strip()}}}")
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_core_moshu_helpers_edge_cases(self):
+        from app.services import moshu_service as ms
+        edges = ["", "   \n\t  ", "a", "。", "……！？，；：“”"]
+        for s in edges:
+            self.assertEqual(ms.break_long_paragraphs(s), s)
+            self.assertEqual(ms.extract_overused_phrases_local(s), [])
+            de_ai = ms.run_de_ai_check(s)
+            self.assertEqual(de_ai.get("score"), 100)
+            self.assertIsInstance(ms.resolve_genre_track(s).get("key"), str)
+            self.assertTrue(len(ms.detect_chapter_type(s)) > 0)
+            msgs = ms.build_audit_repair_messages(s, [])
+            self.assertEqual(len(msgs), 2)
+            self.assertEqual(msgs[0]["role"], "system")
+
+    def test_suspense_mystery_generic_keywords(self):
+        from app.services.moshu_service import resolve_genre_track
+        for label in ("死亡游戏", "轮回游戏", "规则怪谈", "密室逃生", "刑侦探案", "罪案推理"):
+            self.assertEqual(resolve_genre_track(label)["key"], "suspense_mystery", label)
+        self.assertEqual(resolve_genre_track("全民领主种田")["key"], "brainhole_farming")
+        self.assertEqual(resolve_genre_track("玄幻修真")["key"], "upgrade_thrill")
+
+
+    def test_backend_multiline_system_purity(self):
+        import glob, re
+        from pathlib import Path
+        base = Path(__file__).resolve().parent.parent / "app"
+        files = sorted(glob.glob(str(base / "services" / "*.py")) + glob.glob(str(base / "routers" / "*.py")))
+        blk_re = re.compile(r'[\x27\x22]role[\x27\x22]\s*:\s*[\x27\x22]system[\x27\x22].*?\}', re.S)
+        dyn_re = re.compile(r'f[\x27\x22]\x7c\.format\(')
+        total = 0
+        leaks = []
+        for fp in files:
+            s = Path(fp).read_text(encoding="utf-8")
+            for m in blk_re.finditer(s):
+                total += 1
+                if dyn_re.search(m.group(0)):
+                    ln = s[:m.start()].count("\n") + 1
+                    leaks.append(f"{Path(fp).name}:{ln}")
+        self.assertGreater(total, 20)
+        self.assertEqual(leaks, [])
+
+    def test_inline_action_length_targets_and_static_system(self):
+        from app.services.moshu_service import build_inline_action_messages
+        sel = "林舟把两块灵石推到柜沿，说：“剩下的三块，三天后补齐。”掌柜冷哼一声，把油纸包扔了过来。"
+        m_exp = build_inline_action_messages("expand_detail", sel, "", "", "")
+        m_rxn = build_inline_action_messages("add_reaction", sel, "", "", "")
+        m_exp2 = build_inline_action_messages("expand_detail", sel * 4, "", "", "")
+        self.assertEqual(m_exp[0]["content"], m_exp2[0]["content"])
+        self.assertEqual(m_exp[0]["content"], m_rxn[0]["content"])
+        self.assertIn("字数目标：约 79~110 字", m_exp[1]["content"])
+        self.assertIn("字数目标：约 124~164 字", m_rxn[1]["content"])
+        m_sh = build_inline_action_messages("shorten_pace", sel, "", "", "")
+        m_rw = build_inline_action_messages("rewrite_variants", sel, "", "", "")
+        m_cf = build_inline_action_messages("check_conflict", sel, "", "", "")
+        self.assertEqual(m_exp[0]["content"], m_sh[0]["content"])
+        self.assertEqual(m_exp[0]["content"], m_rw[0]["content"])
+        self.assertIn("字数目标：约 22~31 字", m_sh[1]["content"])
+        self.assertNotIn("字数目标", m_rw[1]["content"])
+        self.assertIn("直接输出核查结论", m_cf[0]["content"])
+        self.assertNotEqual(m_exp[0]["content"], m_cf[0]["content"])
+
+    def test_chapter_outline_ledger_unit_locking_and_static_system(self):
+        from app.services.moshu_service import build_chapter_outline_messages
+        p = {"title": "潮钟当铺", "genre": "悬疑灵异 / 规则怪谈"}
+        m_no = build_chapter_outline_messages(p, 2, "", "", ledger_text="")
+        m_yes = build_chapter_outline_messages(p, 2, "", "", ledger_text="银元：2 枚")
+        self.assertEqual(m_no[0]["content"], m_yes[0]["content"])
+        self.assertNotIn("禁止自行改称近义词", m_no[1]["content"])
+        self.assertIn("严格沿用账本/设定原文的货币与资源单位名称，禁止自行改称近义词", m_yes[1]["content"])
+
+    def test_batch_and_single_outline_skip_whitespace_ledger(self):
+        from app.services.moshu_service import build_chapter_outline_messages, build_batch_chapter_outlines_messages
+        p = {"title": "潮钟当铺", "genre": "悬疑灵异 / 规则怪谈"}
+        m_s_ws = build_chapter_outline_messages(p, 2, "", "", ledger_text="   \n\t  ")
+        m_b_ws = build_batch_chapter_outlines_messages(p, 2, 3, "", ledger_text="   \n ")
+        m_b_yes = build_batch_chapter_outlines_messages(p, 2, 3, "", ledger_text="银元：2 枚")
+        self.assertNotIn("禁止自行改称近义词", m_s_ws[1]["content"])
+        self.assertNotIn("禁止自行改称近义词", m_b_ws[1]["content"])
+        self.assertIn("严格沿用账本/设定原文的货币与资源单位名称，禁止自行改称近义词", m_b_yes[1]["content"])
+        self.assertEqual(m_b_ws[0]["content"], m_b_yes[0]["content"])
+
+    def test_audit_repair_supports_de_ai_craft_category_with_static_system(self):
+        from app.services.moshu_service import build_audit_repair_messages
+        ma = build_audit_repair_messages("他停下脚步。", [{"severity": "low", "category": "去AI", "issue": "替换高频套话：她顿了顿", "evidence": "她顿了顿"}], genre="悬疑")
+        mb = build_audit_repair_messages("另一段。", [{"severity": "medium", "category": "物态伤势", "issue": "银元重复收回"}], genre="玄幻")
+        self.assertEqual(ma[0]["content"], mb[0]["content"])
+        self.assertIn("去AI", ma[0]["content"])
+        self.assertIn("logic|craft", ma[0]["content"])
+        self.assertIn("她顿了顿", ma[1]["content"])
+
+    def test_filter_audit_repair_issues_drops_unlisted_low_other_and_keeps_de_ai(self):
+        from app.services.moshu_service import filter_audit_repair_issues
+        out = filter_audit_repair_issues([
+            {"severity": "low", "category": "其他", "issue": "忽略项"},
+            {"severity": "low", "category": "去AI", "issue": "替换套话：她顿了顿"},
+            {"severity": "medium", "category": "其他", "issue": "中优保留"},
+        ])
+        self.assertEqual(len(out), 2)
+        self.assertEqual([x["category"] for x in out], ["去AI", "其他"])
+        self.assertEqual(filter_audit_repair_issues([{"severity": "low", "category": "其他", "issue": "忽略"}]), [])
+
+    def test_beat_expand_locks_ledger_unit_names_and_skips_whitespace(self):
+        from app.services.moshu_service import build_beat_expand_messages
+        kw = dict(
+            beat={"index": 1, "title": "夜查", "goal": "核账", "word_target": 600},
+            beat_index=0, total_beats=1, written_so_far="", platform_style="起点",
+            style_block="", character_matrix="", lorebook_text="", benchmark_guide="",
+            genre="历史权谋",
+        )
+        m_ws = build_beat_expand_messages(ledger_text="   \n\t  ", **kw)
+        m_yes = build_beat_expand_messages(ledger_text="漕银：12两", **kw)
+        self.assertEqual(m_ws[0]["content"], m_yes[0]["content"])
+        self.assertNotIn("禁止自行改称近义词", m_ws[-1]["content"])
+        self.assertIn("严格沿用账本/设定原文的货币与资源单位名称，禁止自行改称近义词", m_yes[-1]["content"])
+
+    def test_close_loop_audit_strips_whitespace_ledger(self):
+        from app.services.moshu_service import build_close_loop_audit_messages
+        msgs = build_close_loop_audit_messages("测试", 1, "正文内容。", "", "", ledger_text="   \n\t  ")
+        self.assertIn("（暂无）", msgs[-1]["content"])
+
+    def test_director_pipeline_strips_whitespace_context_blocks(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        from app.services import agent_pipeline
+        captured = []
+        async def fake_cc(messages, **kwargs):
+            captured.append(messages)
+            return "{}"
+        with patch.object(agent_pipeline, "chat_completion", side_effect=fake_cc):
+            asyncio.run(agent_pipeline.run_director_pipeline(
+                "他推门而入，灯芯微晃。",
+                graph_context="   \n  ",
+                character_matrix="\t  ",
+                world_bible="  \n",
+                ledger_text="   ",
+                style_fingerprint=" \t ",
+                auto_patch=False,
+            ))
+        self.assertTrue(captured)
+        for msgs in captured:
+            joined = "\n".join(str(m.get("content", "")) for m in msgs)
+            self.assertNotIn("【本书目标文风规范参考】", joined)
+            self.assertNotIn("【关键设定与图谱约束", joined)
+            self.assertNotIn("【文风规范】", joined)
+        critic_user = next(m[1]["content"] for m in captured if "主角数值与资产硬账本" in m[1]["content"])
+        self.assertGreaterEqual(critic_user.count("（暂无）"), 3)
+
+    def test_json_utils_and_self_rag_narrow_json_exceptions(self):
+        from app.services.json_utils import parse_json_robust
+        self.assertIsNone(parse_json_robust(chr(123)+"bad json"))
+        self.assertEqual(parse_json_robust(chr(123)+chr(34)+"a"+chr(34)+": 1,"+chr(125)), {"a": 1})
+        self.assertEqual(parse_json_robust(chr(123)+chr(34)+"a"+chr(34)+": [1, 2"), {"a": [1, 2]})
+
+
+    def test_extract_report_fusion_lines_real_schema_and_poisons(self):
+        from app.services.market_intel_service import extract_report_fusion_lines
+        sample = {
+            "summary_verdict": "节奏克制但信息差拉满",
+            "commercial_packaging": {"logline": "旧案账房逆查全城", "goldfinger_grade": "A", "goldfinger_loop": "验伪得线索并耗费声望"},
+            "world_and_characters": {"protagonist_profile": "冷静小吏", "world_hook": "大案连环"},
+            "pacing_and_expectation": {"climax_cycle": "三章一反转"},
+            "reusable_formulas": ["账目缺口->暗查->反制"],
+            "reader_feedback_audit": {"poison_points": [{"issue": "前期降智反派过多"}]},
+            "opening_hook": "SHOULD_NOT_BE_READ",
+        }
+        lines = extract_report_fusion_lines(sample)
+        joined = " ".join(lines)
+        self.assertIn("节奏克制但信息差拉满", joined)
+        self.assertIn("验伪得线索并耗费声望", joined)
+        self.assertIn("三章一反转", joined)
+        self.assertIn("前期降智反派过多", joined)
+        self.assertNotIn("SHOULD_NOT_BE_READ", joined)
+
+    def test_fusion_refine_static_system_and_preserves_fields(self):
+        import asyncio, json
+        from unittest.mock import patch
+        from app.routers import rag as rag_router
+        captured = []
+        async def fake_cc(messages, **kwargs):
+            captured.append(messages)
+            n = 1 if "1 套" in messages[1]["content"] else 2
+            props = [{"title": f"新书{i}", "genre": "悬疑", "logline": "l", "goldfinger": "g", "conflict": "c", "fusion_notes": "fn", "viability_score": 84, "risk_audit": "注意后期节奏"} for i in range(n)]
+            return json.dumps({"proposals": props}, ensure_ascii=False)
+        p0 = {"title": "A", "genre": "悬疑", "logline": "la", "goldfinger": "ga", "conflict": "ca", "fusion_notes": "fna", "viability_score": 80, "risk_audit": "ra"}
+        p1 = {"title": "B", "genre": "历史", "logline": "lb", "goldfinger": "gb", "conflict": "cb", "fusion_notes": "fnb", "viability_score": 78, "risk_audit": "rb"}
+        from unittest.mock import MagicMock
+        fake_cur = MagicMock(); fake_cur.lastrowid = 1
+        fake_conn = MagicMock(); fake_conn.execute.return_value = fake_cur
+        from contextlib import contextmanager
+        @contextmanager
+        def fake_db(): yield fake_conn
+        with patch.object(rag_router, "chat_completion", side_effect=fake_cc), patch.object(rag_router, "db_session", fake_db):
+            r1 = asyncio.run(rag_router.refine_fusion_proposals(rag_router.FusionRefineRequest(proposals=[p0, p1], selected_indices=[0], instruction="加强代价", source_books=["甲"])))
+            r2 = asyncio.run(rag_router.refine_fusion_proposals(rag_router.FusionRefineRequest(proposals=[p0, p1], selected_indices=[0, 1], instruction="加强代价", source_books=["甲"])))
+        self.assertEqual(captured[0][0]["content"], captured[1][0]["content"])
+        self.assertIn("viability_score", captured[0][0]["content"])
+        self.assertIn("risk_audit", captured[0][0]["content"])
+        self.assertEqual(r1["proposals"][0]["viability_score"], 84)
+        self.assertEqual(r1["proposals"][0]["risk_audit"], "注意后期节奏")
+        self.assertEqual(r1["proposals"][1]["title"], "B")
+        self.assertEqual(len(r2["proposals"]), 2)
+
+    def test_outline_stage_slice_and_assemble_writer_memory(self):
+        import os, tempfile
+        from unittest.mock import patch
+        from app import database as db_mod
+        from app.services import memory_service
+        total = nl_join = chr(10).join([
+            "# 总大纲",
+            "## 黄金三章",
+            "| 章节 | 核心冲突 |",
+            "| --- | --- |",
+            "| 第1章 | 退婚逼压，觉醒残鼎 |",
+            "| 第2章 | 宗门小比，藏拙反制 |",
+            "| 第3章 | 秘境异变，首获线索 |",
+            "## 长期主线",
+            "主线推进至九霄天庭。",
+        ])
+        vols = chr(10).join([
+            "## 第一卷：微末起势",
+            "### 阶段一（第1-10章）：入局破局",
+            "主角在底层坊市借残鼎立稳脚跟。",
+            "### 阶段二（第11-20章）：外门风云",
+            "夺得外门大比资格并查明家族内鬼。",
+        ])
+        s_ch1 = memory_service.select_outline_stage_slice(total, vols, 1)
+        self.assertIn("阶段一（第1-10章）", s_ch1)
+        self.assertIn("退婚逼压，觉醒残鼎", s_ch1)
+        long_vols = vols + chr(10) + ("阶段铺垫细节。" * 40)
+        s_ch15 = memory_service.select_outline_stage_slice(total, vols, 15)
+        self.assertIn("阶段二（第11-20章）", s_ch15)
+        s_long_15 = memory_service.select_outline_stage_slice(total, vols.replace("### 阶段一（第1-10章）：入局破局", "### 阶段一（第1-10章）：入局破局" + chr(10) + ("无关铺垫。" * 60)), 15, max_chars=260)
+        self.assertIn("阶段二（第11-20章）", s_long_15)
+        self.assertLessEqual(len(s_long_15), 260)
+        with tempfile.TemporaryDirectory() as td:
+            tmp_db = os.path.join(td, "test_moshu.db")
+            with patch.object(db_mod, "DB_PATH", tmp_db):
+                db_mod.init_db()
+                with db_mod.db_session() as conn:
+                    cur = conn.execute("INSERT INTO projects (title, genre, total_outline, volume_outlines, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", ("测试书", "玄幻", total, vols, "2026-12-26T00:00:00", "2026-12-26T00:00:00"))
+                    pid = cur.lastrowid
+                    ccur = conn.execute("INSERT INTO chapters (project_id, chapter_num, title, outline, content, updated_at) VALUES (?, ?, ?, ?, ?, ?)", (pid, 2, "藏拙", "小比反制", "", "2026-12-26T00:00:00"))
+                    cid = ccur.lastrowid
+                mem_on = memory_service.assemble_writer_memory(project_id=pid, chapter_id=cid, chapter_outline="小比反制", draft_text="", instruction="扩写", include_outline_context=True)
+                self.assertIn("阶段一（第1-10章）", mem_on.get("outline_stage_context", ""))
+                self.assertIn("宗门小比，藏拙反制", mem_on.get("outline_stage_context", ""))
+                mem_off = memory_service.assemble_writer_memory(project_id=pid, chapter_id=cid, chapter_outline="小比反制", draft_text="", instruction="润色", include_outline_context=False)
+                self.assertEqual(mem_off.get("outline_stage_context", ""), "")
+
+    def test_prompts_forbid_forced_micro_actions(self):
+        from pathlib import Path
+        from app.services import moshu_service
+        msgs = moshu_service.build_asset_messages({"title": "测试书", "genre": "都市", "target_platform": "番茄"}, "character_matrix", "")
+        char_prompt = chr(10).join(m.get("content", "") for m in msgs)
+        self.assertNotIn("每次出场必带", char_prompt)
+        self.assertIn("严禁设定习惯性小动作/手部动作", char_prompt)
+        self.assertIn("严禁设定口头禅/口癖", char_prompt)
+        writer_src = (Path(__file__).resolve().parents[1] / "app" / "routers" / "writer.py").read_text(encoding="utf-8")
+        self.assertNotIn("每轮台词必须夹带", writer_src)
+
+    def test_engine_rules_json_parity(self):
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[2]
+        shared_bytes = (root / "shared" / "engine_rules.json").read_bytes()
+        mobile_bytes = (root / "mobile_app" / "assets" / "engine_rules.json").read_bytes()
+        self.assertEqual(shared_bytes, mobile_bytes)
+        self.assertIn("搓了搓手指", shared_bytes.decode("utf-8"))
+
+    def test_beat_sheet_prompt_budget_stays_compact_and_static_system(self):
+        from app.services import moshu_service
+        big_wb = "## 世界观规则" + chr(10) + ("灵气与境界设定细节。" * 800)
+        big_cm = "## 角色卡" + chr(10) + ("陈砚务实算账不设习惯性微动作。" * 700)
+        big_ol = "【总纲·黄金三章锚点】" + chr(10) + "第1章 废矿破局" + chr(10) + ("后续卷铺垫。" * 300)
+        big_ch = "# 第1章 节拍表" + chr(10) + ("冲突推进节点。" * 300)
+        big_dr = "已有正文草稿段落。" * 400
+        m1 = moshu_service.build_writer_messages(mode="beat_sheet", platform_style="fanqie_fast", reference_focus="", target_words=2000, instruction="", draft_text=big_dr, selected_text="", chapter_outline=big_ch, reference_snippets=[], world_bible=big_wb, character_matrix=big_cm, outline_context=big_ol, genre="玄幻")
+        m2 = moshu_service.build_writer_messages(mode="beat_sheet", platform_style="qidian_classic", reference_focus="", target_words=3500, instruction="加强节奏", draft_text=big_dr, selected_text="", chapter_outline="第2章", reference_snippets=[], world_bible=big_wb, character_matrix=big_cm, outline_context=big_ol, genre="玄幻")
+        self.assertEqual(m1[0]["content"], m2[0]["content"])
+        tot1 = sum(len(m["content"]) for m in m1)
+        self.assertLessEqual(tot1, 6800)
+        self.assertIn("第1章 废矿破局", m1[1]["content"])
+
+    def test_writer_complete_task_persists_history_and_result(self):
+        from pathlib import Path
+        src = (Path(__file__).resolve().parents[1] / "app" / "routers" / "writer.py").read_text(encoding="utf-8")
+        self.assertIn("writer_generate:director_craft", src)
+        self.assertIn("writer_generate:{payload.mode}", src)
+        self.assertIn(chr(34).join(["result={", "content", ": final_full"]), src)
+        self.assertIn(chr(34).join(["result={", "content", ": final_text"]), src)
+        self.assertIn("save_ai_history(", src)
+
+    def test_beat_sheet_replaces_outline_preserves_content_and_backs_up_snapshot(self):
+        import asyncio
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from app import database
+        from app.models import WriterGenerateRequest
+        from app.routers import writer as writer_router
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "test.db"
+            with mock.patch.object(database, "DB_PATH", db_path):
+                database.init_db()
+                with database.db_session() as conn:
+                    conn.execute(
+                        "INSERT INTO projects (id, title, genre, character_matrix, world_bible, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (99, "测试书", "玄幻", "主角：秦朗，性格务实。", "世界观测试", "2026-12-27T00:00:00", "2026-12-27T00:00:00"),
+                    )
+                    conn.execute(
+                        "INSERT INTO chapters (id, project_id, chapter_num, title, outline, content, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (999, 99, 1, "第1章", "OLD_OUTLINE_WITH_LINYUE", "EXISTING_PROSE_KEEP_ME", "2026-12-27T00:00:00"),
+                    )
+                    conn.commit()
+
+                class _FakeReq:
+                    async def is_disconnected(self):
+                        return False
+
+                async def _fake_stream(*args, **kwargs):
+                    yield "# 新节拍表\n"
+                    yield "秦朗按计划入城。\n【骨架完】"
+
+                async def _run():
+                    req = WriterGenerateRequest(
+                        project_id=99,
+                        chapter_id=999,
+                        mode="beat_sheet",
+                        chapter_outline="OLD_OUTLINE_WITH_LINYUE",
+                        draft_text="EXISTING_PROSE_KEEP_ME",
+                        target_words=2000,
+                    )
+                    with mock.patch.object(writer_router, "stream_chat_completion", side_effect=_fake_stream):
+                        resp = await writer_router.generate_content(req, _FakeReq())
+                        events = []
+                        async for chunk in resp.body_iterator:
+                            s = chunk.decode("utf-8") if isinstance(chunk, (bytes, bytearray)) else str(chunk)
+                            for line in s.splitlines():
+                                if line.startswith("data: "):
+                                    events.append(json.loads(line[6:]))
+                        return events
+
+                events = asyncio.run(_run())
+                done_ev = [e for e in events if e.get("type") == "done"][-1]
+                self.assertTrue(done_ev.get("outline_persisted"))
+                self.assertIn("秦朗按计划入城", done_ev.get("content", ""))
+
+                with database.db_session() as conn:
+                    ch = conn.execute("SELECT outline, content FROM chapters WHERE id = 999").fetchone()
+                    self.assertEqual(ch["outline"], "# 新节拍表\n秦朗按计划入城。\n【骨架完】")
+                    self.assertEqual(ch["content"], "EXISTING_PROSE_KEEP_ME")
+                    hist_kinds = [r["kind"] for r in conn.execute("SELECT kind FROM ai_generation_history WHERE chapter_id = 999").fetchall()]
+                    self.assertIn("chapter_outline_snapshot", hist_kinds)
+                    self.assertIn("writer_generate:beat_sheet", hist_kinds)
+                    bt = conn.execute("SELECT result_json FROM background_tasks ORDER BY rowid DESC LIMIT 1").fetchone()
+                    res_obj = json.loads(bt["result_json"])
+                    self.assertTrue(res_obj.get("outline_persisted"))
+
+        fe_src = (Path(__file__).resolve().parents[2] / "frontend" / "src" / "components" / "WriterWorkbench.tsx").read_text(encoding="utf-8")
+        self.assertIn("mode !== 'partial_rewrite' && mode !== 'beat_sheet' && !appendMode", fe_src)
+        self.assertNotIn("setChapterOutline((prev) => (prev ? prev + p.content : p.content))", fe_src)
+        self.assertIn("setChapterOutline(generated);", fe_src)

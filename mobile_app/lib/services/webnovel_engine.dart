@@ -230,6 +230,7 @@ class WebnovelEngine {
 
   static List<String> _genreTrackOrder = [
     'suspense_mystery',
+    'brainhole_farming',
     'history_intrigue',
     'character_romance',
     'urban_brainhole',
@@ -239,30 +240,119 @@ class WebnovelEngine {
   static Map<String, Map<String, dynamic>> _genreTracks = {
     'suspense_mystery': {
       'label': '悬疑诡异',
-      'keywords': ['悬疑', '诡异', '怪谈', '民俗', '克苏鲁', '无限流', '灵异', '推理', '惊悚', '规则'],
+      'keywords': ['悬疑', '诡异', '怪谈', '民俗', '克苏鲁', '无限流', '灵异', '推理', '惊悚', '规则', '死亡游戏', '轮回游戏', '规则怪谈', '逃生', '刑侦', '罪案', '密室', '探案'],
       'craft_rule': '【题材看点：悬疑诡异】以感官异常细节、信息严格留白与逻辑推演制造压迫感；禁止爽文式嘴炮说教与廉价“全场震惊”，危险须通过环境异变与规则代价体现。',
+      'outline_hint': '控制信息逐步揭露与规则代价递进，严禁过早剧透谜底或强行插入无脑打脸。',
+    },
+    'brainhole_farming': {
+      'label': '全民脑洞/演化',
+      'keywords': ['全民', '神域', '神祇', '地仙', '福地', '造化', '体内世界', '洪荒', '种田', '领主', '御兽', '变异', '词条', '演化', '面板', '抽卡', '发育'],
+      'craft_rule': '【题材看点：全民脑洞/演化】主打轻快人味、奇观脑洞与高频正向反馈！核心看点是“反常规体系/变异词条/体内演化/经营建设”的具象画面与收益落袋；允许鲜活贴身的心理吐槽与损友互怼；金手指觉醒、变异词条或收益结算时必须用独立短面板块显性呈现（如【词条名：效果/代价】，禁仅用比喻隐写、禁无意义小数堆砌），忌苦大仇深、忌硬套冷血黑市腔。',
+      'outline_hint': '按“脑洞/觉醒切入 -> 推演变异或奇观具象化 -> 收益落袋/反差爽感 -> 新演化悬念钩子”推进；允许纯发育脑洞章与轻喜剧日常调剂章，严禁章章硬塞路人降智嘲讽打脸。',
     },
     'history_intrigue': {
       'label': '历史权谋',
-      'keywords': ['历史', '架空', '权谋', '朝堂', '谍战', '争霸', '种田', '官场', '三国', '大明', '大唐'],
+      'keywords': ['历史', '架空', '权谋', '朝堂', '谍战', '争霸', '官场', '三国', '汉末', '大明', '大唐', '大宋', '入宋', '宋朝', '北宋', '南宋', '清末'],
       'craft_rule': '【题材看点：历史权谋】严守时代器物、制度与称谓考据，杜绝现代网络热梗；冲突立足派系利益算计与台词潜台词，用蝴蝶效应与局势博弈推进，反派须智商在线。',
+      'outline_hint': '围绕利益格局、借势制衡与局势推演拆解镜头，对手必须具备正常政治逻辑。',
     },
     'urban_brainhole': {
       'label': '都市脑洞',
       'keywords': ['都市', '脑洞', '职场', '商战', '文娱', '神豪', '黑科技', '年代', '日常', '鉴宝'],
-      'craft_rule': '【题材看点：都市脑洞】扎根现代生活烟火气与真实物价/职场细节；核心看点在于“反常金手指如何改变人与人的利益、地位和情感关系”，节奏轻快可带克制生活吐槽。',
+      'craft_rule': '【题材看点：都市脑洞】扎根现代生活烟火气与真实物价/职场细节；核心看点在于“反常金手指如何改变人与人的利益、地位和情感关系”，节奏轻快有鲜活人味与克制生活吐槽。',
+      'outline_hint': '突出接地气现实细节与反常脑洞的反差感，每章落到真实人际/利益变化或生活趣味推进。',
     },
     'character_romance': {
       'label': '情感群像',
       'keywords': ['言情', '甜宠', '轻小说', '宫斗', '宅斗', '治愈', '女频', '恋爱', '现言', '古言'],
-      'craft_rule': '【题材看点：情感群像】重人物关系推拉、情绪克制留白与各自独立弧光；用微动作、视线落点与生活细节承载心动或暗涌，严禁生硬套用粗暴打脸模板。',
+      'craft_rule': '【题材看点：情感群像】重人物关系推拉、情绪克制留白与各自独立弧光；用自然的动作反应、视线落点与生活细节承载心动或暗涌，严禁生硬套用粗暴打脸模板。',
+      'outline_hint': '聚焦人物立场碰撞、潜台词试探与关系微位移，严禁工具人降智挑衅。',
     },
     'upgrade_thrill': {
-      'label': '升级爽文',
+      'label': '经典玄幻/升级',
       'keywords': ['玄幻', '仙侠', '高武', '修真', '武道', '系统', '战神', '末世', '科幻', '奇幻', '同人'],
-      'craft_rule': '【题材看点：升级爽文】围绕“信息差落差 + 资源/实力实质兑现”推进；配角与反派须有真实利益动机，忌无脑挑衅；爽点落在实际收获与对方态度被迫转向。',
+      'craft_rule': '【题材看点：经典玄幻/升级】兼具“清晰成长目标感 + 丰沛情绪张力 + 大场面呼吸感”！允许克制且带人格温度的内心戏与环境烘托，长句蓄势、短句爆破；配角与反派须有真实利益立场，爽点落在实力实质突破、多回合攻防递进与旁人态度被迫转向，杜绝面瘫冷血复读。',
+      'outline_hint': '按章节定位灵活选择“蓄势铺垫 / 奇遇突破 / 强强交锋 / 逆袭兑现”，保留层层叠浪的压迫与爆发呼吸感，标注【实质收获点】与【下幕期待钩子】。',
     },
   };
+
+  static Map<String, List<String>> _trackCraftExamples = {
+    'brainhole_farming': [
+      '僵硬冷面（禁止）：“他面无表情地审视着变异结果，心中暗道这很有趣。随后他缓缓抬手，运转效率提升了0.42%，空气仿佛凝固。”',
+      '脑洞人味（效仿）：“他盯着神域里那群举着锄头开会的蜜蜂，整个人都沉默了。别人的眷族辛辛苦苦采蜜，他家这群玩意儿居然在研究怎么搞流水线？行吧，只要不罢工，【血糯米·变异】照样往里砸！”',
+    ],
+    'upgrade_thrill': [
+      '干瘪播报（禁止）：“他脸色铁青，心中无比愤怒，一拳挥出，能量波动极其恐怖，众人纷纷倒吸一口凉气，全场哗然。”',
+      '热血张力（效仿）：“第一重浪涛刚被砸碎，空中已卷起更狂暴的第二重、第三重！两道身影越打越高，衣袍猎猎作响。他咽下喉头翻涌的血腥气，反手引动体内新生的灵涡——既然同辈称你无敌，今天便拿你来试我这刚成的九重劲！”',
+    ],
+    'urban_brainhole': [
+      '悬浮套壳（禁止）：“他嘴角微微上扬，眼中闪过一丝不屑，缓缓吐出一口浊气，觉得这些俗人根本不懂自己的高度。”',
+      '烟火反差（效仿）：“房东刚把涨租通知拍在门上，手机就弹出银行入账提醒——六位数，还是税后。他低头看了眼手里的两块钱豆浆，忽然笑出声：‘王叔，退押金吧，下个月我买你对门那栋。’”',
+    ],
+    'history_intrigue': [
+      '现代出戏（禁止）：“他眼神微眯，冷笑一声：‘这波局势我拿捏了。’众人倒吸一口凉气，气氛瞬间压抑。”',
+      '权谋潜台词（效仿）：“他将盐引折子轻轻搁在炭盆边，并不点破，只问：‘户部去岁亏空三十万两，不知张大人这笔账，是想在御前算，还是在江南算？’席间一时只剩炭火噼啪。”',
+    ],
+    'suspense_mystery': [
+      '口水吓人（禁止）：“走廊阴森恐怖，他感到一阵强烈的恐惧，心中涌起一股寒意，仿佛有什么可怕的东西正在靠近。”',
+      '规则压迫（效仿）：“墙上的挂钟停在十一点五十九分，可走廊尽头却传来了整点报时的钟声。更糟的是，镜面里自己的影子比他晚半拍才抬起头——那条‘午夜前不可对视’的纸条，正在他掌心发烫。”',
+    ],
+    'character_romance': [
+      '直白标签（禁止）：“她内心无比复杂，思绪万千，感到一阵心痛，却又嘴角微扬掩饰着自己的情绪。”',
+      '克制留白（效仿）：“她替他把披风系带多绕了一圈，指尖擦过他冰凉的领口却没停顿，只垂眼道：‘北境风大，死在半路怪晦气的。’说完转身掀帘，没等他把那句挽留说完。”',
+    ],
+  };
+
+  static const Set<String> _boundaryFuncChars = {
+    '的', '了', '是', '在', '我', '你', '他', '她', '它', '这', '那', '就', '也', '都',
+    '还', '又', '把', '被', '给', '对', '和', '与', '或', '而', '但', '且', '很', '太',
+    '真', '最', '不', '没', '有', '个', '上', '下', '里', '中', '外', '来', '去', '到',
+    '向', '从', '以', '为', '着', '过', '呢', '吧', '吗', '啊', '呀', '哦', '嗯', '嘛',
+    '呗', '啦', '地', '得',
+  };
+
+  static const Map<String, (double, double, double, String)> _chapterPacingProfiles = {
+    '冲突交锋': (0.20, 0.60, 0.20, '快速切入矛盾约 {p} 字 → 核心交锋博弈约 {c} 字 → 结果兑现与钩子约 {h} 字'),
+    '脑洞发育': (0.15, 0.65, 0.20, '引出脑洞/词条契机约 {p} 字 → 演化推演与奇观/吐槽反馈约 {c} 字 → 收益落袋与新悬念约 {h} 字'),
+    '奇观探索': (0.20, 0.55, 0.25, '切入未知空间/规则约 {p} 字 → 奇观展现与步步试探约 {c} 字 → 异变揭晓与悬念钩子约 {h} 字'),
+    '群像日常': (0.25, 0.50, 0.25, '生活/互动起手约 {p} 字 → 性格碰撞与潜台词/损友互怼约 {c} 字 → 暗流伏笔与下章钩子约 {h} 字'),
+  };
+
+  static String detectChapterType({
+    String chapterOutline = '',
+    String extraInstruction = '',
+    String genre = '',
+  }) {
+    final blob = '$chapterOutline\n$extraInstruction'.toLowerCase();
+    final g = genre.toLowerCase();
+    if (const ['日常', '吃饭', '聚会', '闲聊', '休整', '损友', '感情', '互动', '调剂', '拜访', '回村']
+        .any((k) => blob.contains(k))) {
+      return '群像日常';
+    }
+    if (const ['秘境', '遗迹', '禁地', '探索', '怪谈', '规则', '副本', '地宫', '海岛', '星海', '深渊', '调查']
+        .any((k) => blob.contains(k))) {
+      return '奇观探索';
+    }
+    if (const ['词条', '变异', '演化', '种田', '福地', '神域', '眷族', '建造', '发育', '炼丹', '推演', '抽卡', '系统']
+        .any((k) => blob.contains(k))) {
+      return '脑洞发育';
+    }
+    if (const ['对决', '战斗', '交锋', '追杀', '围攻', '大比', '赌斗', '反杀', '冲突', '审讯', '对峙']
+        .any((k) => blob.contains(k))) {
+      return '冲突交锋';
+    }
+    if (const ['全民', '神域', '地仙', '福地', '种田', '领主', '御兽', '造化'].any((k) => g.contains(k))) {
+      return '脑洞发育';
+    }
+    if (const ['悬疑', '诡异', '怪谈', '无限流'].any((k) => g.contains(k))) {
+      return '奇观探索';
+    }
+    return '冲突交锋';
+  }
+
+  static List<String> getTrackCraftExamples(String trackKey) {
+    return List<String>.from(_trackCraftExamples[trackKey] ?? const []);
+  }
 
   static String _softeningAdverbPattern = r'微微|缓缓|不由得|不禁|顿时|仿佛|赫然|极其';
 
@@ -280,7 +370,7 @@ class WebnovelEngine {
     (RegExp(r'眼神微眯|双眼微眯|声音低沉|语气平静|毫无波澜'), '面瘫套壳描写：建议用具体手部动作、停顿或环境声替代'),
     (RegExp(r'心中掀起惊涛骇浪|脑海轰然一震|如遭雷击'), '廉价震惊模板：建议写具体呼吸停滞/手抖/器物掉落'),
     (RegExp(r'缓缓吐出一口浊气|深吸一口气|深吸了一口气'), '高频过渡废话：直接切入下一个动作或台词'),
-    (RegExp(r'脸色铁青|面色阴沉如水|瞳孔骤缩'), '陈旧反应词：建议替换为下颌绷紧/脚步后撤/指尖敲桌等具体反应'),
+    (RegExp(r'脸色铁青|面色阴沉如水|瞳孔骤缩'), '陈旧反应词：建议替换为下颌绷紧/脚步后撤/直接开口反击等具体反应'),
     (RegExp(r'像一把钝刀|如同实质|仿佛某种无形的|像在看一个死人|空气中弥漫着'), '新型AI比喻模板：删去抽象比喻，直接写具体动作或感官声响'),
     (RegExp(r'没有[^。！？\n]{1,6}。没有[^。！？\n]{1,6}。只有'), '伪深沉三连短句排比：合并为自然流畅的动作或对话句'),
     (RegExp(r'一丝不易察觉|某种难以名状|一种诡异的默契'), '抽象修饰起手式：直接写具体的视线、手势或停顿'),
@@ -418,6 +508,20 @@ class WebnovelEngine {
         }
         if (pairs.isNotEmpty) _positiveCraftExamples = pairs;
       }
+      final tEx = decoded['track_craft_examples'];
+      if (tEx is Map && tEx.isNotEmpty) {
+        final nextTEx = <String, List<String>>{..._trackCraftExamples};
+        for (final entry in tEx.entries) {
+          if (entry.value is List) {
+            final list = (entry.value as List)
+                .map((e) => e.toString().trim())
+                .where((s) => s.isNotEmpty)
+                .toList();
+            if (list.isNotEmpty) nextTEx[entry.key.toString()] = list;
+          }
+        }
+        _trackCraftExamples = nextTEx;
+      }
       return true;
     } catch (_) {
       return false;
@@ -428,12 +532,21 @@ class WebnovelEngine {
     return Map<String, double>.from(_samplingProfiles[sceneType.trim().toLowerCase()] ?? _samplingProfiles['global']!);
   }
 
-  static DeAiReport runDeAiCheck(String text) {
+  static DeAiReport runDeAiCheck(
+    String text, {
+    String platformStyle = 'qidian_classic',
+    List<String> ignoreTerms = const [],
+  }) {
     final blacklistPatterns = _blacklistPatterns;
     final psychPatterns = _psychPatterns;
     final endingCliches = _endingCliches;
 
     final cleanChars = countCleanChars(text);
+    final fastMobile = platformStyle == 'fanqie_fast' ||
+        platformStyle == 'feilu_cool' ||
+        platformStyle == 'urban_brainhole';
+    final longParaLimit = fastMobile ? 150 : 220;
+    final longParaPenalty = fastMobile ? 5 : 3;
     final dialogueQuoteReg = RegExp(r'[“「][^”」]*[”」]');
     final softeningReg = RegExp(_softeningAdverbPattern);
     final lines = text.split('\n');
@@ -448,7 +561,7 @@ class WebnovelEngine {
       final trimmed = line.trim();
       if (trimmed.isNotEmpty) {
         nonEmptyLines.add((i + 1, trimmed));
-        if (trimmed.length > 150 && !trimmed.startsWith('#')) {
+        if (trimmed.length > longParaLimit && !trimmed.startsWith('#')) {
           longParaCount++;
         }
       }
@@ -470,13 +583,13 @@ class WebnovelEngine {
       }
     }
 
-    final adverbAllowance = max(2, (cleanChars * 2) ~/ 1000);
+    final adverbAllowance = max(2, (cleanChars * 2.5) ~/ 1000);
     if (softeningMatches.length > adverbAllowance) {
       final excess = softeningMatches.sublist(adverbAllowance);
       hits.add(DeAiHit(
         line: excess.first.$1,
         match: excess.first.$2,
-        tip: '软化副词过量（超出每千字2次阈值 ${excess.length} 处）：检查是否可删去直接写动词',
+        tip: '软化副词过量（超出每千字2.5次阈值 ${excess.length} 处）：检查是否可删去直接写动词',
       ));
     }
 
@@ -554,8 +667,18 @@ class WebnovelEngine {
       }
     }
 
+    final overusedHints = extractOverusedPhrasesLocal(
+      text,
+      minCount: 3,
+      maxItems: 5,
+      ignoreTerms: ignoreTerms,
+    );
+    if (overusedHints.isNotEmpty) {
+      structuralWarnings.add('高频复读短语提示（不扣专有名词）：${overusedHints.join('、')}');
+    }
+
     final penalty = hits.length * 4 +
-        longParaCount * 5 +
+        longParaCount * longParaPenalty +
         endingWarnCount * 15 +
         consecutiveRuns * 6 +
         ((sentLens.length >= 8 && sentStd < 4.5) ? 5 : 0);
@@ -1086,6 +1209,7 @@ class WebnovelEngine {
           'key': key,
           'label': (spec['label'] ?? '').toString(),
           'craft_rule': (spec['craft_rule'] ?? '').toString(),
+          'outline_hint': (spec['outline_hint'] ?? '').toString(),
         };
       }
     }
@@ -1094,6 +1218,7 @@ class WebnovelEngine {
       'key': 'upgrade_thrill',
       'label': (fallback['label'] ?? '升级爽文').toString(),
       'craft_rule': (fallback['craft_rule'] ?? '').toString(),
+      'outline_hint': (fallback['outline_hint'] ?? '').toString(),
     };
   }
 
@@ -1124,40 +1249,53 @@ class WebnovelEngine {
       PlatformStyle.fanficImmersion => '【平台流派：同人原著沉浸】严格贴合原著时间线、战力与角色性格，绝不 OOC。',
     };
     final track = resolveGenreTrack(project?.genre ?? '');
+    final trackKeyForPara = (track['key'] ?? '').toString();
     final fastMobile = platformStyle == PlatformStyle.fanqieFast ||
         platformStyle == PlatformStyle.feiluCool ||
-        platformStyle == PlatformStyle.urbanBrainhole;
-    final maxParaChars = fastMobile ? 85 : 120;
-    final avgPara = fastMobile ? 60 : 85;
-    final estParas = max(3, (max(180, targetWords) / avgPara).round());
-    final paraMin = max(3, (estParas * 0.8).floor());
-    final paraMax = max(paraMin + 2, (estParas * 1.25).ceil());
-    final pair = _positiveCraftExamples[exampleSeed.abs() % _positiveCraftExamples.length];
+        platformStyle == PlatformStyle.urbanBrainhole ||
+        trackKeyForPara == 'brainhole_farming' ||
+        trackKeyForPara == 'urban_brainhole';
+    final maxParaChars = fastMobile ? 65 : 100;
+    final avgPara = fastMobile ? 32 : 56;
+    final estParas = max(4, (max(180, targetWords) / avgPara).round());
+    final paraMin = max(4, (estParas * 0.82).floor());
+    final paraMax = max(paraMin + 3, (estParas * 1.22).ceil());
+    final basePair = _positiveCraftExamples.first;
+    final altIdx = exampleSeed.abs() % _positiveCraftExamples.length;
+    final altPair = altIdx != 0 ? _positiveCraftExamples[altIdx] : null;
 
     final isBeatMode = mode == 'beat_sheet';
-    final prepW = (targetWords * 0.2).round();
-    final climaxW = (targetWords * 0.6).round();
+    final trackKey = (track['key'] ?? 'upgrade_thrill').toString();
+    final trackExamples = getTrackCraftExamples(trackKey);
+    final chapterType = detectChapterType(
+      chapterOutline: chapterOutline,
+      extraInstruction: instruction,
+      genre: project?.genre ?? '',
+    );
+    final pacing = _chapterPacingProfiles[chapterType] ?? _chapterPacingProfiles['冲突交锋']!;
+    final prepW = (targetWords * pacing.$1).round();
+    final climaxW = (targetWords * pacing.$2).round();
     final hookW = max(150, targetWords - prepW - climaxW);
+    final pacingLabel = pacing.$4
+        .replaceAll('{p}', '$prepW')
+        .replaceAll('{c}', '$climaxW')
+        .replaceAll('{h}', '$hookW');
 
     // Pure static system prompt (zero targetWords / mode numbers) so switching modes or word count
     // preserves 100% KV Prefix Cache across continuations and re-rolls.
     final sysSb = StringBuffer();
     if (isBeatMode) {
       sysSb
-        ..writeln('你是职业网文两段式工业化编剧（当前赛道：${track['label']}）。严禁撰写连贯小说正文！')
-        ..writeln(styleGuide)
-        ..writeln(track['craft_rule']!)
+        ..writeln('你是职业网文两段式工业化编剧。严禁撰写连贯小说正文！')
         ..writeln('请仅输出紧扣故事推进、详略得当的结构化章节细纲/节拍骨架，开局直入冲突，不要寒暄。');
     } else {
       sysSb
         ..writeln('你是职业网文白金作家，严格按以下规则直接输出小说正文（禁输出标题、前言或任何解释）：')
         ..writeln('1. 故事推进与行文流畅第一：快速入题、详略得当，过场一笔带过，核心冲突写透；严禁堆砌“半寸/两寸/反复摆弄物件”等无用微细节与“0.00%/零点几”等无意义精确数值。')
-        ..writeln('2. $styleGuide')
-        ..writeln('3. ${track['craft_rule']!}')
-        ..writeln('4. 自然去套壳（关键处利落落笔，禁心理播报与万能比喻）：')
-        ..writeln('   - ${pair.$1}')
-        ..writeln('   - ${pair.$2}')
-        ..writeln('5. 节奏与收尾：单段不超过 $maxParaChars 字；句式自然流畅，台词干脆推进剧情，章尾卡在转折/台词/悬念，禁总结升华。');
+        ..writeln('2. 自然去套壳（关键处利落落笔，禁心理播报与万能比喻）：')
+        ..writeln('   - ${basePair.$1}')
+        ..writeln('   - ${basePair.$2}')
+        ..writeln('3. 节奏与收尾：遵循用户消息中的单段字数上限；句式自然流畅，台词干脆推进剧情，章尾卡在转折/台词/悬念，禁总结升华。');
     }
 
     final queryBlob = '$chapterOutline\n${draftText.length > 800 ? draftText.substring(draftText.length - 800) : draftText}\n$instruction';
@@ -1203,6 +1341,16 @@ class WebnovelEngine {
 
     // === 1. STATIC PREFIX (project/chapter-invariant: byte-identical across continuations & re-rolls) ===
     final userSb = StringBuffer();
+    userSb.writeln('【平台与题材硬规则】赛道：${track['label']}｜$styleGuide\n${track['craft_rule']!}\n单段不超过 $maxParaChars 字，${fastMobile ? '以 1~3 句短段为主（约 20~35 字/段），场景切换/转场时用 1~2 句连贯动作或感官衔接，忌连排 3 段以上单分句碎行' : '短中长错落（约 38~60 字/段），大场面适度中段蓄势、交锋切短段，忌机械碎句断行'}。');
+    if (track['key'] == 'brainhole_farming') {
+      userSb.writeln('【脑洞词条显性呈现】若本拍涉及词条觉醒、演化变异或收益结算，必须单独起行给出简短【词条名：效果/代价】提示块（1~3行以内），忌只用比喻带过、忌堆砌冗长小数属性表。');
+    }
+    if (!isBeatMode && trackExamples.isNotEmpty) {
+      userSb.writeln('【本赛道文风对标范例（学神韵与人味，禁抄剧情）】\n${trackExamples.map((e) => '- $e').join('\n')}');
+    }
+    if (!isBeatMode && altPair != null) {
+      userSb.writeln('【本项目补充去套壳范例】\n- ${altPair.$1}\n- ${altPair.$2}');
+    }
     if (project != null) {
       userSb.writeln('【当前作品】《${project.title}》（${project.genre}）');
       if (project.logline.isNotEmpty) userSb.writeln('核心梗：${_clip(project.logline, 400)}');
@@ -1237,7 +1385,7 @@ class WebnovelEngine {
       userSb.writeln('\n【参考片段（仅学习节奏、动作质感与情绪结构，严禁照抄人名/剧情）】');
       for (int i = 0; i < min(3, referenceChunks.length); i++) {
         final c = referenceChunks[i];
-        userSb.writeln('参考${i + 1}（《${c.bookTitle}》${c.chapterTitle}）：${_clip(c.content, 550)}');
+        userSb.writeln('参考${i + 1}（《${c.bookTitle}》${c.chapterTitle}）：${_clip(c.content, 720)}');
       }
     }
 
@@ -1270,7 +1418,7 @@ class WebnovelEngine {
     if (!isBeatMode) {
       userSb.writeln(
         '\n【落笔前 3 项底线（最高优先级 | 模式：$mode）】\n'
-        '① 故事推进与详略得当：快速入题不水铺垫，目标约 $targetWords 字（建议 $paraMin~$paraMax 个短段；快速切入约 $prepW 字 → 核心推进约 $climaxW 字 → 兑现与钩子约 $hookW 字）；\n'
+        '① 故事推进与详略得当（章型：$chapterType）：快速入题不水铺垫，目标约 $targetWords 字（建议 $paraMin~$paraMax 个短段；$pacingLabel）；\n'
         '② 行文流畅克制无用细节：严禁水“半寸/两寸/反复端茶”微动作与无意义精确小数（如 0.00%），杜绝心理播报与廉价套壳词；\n'
         '③ 结尾卡在实质剧情转折、爆点台词或悬念画面，禁止总结升华句。',
       );
@@ -1293,9 +1441,22 @@ class WebnovelEngine {
     ];
   }
 
-  static List<String> extractOverusedPhrasesLocal(String text, {int minCount = 3, int maxItems = 8}) {
+  static List<String> extractOverusedPhrasesLocal(
+    String text, {
+    int minCount = 3,
+    int maxItems = 8,
+    List<String> ignoreTerms = const [],
+  }) {
     if (text.length < 120) return const [];
     final stopPhrases = _overusedStopPhrases;
+    final cleanIgnore = ignoreTerms
+        .map((e) => e.trim())
+        .where((e) => e.length >= 2)
+        .toSet();
+    final compactLen = countCleanChars(text);
+    final dynMin = compactLen >= 1600
+        ? max(minCount, (compactLen / 550).round())
+        : minCount;
     final counts = <String, int>{};
     for (final m in RegExp(r'[\u4e00-\u9fff]{3,}').allMatches(text)) {
       final run = m.group(0)!;
@@ -1305,11 +1466,18 @@ class WebnovelEngine {
         for (int i = 0; i <= rlen - n; i++) {
           final seg = run.substring(i, i + n);
           if (stopPhrases.contains(seg)) continue;
+          if (_boundaryFuncChars.contains(seg[0]) ||
+              _boundaryFuncChars.contains(seg[seg.length - 1])) {
+            continue;
+          }
+          if (cleanIgnore.any((term) => term == seg || term.contains(seg) || seg.contains(term))) {
+            continue;
+          }
           counts[seg] = (counts[seg] ?? 0) + 1;
         }
       }
     }
-    final ranked = counts.entries.where((e) => e.value >= minCount).toList()
+    final ranked = counts.entries.where((e) => e.value >= dynMin).toList()
       ..sort((a, b) {
         final cmpCnt = b.value.compareTo(a.value);
         if (cmpCnt != 0) return cmpCnt;
@@ -1317,14 +1485,195 @@ class WebnovelEngine {
         if (cmpLen != 0) return cmpLen;
         return a.key.compareTo(b.key);
       });
+    bool overlapsWindow(String a, String b, {int minK = 2}) {
+      if (a.contains(b) || b.contains(a)) return true;
+      final maxK = min(a.length, b.length) - 1;
+      for (int k = maxK; k >= minK; k--) {
+        if (a.endsWith(b.substring(0, k)) || b.endsWith(a.substring(0, k))) {
+          return true;
+        }
+      }
+      return false;
+    }
     final chosen = <String>[];
+    final suppressed = <String>[];
     for (final entry in ranked) {
       final phrase = entry.key;
-      if (chosen.any((c) => phrase.contains(c) || c.contains(phrase))) continue;
+      if (chosen.any((c) => overlapsWindow(phrase, c)) ||
+          suppressed.any((s) => overlapsWindow(phrase, s))) {
+        suppressed.add(phrase);
+        continue;
+      }
       chosen.add(phrase);
       if (chosen.length >= maxItems) break;
     }
     return chosen;
+  }
+
+  static const Set<String> auditRepairTargetCats = {'物态伤势', '时间动线', '价格账本', '战力', '信息差', '人设', '去AI'};
+
+  static List<Map<String, dynamic>> filterAuditRepairIssues(
+    List<Map<String, dynamic>> consistencyIssues, {
+    int maxItems = 6,
+  }) {
+    return consistencyIssues.where((it) {
+      final sev = (it['severity'] ?? 'low').toString().toLowerCase();
+      final cat = (it['category'] ?? '').toString().trim();
+      final issue = (it['issue'] ?? '').toString().trim();
+      if (issue.isEmpty) return false;
+      return sev == 'high' || sev == 'medium' || cat.isEmpty || auditRepairTargetCats.contains(cat);
+    }).take(maxItems).toList();
+  }
+
+  static List<Map<String, String>> buildAuditRepairMessages({
+    required String content,
+    required List<Map<String, dynamic>> consistencyIssues,
+    String genre = '',
+  }) {
+    final selected = filterAuditRepairIssues(consistencyIssues, maxItems: 6);
+    final track = genre.trim().isNotEmpty ? resolveGenreTrack(genre) : {'label': '通用网文'};
+    final lines = <String>[];
+    for (int i = 0; i < selected.length; i++) {
+      final it = selected[i];
+      final ev = (it['evidence'] ?? '').toString().trim();
+      final sg = (it['suggestion'] ?? '').toString().trim();
+      lines.add('${i + 1}. [${it['severity'] ?? 'low'}/${it['category'] ?? '综合'}] ${it['issue'] ?? ''}${ev.isNotEmpty ? '｜原文证据：$ev' : ''}${sg.isNotEmpty ? '｜建议：$sg' : ''}');
+    }
+    final sys = '你是男频长篇小说精修责编。请仅针对给出的【闭环审计冲突项】输出最小范围的逐字外科修补补丁，严格返回合法 JSON：{"patches":[{"issue_type":"logic|craft","category":"物态伤势|时间动线|价格账本|战力|信息差|人设|去AI","original_excerpt":"精确原句(15~180字)","revised_excerpt":"最小替换文本","reason":"修复点"}]}。铁律：1.original_excerpt必须逐字出现在原文；2.仅修【待修闭环审计问题】明确列出的逻辑/物态/账本/动线/战力/信息差冲突或指定去AI套话（去AI填 issue_type=craft, category=去AI），严禁自行新增未列出的问题或触碰无关段落；3.严禁抹平原有文风、幽默吐槽、群像拌嘴与呼吸感。';
+    return [
+      {'role': 'system', 'content': sys},
+      {'role': 'user', 'content': '题材赛道：${track['label']}\n\n【待修闭环审计问题】\n${lines.join('\n')}\n\n【原章节正文】\n$content'},
+    ];
+  }
+
+  static Map<String, dynamic> applyNonOverlappingSurgicalPatches(String content, List<dynamic> patches) {
+    final spans = <Map<String, dynamic>>[];
+    final details = <Map<String, dynamic>>[];
+    for (int i = 0; i < patches.length; i++) {
+      final raw = patches[i];
+      if (raw is! Map) continue;
+      final orig = (raw['original_excerpt'] ?? '').toString();
+      final rev = (raw['revised_excerpt'] ?? '').toString();
+      final reason = (raw['reason'] ?? '').toString();
+      final issueType = (raw['issue_type'] ?? 'logic').toString();
+      final cat = (raw['category'] ?? '').toString();
+      if (orig.trim().isEmpty) {
+        details.add({'id': i + 1, 'issue_type': issueType, 'category': cat, 'original_excerpt': orig, 'revised_excerpt': rev, 'reason': reason, 'match_tier': 'miss', 'applied': false});
+        continue;
+      }
+      int start = content.indexOf(orig);
+      int end = start >= 0 ? start + orig.length : -1;
+      String tier = 'exact';
+      if (start < 0) {
+        final tokens = orig.trim().split(RegExp(r'\s+')).where((t) => t.isNotEmpty).map(RegExp.escape).join(r'\s*');
+        if (tokens.isNotEmpty) {
+          final m = RegExp(tokens).firstMatch(content);
+          if (m != null) {
+            start = m.start;
+            end = m.end;
+            tier = 'normalized';
+          }
+        }
+      }
+      if (start < 0 || end <= start) {
+        details.add({'id': i + 1, 'issue_type': issueType, 'category': cat, 'original_excerpt': orig, 'revised_excerpt': rev, 'reason': reason, 'match_tier': 'miss', 'applied': false});
+        continue;
+      }
+      final overlaps = spans.any((s) => !(end <= (s['start'] as int) || start >= (s['end'] as int)));
+      if (overlaps) {
+        details.add({'id': i + 1, 'issue_type': issueType, 'category': cat, 'original_excerpt': orig, 'revised_excerpt': rev, 'reason': reason, 'match_tier': 'overlap', 'applied': false});
+        continue;
+      }
+      final entry = {'id': i + 1, 'issue_type': issueType, 'category': cat, 'original_excerpt': content.substring(start, end), 'revised_excerpt': rev, 'reason': reason, 'match_tier': tier, 'applied': true};
+      spans.add({'start': start, 'end': end, 'rev': rev});
+      details.add(entry);
+    }
+    spans.sort((a, b) => (b['start'] as int).compareTo(a['start'] as int));
+    String patched = content;
+    int replacedLen = 0;
+    for (final sp in spans) {
+      final st = sp['start'] as int;
+      final en = sp['end'] as int;
+      replacedLen += (en - st);
+      patched = patched.replaceRange(st, en, sp['rev'] as String);
+    }
+    final applied = details.where((d) => d['applied'] == true).toList();
+    final pres = content.isEmpty ? 1.0 : ((content.length - replacedLen).clamp(0, content.length) / content.length);
+    return {
+      'patched_content': patched,
+      'patch_details': details,
+      'applied_patches': applied,
+      'skipped_count': patches.length - applied.length,
+      'preservation_ratio': double.parse(pres.toStringAsFixed(4)),
+    };
+  }
+
+
+  /// Losslessly split unbroken paragraphs longer than [maxParaChars] on natural
+  /// sentence-ending punctuation / closing quotes without mutating any character.
+  static String breakLongParagraphs(String text, {int maxParaChars = 220, int targetChunkChars = 120}) {
+    if (text.isEmpty || text.length <= maxParaChars) return text;
+    const endPunct = {'。', '！', '？'};
+    const openQuotes = {'“', '「', '『'};
+    const closeQuotes = {'”', '」', '』'};
+    const closeChars = {'”', '’', '」', '』', '》', '）', ')'};
+    final lines = text.split('\n');
+    final outLines = <String>[];
+    var changed = false;
+    for (final line in lines) {
+      if (line.trim().length <= maxParaChars) {
+        outLines.add(line);
+        continue;
+      }
+      final n = line.length;
+      var quoteDepth = 0;
+      final breaks = <int>[];
+      final fallbackBreaks = <int>[];
+      var i = 0;
+      while (i < n) {
+        final ch = line[i];
+        if (openQuotes.contains(ch)) {
+          quoteDepth++;
+        } else if (closeQuotes.contains(ch) && quoteDepth > 0) {
+          quoteDepth--;
+        }
+        if (endPunct.contains(ch)) {
+          var j = i + 1;
+          while (j < n && closeChars.contains(line[j])) {
+            if (closeQuotes.contains(line[j]) && quoteDepth > 0) quoteDepth--;
+            j++;
+          }
+          if (j < n) {
+            if (quoteDepth == 0) breaks.add(j);
+            fallbackBreaks.add(j);
+          }
+          i = j;
+          continue;
+        }
+        i++;
+      }
+      final pts = breaks.isNotEmpty ? breaks : fallbackBreaks;
+      if (pts.isEmpty) {
+        outLines.add(line);
+        continue;
+      }
+      final chunks = <String>[];
+      var start = 0;
+      for (final pt in pts) {
+        if (pt - start >= targetChunkChars && n - pt >= 25) {
+          chunks.add(line.substring(start, pt));
+          start = pt;
+        }
+      }
+      if (start < n) chunks.add(line.substring(start));
+      if (chunks.length <= 1) {
+        outLines.add(line);
+      } else {
+        changed = true;
+        outLines.addAll(chunks);
+      }
+    }
+    return changed ? outLines.join('\n') : text;
   }
 
   static String _clip(String s, int maxLen) => s.length <= maxLen ? s : '${s.substring(0, maxLen)}...';

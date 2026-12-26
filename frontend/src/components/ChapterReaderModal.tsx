@@ -1530,12 +1530,12 @@ export function ChapterReaderModal({ target, onClose, onOpenBookDetail }: Props)
                             className={`ml-2 inline-flex items-center gap-0.5 align-middle rounded-full border bg-transparent px-1.5 py-[2px] text-[10px] leading-none font-sans not-italic indent-0 transition cursor-pointer ${
                               isSelected
                                 ? isHighHeat
-                                  ? 'border-rose-500 text-rose-600 dark:text-rose-400 ring-1 ring-rose-500/35 font-semibold'
-                                  : 'border-sky-500 text-sky-600 dark:text-sky-400 ring-1 ring-sky-500/35 font-semibold'
+                                  ? 'border-rose-500 text-rose-400 ring-1 ring-rose-500/35 font-semibold'
+                                  : 'border-sky-500 text-sky-400 ring-1 ring-sky-500/35 font-semibold'
                                 : isHighHeat
-                                  ? 'border-rose-500/80 text-rose-600 dark:text-rose-400 hover:bg-rose-500/8 font-medium'
+                                  ? 'border-rose-500/80 text-rose-400 hover:bg-rose-500/8 font-medium'
                                   : isMedHeat
-                                    ? 'border-amber-500/70 text-amber-700 dark:text-amber-400 hover:bg-amber-500/8'
+                                    ? 'border-amber-500/70 text-amber-400 hover:bg-amber-500/8'
                                     : paperTheme === 'ink'
                                       ? 'border-slate-600/70 text-slate-400 hover:border-slate-400 hover:text-slate-200'
                                       : 'border-stone-400/70 text-stone-500 hover:border-stone-600 hover:text-stone-700'
@@ -1635,17 +1635,17 @@ export function ChapterReaderModal({ target, onClose, onOpenBookDetail }: Props)
                     ({activeMeta.comment_count}条)
                   </span>
                   {isHole ? (
-                    <span className="inline-flex items-center gap-0.5 rounded-full border border-rose-500/70 px-1.5 py-0.2 text-[10px] text-rose-600 dark:text-rose-400 shrink-0">
+                    <span className="inline-flex items-center gap-0.5 rounded-full border border-rose-500/70 px-1.5 py-0.2 text-[10px] text-rose-400 shrink-0">
                       <AlertTriangle className="w-2.5 h-2.5" />
                       毒点
                     </span>
                   ) : isHot ? (
-                    <span className="inline-flex items-center gap-0.5 rounded-full border border-emerald-500/60 px-1.5 py-0.2 text-[10px] text-emerald-600 dark:text-emerald-400 shrink-0">
+                    <span className="inline-flex items-center gap-0.5 rounded-full border border-emerald-500/60 px-1.5 py-0.2 text-[10px] text-emerald-400 shrink-0">
                       <ThumbsUp className="w-2.5 h-2.5" />
                       高光
                     </span>
                   ) : isControversy ? (
-                    <span className="rounded-full border border-amber-500/70 px-1.5 py-0.2 text-[10px] text-amber-600 dark:text-amber-400 shrink-0">
+                    <span className="rounded-full border border-amber-500/70 px-1.5 py-0.2 text-[10px] text-amber-400 shrink-0">
                       争议
                     </span>
                   ) : null}

@@ -1697,7 +1697,7 @@ async def score_draft_against_market(
         prompt = [
             {
                 "role": "system",
-                "content": "你是起点/番茄双平台资深签约主编，擅长用残酷的商业转化视角优化书名、简介与黄金三章。直接输出可执行改写建议。",
+                "content": "你是起点/番茄双平台资深签约主编，擅长用残酷的商业转化视角优化书名、简介与黄金三章。直接输出可执行改写建议，严禁空洞套话与脱离输入数据的臆造指标。",
             },
             {
                 "role": "user",
@@ -2047,6 +2047,52 @@ async def refresh_competitor_watchlist(*, fetch_live_detail: bool = True) -> Dic
     return {"ok": True, "updated": len(watched), "alerts_count": alerts_cnt, "items": list_competitor_watchlist()}
 
 
+def extract_report_fusion_lines(rep: Any, *, max_formulas: int = 3, max_poisons: int = 4) -> List[str]:
+    """Extract structured fusion signals from a book_deconstruct_reports.report_json dict."""
+    if not isinstance(rep, dict):
+        return []
+    parts: List[str] = []
+    verdict = str(rep.get("summary_verdict") or "").strip()
+    if verdict:
+        parts.append(f"核心商业判断：{verdict[:220]}")
+    pkg = rep.get("commercial_packaging")
+    if isinstance(pkg, dict):
+        ll = str(pkg.get("logline") or "").strip()
+        gg = str(pkg.get("goldfinger_grade") or "").strip()
+        gl = str(pkg.get("goldfinger_loop") or "").strip()
+        if ll or gl:
+            gf_str = (gg + " " + gl).strip()[:220]
+            parts.append(f"卖点与金手指：{ll[:140]} | {gf_str}")
+    wc = rep.get("world_and_characters")
+    if isinstance(wc, dict):
+        pr = str(wc.get("protagonist_profile") or "").strip()
+        wh = str(wc.get("world_hook") or "").strip()
+        if pr or wh:
+            parts.append(f"人设与世界观：{pr[:160]} | {wh[:160]}")
+    pc = rep.get("pacing_and_expectation")
+    if isinstance(pc, dict):
+        cy = str(pc.get("climax_cycle") or "").strip()
+        if cy:
+            parts.append(f"节奏周期：{cy[:180]}")
+    fm = rep.get("reusable_formulas")
+    if isinstance(fm, list):
+        fi = [str(x).strip()[:120] for x in fm[:max_formulas] if str(x).strip()]
+        if fi:
+            parts.append("可复用公式：" + "；".join(fi))
+    rfa = rep.get("reader_feedback_audit")
+    if isinstance(rfa, dict):
+        pp_list = rfa.get("poison_points")
+        if isinstance(pp_list, list):
+            pi: List[str] = []
+            for pp in pp_list[:max_poisons]:
+                it = str(pp.get("issue") or pp.get("desc") or pp.get("title") or "").strip() if isinstance(pp, dict) else str(pp).strip()
+                if it:
+                    pi.append(it[:90])
+            if pi:
+                parts.append("读者毒点避坑：" + "；".join(pi))
+    return parts
+
+
 async def fuse_drought_with_top_books(topic_id: str, extra_focus: str = "") -> Dict[str, Any]:
     """Auto-pick 2-3 matching benchmark/deconstructed books for a blue-ocean drought topic and fuse into 3 pitches."""
     from .trend_deconstruct_service import _repair_and_parse_json_obj
@@ -2075,10 +2121,7 @@ async def fuse_drought_with_top_books(topic_id: str, extra_focus: str = "") -> D
             try:
                 rj = json.loads(dr["report_json"] or "{}")
                 if isinstance(rj, dict):
-                    parts = []
-                    for fk in ("summary_verdict", "opening_hook", "goldfinger_design", "pacing_rhythm"):
-                        if rj.get(fk):
-                            parts.append(f"{fk}: {str(rj[fk])[:180]}")
+                    parts = extract_report_fusion_lines(rj)
                     snippet += " | ".join(parts) if parts else (dr["synopsis"] or "")[:220]
             except Exception:
                 snippet += (dr["synopsis"] or "")[:220]
@@ -2154,7 +2197,7 @@ async def fuse_drought_with_top_books(topic_id: str, extra_focus: str = "") -> D
     prompt = [
         {
             "role": "system",
-            "content": "你是顶级网文总编与融书架构师，擅长把『书荒广场真实读者痛点』与『多本在榜爆款的黄金三章结构』精准熔炼，产出可直接开书的高留存商业方案。严格返回 JSON。",
+            "content": "你是顶级网文总编与融书架构师，擅长把『书荒广场真实读者痛点』与『多本在榜爆款的黄金三章结构』做结构化化学熔炼，产出可直接开书的商业方案。\n1. 赛道解耦：允许种田发育/悬疑推理/脑洞日常/情感拉扯/权谋博弈等多元节奏，严禁章章硬套打脸公式，严禁向非打脸赛道强行套用打脸、装逼或系统面板公式。\n2. 结构化化学反应（拒绝A设定+B背景生硬拼贴）：每套方案须明确主骨架来源（节奏周期与冲突引擎）、金手指/核心机制的代价与上限约束、融合后新增的原创矛盾，以及黄金三章的具体节拍。\n3. 毒点避坑：若样本提供了读者毒点，须在 fusion_notes 与 risk_audit 中给出具体规避措施。\n4. 严禁捏造留存率、追读率、均订、畅销榜排名等虚构商业指标；viability_score 须客观分布在 60-95 区间。\n严格返回合法 JSON。",
         },
         {
             "role": "user",
@@ -2177,8 +2220,9 @@ async def fuse_drought_with_top_books(topic_id: str, extra_focus: str = "") -> D
       "logline": "一句话核心卖点（直接回应书荒痛点）",
       "goldfinger": "金手指/核心机制（规则+限制+爽点兑现）",
       "conflict": "开局核心冲突与黄金三章钩子",
-      "fusion_notes": "具体融合了哪本书的节奏/结构 + 如何根治该书荒痛点与毒点避坑",
-      "viability_score": 88
+      "fusion_notes": "主骨架来源（借用哪本书的节奏/冲突引擎）+ 融合后新增原创矛盾 + 黄金三章关键节拍 + 毒点避坑",
+      "viability_score": 82,
+      "risk_audit": "潜在题材冲突排雷、金手指崩盘风险与中后期维持张力的具体对策"
     }}
   ]
 }}""",
@@ -2221,8 +2265,8 @@ async def fuse_drought_with_top_books(topic_id: str, extra_focus: str = "") -> D
                     now,
                 ),
             ).lastrowid
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed to persist drought fusion history for %s: %s", topic_id, exc)
 
     return {
         "ok": True,
@@ -2510,7 +2554,7 @@ async def generate_pitch_from_drought_topic(topic_id: str) -> Dict[str, Any]:
 ## 2. 一句话核心卖点 & 差异化微创新（避开同类老套路）
 ## 3. 主角人设与金手指/核心系统设计（具体规则 + 限制 + 爽点兑现节奏）
 ## 4. 读者雷点避坑清单（基于此类书荒痛点，明确绝对不能写的 4 条毒点）
-## 5. 黄金三章剧情钩子大纲（第1章开局冲突 / 第2章金手指兑现 / 第3章首轮打脸与大地图钩子）""",
+## 5. 黄金三章剧情钩子大纲（第1章开局冲突 / 第2章金手指兑现 / 第3章阶段微爽兑现或局势反转与大地图/悬念钩子；按题材调性推进，忌硬塞降智打脸）""",
         },
     ]
     report_md = await chat_completion(

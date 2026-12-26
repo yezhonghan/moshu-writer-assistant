@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { buildOutlineVolumeGroups, findStageForChapter, flattenStages, type OutlineDeepLink, type OutlineStage } from '../utils/outlineStages';
 import {
   Activity,
   Award,
@@ -74,6 +75,8 @@ interface Props {
   activeProjectId: number | null;
   onSelectProject: (id: number | null) => void;
   onJumpToWriter: (projectId: number, chapterId?: number) => void;
+  outlineDeepLink?: OutlineDeepLink | null;
+  onConsumeOutlineDeepLink?: () => void;
 }
 
 type AssetTab =
@@ -177,7 +180,7 @@ const ASSET_META: Record<
   },
 };
 
-export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWriter }: Props) {
+export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWriter, outlineDeepLink, onConsumeOutlineDeepLink }: Props) {
   const [projects, setProjects] = useState<NovelProject[]>([]);
   const [project, setProject] = useState<NovelProject | null>(null);
   const [tab, setTab] = useState<AssetTab>('world_bible');
@@ -186,6 +189,8 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
   const [activeStyleScene, setActiveStyleScene] = useState<StyleSceneKey>('global');
   const [styleStreamRaw, setStyleStreamRaw] = useState('');
   const [generating, setGenerating] = useState(false);
+  const [activeStageId, setActiveStageId] = useState<string | null>(null);
+  const [batchGenerating, setBatchGenerating] = useState(false);
 
   // Smart Import modal state
   const [showImport, setShowImport] = useState(false);
@@ -636,8 +641,25 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
       setAssetSnapshots([]);
       return;
     }
-    void refreshAssetSnapshots(project.id, tab);
-  }, [project?.id, tab, refreshAssetSnapshots]);
+    const pid = project.id;
+    const curTab = tab;
+    void refreshAssetSnapshots(pid, curTab);
+    if (generating || refiningAsset || dirtyTabs[curTab]) return;
+    if (!["world_bible", "character_matrix", "total_outline", "volume_outlines", "style_fingerprint"].includes(curTab)) return;
+    const assetKey = curTab as "world_bible" | "character_matrix" | "total_outline" | "volume_outlines" | "style_fingerprint";
+    let cancelled = false;
+    api.getProject(pid).then((fresh) => {
+      if (cancelled || !mountedRef.current) return;
+      setProject((prev) => {
+        if (!prev || prev.id !== pid) return prev;
+        if (dirtyTabs[assetKey]) return prev;
+        const freshVal = fresh[assetKey] || "";
+        if ((prev[assetKey] || "") === freshVal && (prev.updated_at || "") === (fresh.updated_at || "")) return prev;
+        return { ...prev, [assetKey]: freshVal, updated_at: fresh.updated_at };
+      });
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [project?.id, tab, refreshAssetSnapshots, generating, refiningAsset, dirtyTabs]);
 
   useEffect(() => {
     if (activeProjectId) {
@@ -764,24 +786,52 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
 
   const handleGenerateAsset = async () => {
     if (!project || tab === 'chapters' || tab === 'style_fingerprint' || tab === 'lorebook' || tab === 'ledger' || tab === 'analytics') return;
+    const targetPid = project.id;
+    const targetTab = tab;
+    const instr = extraInstruction;
     setGenerating(true);
-    setProject((prev) => (prev ? { ...prev, [tab]: '' } : prev));
+    setProject((prev) => (prev && prev.id === targetPid ? { ...prev, [targetTab]: '' } : prev));
     try {
+      let doneFired = false;
       await streamSSE(
-        `/api/projects/${project.id}/generate-asset`,
-        { asset_type: tab, extra_instruction: extraInstruction },
+        `/api/projects/${targetPid}/generate-asset`,
+        { asset_type: targetTab, extra_instruction: instr },
         (token) => {
-          setProject((prev) => (prev ? { ...prev, [tab]: (prev[tab] || '') + token } : prev));
+          setProject((prev) => (prev && prev.id === targetPid ? { ...prev, [targetTab]: (prev[targetTab] || '') + token } : prev));
         },
-        (full) => {
-          setProject((prev) => (prev ? { ...prev, [tab]: full } : prev));
-          setDirtyTabs((prev) => ({ ...prev, [tab]: false }));
-          void refreshAssetSnapshots(project.id, tab);
+        async (full) => {
+          doneFired = true;
+          setProject((prev) => (prev && prev.id === targetPid ? { ...prev, [targetTab]: full } : prev));
+          setDirtyTabs((prev) => ({ ...prev, [targetTab]: false }));
+          void refreshAssetSnapshots(targetPid, targetTab);
+          try {
+            const fresh = await api.getProject(targetPid);
+            if (mountedRef.current) {
+              setProject((prev) => (prev && prev.id === targetPid ? { ...prev, [targetTab]: fresh[targetTab] || full, updated_at: fresh.updated_at } : prev));
+            }
+          } catch {}
           showToast('生成完成并已自动保存 + 同步 Markdown');
         }
       );
+      if (!doneFired) {
+        try {
+          const fresh = await api.getProject(targetPid);
+          if (mountedRef.current) {
+            setProject((prev) => (prev && prev.id === targetPid ? { ...prev, [targetTab]: fresh[targetTab] || '', updated_at: fresh.updated_at } : prev));
+            setDirtyTabs((prev) => ({ ...prev, [targetTab]: false }));
+          }
+        } catch {}
+        void refreshAssetSnapshots(targetPid, targetTab);
+      }
     } catch (err) {
       showToast(`生成失败：${(err as Error).message}`);
+      try {
+        const fresh = await api.getProject(targetPid);
+        if (mountedRef.current) {
+          setProject((prev) => (prev && prev.id === targetPid ? { ...prev, [targetTab]: fresh[targetTab] || '', updated_at: fresh.updated_at } : prev));
+        }
+      } catch {}
+      void refreshAssetSnapshots(targetPid, targetTab);
     } finally {
       setGenerating(false);
     }
@@ -877,6 +927,55 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
       showToast('章纲与摘要已保存并同步 Markdown');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const outlineVolumeGroups = useMemo(
+    () => buildOutlineVolumeGroups(project?.volume_outlines || '', project?.chapters || []),
+    [project?.volume_outlines, project?.chapters]
+  );
+  const allOutlineStages = useMemo(() => flattenStages(outlineVolumeGroups), [outlineVolumeGroups]);
+  const activeOutlineStage = useMemo(
+    () => allOutlineStages.find((st) => st.id === activeStageId) || allOutlineStages[0] || null,
+    [allOutlineStages, activeStageId]
+  );
+
+  useEffect(() => {
+    if (!outlineDeepLink || !project || project.id !== outlineDeepLink.projectId) return;
+    setTab('chapters');
+    let targetStage: OutlineStage | null = null;
+    if (outlineDeepLink.stageStart && outlineDeepLink.stageEnd) {
+      targetStage = allOutlineStages.find((st) => st.startChapter === outlineDeepLink.stageStart && st.endChapter === outlineDeepLink.stageEnd) || null;
+    }
+    if (!targetStage && outlineDeepLink.chapterNum) {
+      targetStage = findStageForChapter(allOutlineStages, outlineDeepLink.chapterNum);
+    }
+    if (targetStage) setActiveStageId(targetStage.id);
+    if (outlineDeepLink.chapterNum) {
+      const ch = (project.chapters || []).find((c) => c.chapter_num === outlineDeepLink.chapterNum);
+      if (ch) setSelectedChapter(ch);
+    }
+    onConsumeOutlineDeepLink?.();
+  }, [outlineDeepLink, project, allOutlineStages, onConsumeOutlineDeepLink]);
+
+  const handleBatchGenerateStage = async (stage: OutlineStage) => {
+    if (!project || batchGenerating) return;
+    setBatchGenerating(true);
+    try {
+      const count = Math.min(10, Math.max(3, stage.endChapter - stage.startChapter + 1));
+      const res = await api.batchChapterOutlines(project.id, {
+        start_chapter: stage.startChapter,
+        count,
+        extra_instruction: extraInstruction || `围绕阶段「${stage.title}」生成连贯章纲，保证爽点与情绪波峰波谷`,
+        auto_create_chapters: true,
+      });
+      await loadProjectDetail(project.id);
+      setActiveStageId(stage.id);
+      showToast(`已生成第 ${stage.startChapter}–${stage.startChapter + count - 1} 章共 ${res.chapters.length} 章细纲`);
+    } catch (err) {
+      showToast(`阶段批量生成失败：${(err as Error).message}`);
+    } finally {
+      setBatchGenerating(false);
     }
   };
 
@@ -2227,10 +2326,13 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                               current_content: String(project[tab as keyof NovelProject] || ''),
                               instruction: instr,
                             });
-                            setProject((prev) => (prev ? { ...prev, [tab]: res.content } : prev));
-                            setDirtyTabs((prev) => ({ ...prev, [tab]: false }));
+                            const targetPid = project.id;
+                            const targetTab = tab;
+                            setProject((prev) => (prev && prev.id === targetPid ? { ...prev, [targetTab]: res.content } : prev));
+                            setDirtyTabs((prev) => ({ ...prev, [targetTab]: false }));
                             setExtraInstruction('');
-                            showToast(`已按要求微调并保存「${ASSET_META[tab].label}」`);
+                            void refreshAssetSnapshots(targetPid, targetTab);
+                            showToast(`已按要求微调并保存「${ASSET_META[targetTab].label}」`);
                           } catch (err) {
                             showToast(`微调失败：${(err as Error).message}`);
                           } finally {
@@ -2499,6 +2601,57 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                     </button>
                   </div>
 
+                  {outlineVolumeGroups.length > 0 && (
+                    <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-2.5 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-200">卷 → 阶段导航</span>
+                        {activeOutlineStage && (
+                          <span className="text-[10px] text-slate-400">
+                            第 {activeOutlineStage.startChapter}–{activeOutlineStage.endChapter} 章
+                          </span>
+                        )}
+                      </div>
+                      <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
+                        {outlineVolumeGroups.map((vg) => (
+                          <div key={vg.volumeTitle} className="space-y-1">
+                            <div className="text-[10px] font-medium text-slate-500 px-1 truncate">{vg.volumeTitle}</div>
+                            {vg.stages.map((st) => {
+                              const isSel = activeOutlineStage?.id === st.id;
+                              const badge = st.status === 'completed' ? `已完稿 ${st.writtenCount} 章` : st.status === 'outlined' ? `已有细纲 ${st.outlineCount} 章` : '未出细纲';
+                              const badgeCls = st.status === 'completed' ? 'bg-emerald-500/15 text-emerald-400' : st.status === 'outlined' ? 'bg-slate-800 text-slate-200' : 'bg-rose-500/10 text-rose-400';
+                              return (
+                                <button
+                                  key={st.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setActiveStageId(st.id);
+                                    if (st.chapters.length > 0) setSelectedChapter(st.chapters[0]);
+                                  }}
+                                  className={`w-full text-left rounded-lg border px-2 py-1.5 text-[11px] transition cursor-pointer ${isSel ? 'border-slate-500 bg-slate-900 text-slate-100' : 'border-slate-800/80 bg-slate-950/60 text-slate-300 hover:border-slate-700'}`}
+                                >
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <span className="truncate font-medium">{st.title}</span>
+                                    <span className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-medium ${badgeCls}`}>{badge}</span>
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ))}
+                      </div>
+                      {activeOutlineStage && (
+                        <button
+                          type="button"
+                          disabled={batchGenerating || generating}
+                          onClick={() => void handleBatchGenerateStage(activeOutlineStage)}
+                          className={`w-full inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition cursor-pointer disabled:opacity-50 ${activeOutlineStage.status === 'empty' ? 'bg-slate-100 text-slate-950 hover:opacity-90' : 'border border-slate-700 bg-slate-950 text-slate-200 hover:border-slate-500'}`}
+                        >
+                          {batchGenerating ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                          {batchGenerating ? '正在生成阶段章纲...' : activeOutlineStage.status === 'empty' ? `生成一个阶段的章纲（第 ${activeOutlineStage.startChapter}–${activeOutlineStage.endChapter} 章）` : `补全/重生成本阶段章纲（第 ${activeOutlineStage.startChapter}–${activeOutlineStage.endChapter} 章）`}
+                        </button>
+                      )}
+                    </div>
+                  )}
                   <div className="space-y-1.5">
                     {(project.chapters || []).map((ch) => {
                       const active = selectedChapter?.id === ch.id;

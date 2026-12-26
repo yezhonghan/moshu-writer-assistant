@@ -94,7 +94,8 @@ class LlmClientService {
   LlmClientService._();
   static final LlmClientService instance = LlmClientService._();
 
-  final http.Client _sharedClient = http.Client();
+  http.Client _sharedClient = http.Client();
+  void resetSharedClientForTest() { _sharedClient = http.Client(); }
 
   bool _isRetryableStatus(int code) => code == 429 || code == 502 || code == 503 || code == 504;
 

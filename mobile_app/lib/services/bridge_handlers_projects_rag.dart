@@ -645,9 +645,13 @@ class BridgeProjectsRagHandler {
             ];
           } else if (sub == 'generate-chapter-outline') {
             final cnum = (body['chapter_num'] as num?)?.toInt() ?? 1;
+            final ledgerText = (body['ledger_text'] ?? '').toString().trim();
+            final ledgerBlock = ledgerText.isEmpty
+                ? ''
+                : '\n【主角数值与资产硬账本】\n${ledgerText.length > 700 ? ledgerText.substring(0, 700) : ledgerText}\n（严格沿用账本/设定原文的货币与资源单位名称，禁止自行改称近义词）';
             msgs = [
-              {'role': 'system', 'content': '你是白金网文责编，请为指定章节撰写高爽感、有明确冲突与章末钩子的细纲。'},
-              {'role': 'user', 'content': '书名：《${proj.title}》（${proj.genre}）\n总纲：${proj.totalOutline}\n请写第$cnum章「${body['title_hint'] ?? ''}」细纲。补充：${body['extra_instruction'] ?? ''}'},
+              {'role': 'system', 'content': '你是白金网文责编，请为指定章节撰写节奏紧凑、有明确看点或冲突与章末钩子的细纲，贴合题材调性，杜绝强行套用打脸模板。'},
+              {'role': 'user', 'content': '书名：《${proj.title}》（${proj.genre}）\n总纲：${proj.totalOutline}$ledgerBlock\n请写第$cnum章「${body['title_hint'] ?? ''}」细纲。补充：${body['extra_instruction'] ?? ''}'},
             ];
           } else {
             saveField = (body['asset_type'] ?? 'world_bible').toString();
@@ -659,7 +663,7 @@ class BridgeProjectsRagHandler {
                 'role': 'user',
                 'content': sub == 'revise-asset'
                     ? '书名：《${proj.title}》\n请按意见修改 $saveField：\n修改意见：$inst\n\n当前内容：\n$cur'
-                    : '书名：《${proj.title}》（${proj.genre}）\n卖点：${proj.logline}\n请撰写「$saveField」。补充要求：$inst',
+                    : '书名：《${proj.title}》（${proj.genre}）\n卖点：${proj.logline}\n请撰写「$saveField」。${saveField == 'character_matrix' ? '人物设定仅写性格、决策逻辑、核心动机与自然语气/说话节奏；一般人物与主角严禁设定习惯性小动作/手部动作或口头禅/口癖（仅极少数特点极鲜明的负面/怪癖角色可克制设置一个，忌每次复读）。' : ''}补充要求：$inst',
               },
             ];
           }
@@ -839,15 +843,24 @@ class BridgeProjectsRagHandler {
           final start = (body['start_chapter'] as num?)?.toInt() ?? 1;
           final count = ((body['count'] as num?)?.toInt() ?? 3).clamp(1, 10);
           final settings = await _db.getSettings();
+          final track = WebnovelEngine.resolveGenreTrack(proj.genre);
+          final ledgerText = (body['ledger_text'] ?? '').toString().trim();
+          final ledgerBlock = ledgerText.isEmpty
+              ? ''
+              : '\n【主角硬账本】\n${ledgerText.length > 700 ? ledgerText.substring(0, 700) : ledgerText}\n（严格沿用账本/设定原文的货币与资源单位名称，禁止自行改称近义词）';
           final raw = await _llm.chatCompletion(
             settings,
             [
               {
                 'role': 'system',
                 'content':
-                    '严格输出合法 JSON：{"arc_theme":"本组剧情主线","chapters":[{"chapter_num":1,"title":"章名","pacing_role":"铺垫/爆发/反转","tension_score":7,"outline":"细纲"}]}',
+                    '你是起点白金级连载总编剧。请为作者连续规划紧凑单元章纲序列，控制波峰波谷节奏（每 2~3 章必有实质收获、奇观兑现或交锋爆发），杜绝水文与章章硬套打脸模板。\n严格输出合法 JSON：{"arc_theme":"本单元核心看点与情绪曲线","chapters":[{"chapter_num":1,"title":"章名","pacing_role":"立危铺垫|脑洞发育|奇观探索|群像日常|冲突交锋|收获变现|大高潮爆发|悬念转折","tension_score":7,"outline":"完整单章章纲(含章节类型、核心目标、信息差边界、下幕变现物品与3~4个完整大场次节点)"}]}',
               },
-              {'role': 'user', 'content': '书名：《${proj.title}》\n总纲：${proj.totalOutline}\n请规划第 $start 至 ${start + count - 1} 章细纲。补充：${body['extra_instruction'] ?? ''}'},
+              {
+                'role': 'user',
+                'content':
+                    '书名：《${proj.title}》（${proj.genre}｜赛道：${track['label']}）\n赛道策划指引：${(track['outline_hint'] ?? track['craft_rule'] ?? '').toString()}\n总纲：${proj.totalOutline}$ledgerBlock\n请连续规划第 $start 至 ${start + count - 1} 章（共 $count 章）连贯章纲：张力分(1-10)需呈波峰波谷起伏（如 5->6->8->6->9），相邻章钩子自然衔接，每章 3~4 个完整大场次节点。补充：${body['extra_instruction'] ?? ''}',
+              },
             ],
             tier: 'architect',
             temperature: 0.6,
@@ -1101,7 +1114,7 @@ class BridgeProjectsRagHandler {
                   {
                     'role': 'system',
                     'content':
-                        '你是网文连续性与闭环审计编辑。严格输出合法 JSON：{"summary":"100字内本章精准剧情总结","consistency_issues":[{"severity":"high|medium|low","issue":"问题","suggestion":"建议"}],"entity_updates":[{"name":"实体名","category":"角色|势力|功法|宝物|地点|伏笔","status":"活跃|已出场|已回收|退场","description":"更新后的状态设定"}],"relation_updates":[{"source":"实体A","target":"实体B","relation_type":"关系","description":"说明"}],"ledger_updates":[]}',
+                        '你是网文连续性与闭环审计编辑。严格输出合法 JSON：{"summary":"100字内本章精准剧情总结","consistency_issues":[{"severity":"high|medium|low","category":"战力|信息差|物态伤势|价格账本|时间动线|人设","issue":"吃书/战力越界/信息差泄露/物品与伤势物理状态前后矛盾/价格数量与账本口径前后矛盾/时间线与空间动线矛盾","evidence":"25字以内原文冲突摘录","suggestion":"建议"}],"entity_updates":[{"name":"实体名","category":"角色|势力|功法|宝物|地点|伏笔","status":"活跃|已出场|已回收|退场","description":"更新后的状态设定"}],"relation_updates":[{"source":"实体A","target":"实体B","relation_type":"关系","description":"说明"}],"ledger_updates":[]}',
                   },
                   {
                     'role': 'user',
@@ -1185,6 +1198,113 @@ class BridgeProjectsRagHandler {
               );
             } catch (_) {}
             await BridgeHttp.sendJson(res, closeLoopPayload);
+            return true;
+          }
+          if (segs.length == 6 && segs[5] == 'repair-audit' && m == 'POST') {
+            if (ch.content.trim().isEmpty) {
+              await BridgeHttp.sendError(res, 400, '章节正文为空');
+              return true;
+            }
+            final body = await BridgeHttp.readJsonBody(req);
+            final applyFlag = body['apply'] == true;
+            final rawMax = (body['max_patches'] as num?)?.toInt() ?? 6;
+            final maxPatches = rawMax.clamp(1, 12);
+            final db = await _store.readyDb();
+            List<dynamic> rawIssues = [];
+            if (body.containsKey('consistency_issues') && body['consistency_issues'] is List) {
+              rawIssues = body['consistency_issues'] as List;
+            } else {
+              final histRows = await db.query(
+                'ai_generation_history',
+                where: 'kind = ? AND project_id = ? AND chapter_id = ?',
+                whereArgs: ['close_loop', pid, cid],
+                orderBy: 'id DESC',
+                limit: 1,
+              );
+              if (histRows.isNotEmpty) {
+                try {
+                  final parsed = jsonDecode((histRows.first['content'] ?? '{}').toString());
+                  if (parsed is Map && parsed['consistency_issues'] is List) {
+                    rawIssues = parsed['consistency_issues'] as List;
+                  }
+                } catch (_) {}
+              }
+            }
+            final cleanIssues = WebnovelEngine.filterAuditRepairIssues(
+              rawIssues.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList(),
+              maxItems: maxPatches,
+            );
+            if (cleanIssues.isEmpty) {
+              await BridgeHttp.sendJson(res, {
+                'patched_content': ch.content,
+                'applied_patches': <dynamic>[],
+                'patches_proposed': 0,
+                'patches_applied': 0,
+                'skipped_count': 0,
+                'preservation_ratio': 1.0,
+                'applied_to_chapter': false,
+                'source_issues_count': 0,
+              });
+              return true;
+            }
+            final proj = await _db.getProject(pid);
+            final msgs = WebnovelEngine.buildAuditRepairMessages(
+              content: ch.content,
+              consistencyIssues: cleanIssues.take(maxPatches).toList(),
+              genre: proj?.genre ?? '',
+            );
+            final settings = await _db.getSettings();
+            final raw = await _runTrackedTask(
+              taskType: 'audit_repair',
+              title: '闭环外科修补：第${ch.chapterNum}章《${ch.title}》',
+              detail: '正在生成最小范围逐字修补补丁...',
+              doneDetail: '外科修补补丁已生成',
+              body: () => _llm.chatCompletion(settings, msgs, temperature: 0.2, scene: 'project.audit_repair'),
+            );
+            final obj = BridgeHttp.extractJsonObject(raw);
+            final proposedRaw = (obj['patches'] as List?) ?? <dynamic>[];
+            final proposed = proposedRaw.take(maxPatches).toList();
+            final patchRes = WebnovelEngine.applyNonOverlappingSurgicalPatches(ch.content, proposed);
+            final patchedContent = patchRes['patched_content'] as String;
+            final appliedPatches = patchRes['applied_patches'] as List;
+            final skippedCount = patchRes['skipped_count'] as int;
+            final presRatio = patchRes['preservation_ratio'] as double;
+            bool appliedToChapter = false;
+            if (applyFlag && appliedPatches.isNotEmpty && patchedContent != ch.content) {
+              final now = _store.nowIso();
+              await db.insert('chapter_versions', {
+                'chapter_id': cid,
+                'label': '闭环修补前 (${appliedPatches.length}处)',
+                'content': ch.content,
+                'created_at': now,
+              });
+              await _db.updateChapter(ch.copyWith(content: patchedContent, updatedAt: now));
+              appliedToChapter = true;
+              try {
+                await _db.saveAiHistory(
+                  kind: 'audit_repair',
+                  content: {
+                    'patches_applied': appliedPatches.length,
+                    'skipped_count': skippedCount,
+                    'preservation_ratio': presRatio,
+                    'applied_patches': appliedPatches,
+                  },
+                  title: '闭环外科修补 · 第${ch.chapterNum}章 (${appliedPatches.length}/${proposed.length})',
+                  projectId: pid,
+                  chapterId: cid,
+                );
+              } catch (_) {}
+            }
+            await BridgeHttp.sendJson(res, {
+              'patched_content': patchedContent,
+              'applied_patches': appliedPatches,
+              'patches_proposed': proposed.length,
+              'patches_applied': appliedPatches.length,
+              'skipped_count': skippedCount,
+              'preservation_ratio': presRatio,
+              'applied_to_chapter': appliedToChapter,
+              'source_issues_count': cleanIssues.length,
+            });
             return true;
           }
         }
@@ -1904,39 +2024,153 @@ class BridgeProjectsRagHandler {
       await BridgeHttp.sendJson(res, {'ok': true});
       return true;
     }
-    if ((path == '/api/rag/fuse-books' || path == '/api/rag/fusion-refine') && m == 'POST') {
+    if (path == '/api/rag/fuse-books' && m == 'POST') {
       final body = await BridgeHttp.readJsonBody(req);
+      final bookIds = ((body['book_ids'] as List?) ?? const []).map((e) => int.tryParse(e.toString()) ?? 0).where((e) => e > 0).toList();
+      final reportIds = ((body['report_ids'] as List?) ?? const []).map((e) => int.tryParse(e.toString()) ?? 0).where((e) => e > 0).toList();
+      if (bookIds.length + reportIds.length < 2 || bookIds.length + reportIds.length > 5) {
+        await BridgeHttp.sendError(res, 400, '请至少选择 2 本、最多 5 本参考书或榜单拆书作品进行融合');
+        return true;
+      }
+      final focus = (body['extra_focus'] ?? '').toString().trim();
+      final snippets = <String>[];
+      final sourceTitles = <String>[];
+      if (bookIds.isNotEmpty) {
+        final allBooks = await _db.listRagBooks();
+        final bookMap = {for (final b in allBooks) if (b.id != null) b.id!: b};
+        for (final bid in bookIds) {
+          final b = bookMap[bid];
+          if (b == null) continue;
+          final chunks = await _db.listBookChunks(bid, limit: 5);
+          final chText = chunks.map((c) {
+            final t = c.summary.isNotEmpty ? c.summary : (c.content.length > 240 ? c.content.substring(0, 240) : c.content);
+            return '  - [${c.chapterTitle}] $t';
+          }).join('\n');
+          snippets.add('【参考书库·全文】《${b.title}》（${b.author.isNotEmpty ? b.author : '未知作者'}）:\n$chText');
+          sourceTitles.add(b.title);
+        }
+      }
+      if (reportIds.isNotEmpty) {
+        final allReps = await _db.listBookReports();
+        final repMap = {for (final r in allReps) if (r.id != null) r.id!: r};
+        for (final rid in reportIds) {
+          final r = repMap[rid];
+          if (r == null) continue;
+          final lines = _extractFusionReportLines(r.reportJson);
+          if (lines.isEmpty && r.synopsis.isNotEmpty) {
+            lines.add('简介：${r.synopsis.length > 220 ? r.synopsis.substring(0, 220) : r.synopsis}');
+          }
+          final conf = r.sourceMode == 'local_rag_fulltext' ? '高置信度·全文实拆' : (r.sourceMode == 'online_free_chapters' ? '中置信度·免费章实拆' : '低置信度·元数据推演');
+          snippets.add('【拆书报告·$conf】《${r.title}》（${r.category.isNotEmpty ? r.category : '未分类'}）:\n${lines.map((e) => '  - $e').join('\n')}');
+          sourceTitles.add(r.title);
+        }
+      }
+      if (snippets.length < 2) {
+        await BridgeHttp.sendError(res, 400, '有效样本不足 2 本，请重新勾选');
+        return true;
+      }
       final settings = await _db.getSettings();
-      final focus = (body['extra_focus'] ?? body['instruction'] ?? '').toString();
+      final focusLine = focus.isNotEmpty ? '\n作者额外融合偏好：$focus' : '';
       final raw = await _llm.chatCompletion(
         settings,
         [
           {
             'role': 'system',
             'content':
-                '你是起点/番茄爆款策划总监。输出合法 JSON：{"proposals":[{"title":"书名","genre":"流派","logline":"核心卖点","goldfinger":"金手指","conflict":"开篇冲突","fusion_notes":"融合拆解","viability_score":88}]}',
+                '你是起点/番茄金牌策划编辑，擅长「七分八股三分创新」的多书结构化杂交选题。\n1. 赛道解耦：允许种田发育/悬疑推理/情感日常/权谋博弈/脑洞等多元节奏，严禁向非打脸赛道强行套用打脸、装逼或系统面板公式。\n2. 结构化化学反应（拒绝A设定+B背景生硬拼贴）：须写清主骨架来源、金手指/核心机制的代价与上限约束、融合后新增的原创矛盾，以及黄金三章的关键节拍与毒点规避。\n3. 严禁捏造留存率、追读率、均订、榜首数据等虚构商业指标；viability_score 须客观分布在 60-95 区间。\n严格输出合法 JSON：{"proposals":[{"title":"书名","genre":"题材流派","logline":"一句话核心卖点","goldfinger":"核心机制/金手指（含规则、代价与上限约束）","conflict":"核心人物关系、新增原创矛盾与黄金三章钩子","fusion_notes":"融合拆解（主骨架来源 + 借用机制 + 新增化学反应 + 黄金三章关键节拍 + 毒点避坑）","viability_score":82,"risk_audit":"潜在题材冲突排雷与中后期崩盘预防建议"}]}',
           },
-          {'role': 'user', 'content': '请生成 3 套差异化融合选题方案。要求：$focus\n参考输入：${jsonEncode(body)}'},
+          {
+            'role': 'user',
+            'content': '请融合以下作品生成 3 套差异化新书选题：$focusLine\n\n${snippets.join('\n\n')}',
+          },
         ],
         tier: 'architect',
         temperature: 0.75,
-        scene: path.endsWith('refine') ? 'rag.fusion_refine' : 'rag.fuse_books',
-        sceneDetail: focus.isNotEmpty ? focus : '多书融合',
+        scene: 'rag.fuse_books',
+        sceneDetail: sourceTitles.join(' + '),
       );
       final obj = BridgeHttp.extractJsonObject(raw);
-      final proposals = (obj['proposals'] as List?) ?? [];
+      final proposals = ((obj['proposals'] as List?) ?? []).take(3).toList();
+      if (proposals.isEmpty) {
+        await BridgeHttp.sendError(res, 400, '未能解析出融合选题方案，请重试');
+        return true;
+      }
       final db = await _store.readyDb();
       final hid = await db.insert('fusion_history', {
-        'source_books_json': jsonEncode(body['source_books'] ?? const []),
+        'source_books_json': jsonEncode(sourceTitles),
         'extra_focus': focus,
-        'note': path.endsWith('refine') ? '定向微调' : '多本融合',
+        'note': '初始融合（${proposals.length} 套）',
         'proposals_json': jsonEncode(proposals),
         'created_at': _store.nowIso(),
       });
       await BridgeHttp.sendJson(res, {
         'history_id': hid,
         'proposals': proposals,
-        'source_books': body['source_books'] ?? const <String>[],
+        'source_books': sourceTitles,
+      });
+      return true;
+    }
+    if (path == '/api/rag/fusion-refine' && m == 'POST') {
+      final body = await BridgeHttp.readJsonBody(req);
+      final origProposals = ((body['proposals'] as List?) ?? const []).toList();
+      if (origProposals.isEmpty) {
+        await BridgeHttp.sendError(res, 400, '没有可调整的融合方案');
+        return true;
+      }
+      final instruction = (body['instruction'] ?? body['extra_focus'] ?? '').toString().trim();
+      if (instruction.isEmpty) {
+        await BridgeHttp.sendError(res, 400, '请输入你的调整要求');
+        return true;
+      }
+      final rawIdxs = ((body['selected_indices'] as List?) ?? const []).map((e) => int.tryParse(e.toString()) ?? -1).where((i) => i >= 0 && i < origProposals.length).toList();
+      final indices = rawIdxs.isNotEmpty ? rawIdxs : List<int>.generate(origProposals.length, (i) => i);
+      final targets = [for (final i in indices) origProposals[i]];
+      final srcBooks = ((body['source_books'] as List?) ?? const []).map((e) => e.toString()).toList();
+      final srcLine = srcBooks.isNotEmpty ? srcBooks.map((e) => '《$e》').join(' + ') : '多本参考样本';
+      final settings = await _db.getSettings();
+      final raw = await _llm.chatCompletion(
+        settings,
+        [
+          {
+            'role': 'system',
+            'content':
+                '你是起点/番茄金牌策划编辑。请在作者已有多本融合立项方案的基础上，严格按照作者的新要求进行定向二次迭代优化。\n核心约束：赛道解耦（勿向非打脸题材强塞打脸/装逼/系统公式）；金手指/机制须保留代价与上限约束；严禁捏造留存率/追读率/均订等虚构商业指标；返回与输入数量完全一致的方案数，并保留/更新 viability_score（60-95 客观区间）与 risk_audit。\n严格输出合法 JSON：{"proposals":[{"title":"书名","genre":"题材流派","logline":"一句话核心卖点","goldfinger":"核心机制/金手指（含代价与上限约束）","conflict":"核心人物关系、原创矛盾与黄金三章钩子","fusion_notes":"融合拆解（保留并更新融合元素、三章关键节拍与本次微调亮点）","viability_score":82,"risk_audit":"潜在题材冲突排雷与中后期崩盘预防建议"}]}',
+          },
+          {
+            'role': 'user',
+            'content': '【目标输出数量】请严格返回 ${targets.length} 套调整后的方案（与输入数量一致）。\n【融合样本来源】$srcLine\n【当前待调整方案】\n${jsonEncode(targets)}\n\n【作者二次调整要求】\n$instruction',
+          },
+        ],
+        tier: 'architect',
+        temperature: 0.7,
+        scene: 'rag.fusion_refine',
+        sceneDetail: srcLine,
+      );
+      final obj = BridgeHttp.extractJsonObject(raw);
+      final refined = (obj['proposals'] as List?) ?? const [];
+      if (refined.isEmpty) {
+        await BridgeHttp.sendError(res, 400, '融合方案二次调整解析失败，请重试');
+        return true;
+      }
+      final merged = List<dynamic>.from(origProposals);
+      for (var pos = 0; pos < indices.length; pos++) {
+        if (pos < refined.length && refined[pos] is Map) {
+          merged[indices[pos]] = refined[pos];
+        }
+      }
+      final db = await _store.readyDb();
+      final note = '二次微调（${indices.length}/${merged.length} 套）：${instruction.length > 40 ? instruction.substring(0, 40) : instruction}';
+      final hid = await db.insert('fusion_history', {
+        'source_books_json': jsonEncode(srcBooks),
+        'extra_focus': (body['extra_focus'] ?? '').toString(),
+        'note': note,
+        'proposals_json': jsonEncode(merged),
+        'created_at': _store.nowIso(),
+      });
+      await BridgeHttp.sendJson(res, {
+        'history_id': hid,
+        'proposals': merged,
+        'source_books': srcBooks,
       });
       return true;
     }
@@ -2246,14 +2480,14 @@ class BridgeProjectsRagHandler {
             {
               'role': 'system',
               'content':
-                  '你是职业网文极速节拍写作助手（赛道：${track['label']}）。${track['craft_rule']}\n'
+                  '你是职业网文极速节拍写作助手。\n'
                   '根据光标处节拍指令无缝衔接上下文写出 150~350 字高质感正文（情绪落到具体动作与物件反馈，禁心理播报、廉价比喻与升华结尾；直接输出正文）。',
             },
             {
               'role': 'user',
               'content':
                   '${proj != null ? '【当前作品】《${proj.title}》（${proj.genre}）\n' : ''}'
-                  '【前文】\n$preceding\n\n'
+                  '【赛道约束】${track['label']}。${track['craft_rule']}\n【前文】\n$preceding\n\n'
                   '【节拍指令】\n${body['beat_instruction'] ?? ''}'
                   '${following.trim().isNotEmpty ? '\n\n【后文衔接参考】\n${following.length > 400 ? following.substring(0, 400) : following}' : ''}',
             },
@@ -2263,9 +2497,15 @@ class BridgeProjectsRagHandler {
           final pid = (body['project_id'] as num?)?.toInt();
           final proj = (pid != null && pid > 0) ? await _db.getProject(pid) : null;
           final track = WebnovelEngine.resolveGenreTrack(proj?.genre ?? '');
+          final trackKey = (track['key'] ?? 'upgrade_thrill').toString();
+          final trackExamples = WebnovelEngine.getTrackCraftExamples(trackKey);
           final beatObj = (body['beat'] is Map) ? Map<String, dynamic>.from(body['beat'] as Map) : <String, dynamic>{};
-          final bw = (_asInt(beatObj['target_words']) ?? 450).clamp(220, 1200);
-          maxTokens = max(400, (bw * 1.8).round());
+          final bw = (_asInt(beatObj['target_words']) ?? 700).clamp(220, 1400);
+          maxTokens = max(500, (bw * 2.0).round());
+          final ledgerText = (body['ledger_text'] ?? '').toString().trim();
+          final ledgerBlock = ledgerText.isEmpty
+              ? ''
+              : '【主角数值与资产硬账本】\n${ledgerText.length > 700 ? ledgerText.substring(0, 700) : ledgerText}\n（严格沿用账本/设定原文的货币与资源单位名称，禁止自行改称近义词）\n';
           final writtenTail = (body['written_so_far'] ?? '').toString();
           final slicedTail = WebnovelEngine.sliceBlockAlignedTail(writtenTail, minKeep: 1000, maxKeep: 1600);
           final staticPrefix = StringBuffer();
@@ -2296,16 +2536,18 @@ class BridgeProjectsRagHandler {
             {
               'role': 'system',
               'content':
-                  '你是职业网文白金主笔（赛道：${track['label']}），每次只精写当前指定一拍正文。\n'
-                  '${track['craft_rule']}\n'
-                  '严格遵守本拍角色认知边界与脱敏止步线，绝不抢写后续节拍；情绪转为动作与物件反馈，禁心理播报与升华结尾，直接输出正文。',
+                  '你是职业网文白金主笔，每次只精写当前指定一拍正文。\n'
+                  
+                  '严格遵守本拍角色认知边界与脱敏止步线，绝不抢写后续节拍、重复上拍末尾已完成动作或无故复原已掉落/损坏/消耗物品；结尾必须是完整句（禁半句截断），情绪转为动作与物件反馈，禁心理播报与升华结尾，直接输出正文。',
             },
             {
               'role': 'user',
               'content':
+                  '${trackExamples.isNotEmpty ? '【本赛道文风对标范例】\n${trackExamples.map((e) => '- $e').join('\n')}\n' : ''}'
                   '${staticPrefix.toString()}'
+                  '$ledgerBlock'
                   '${slicedTail.isNotEmpty ? '【紧接前文末尾（禁复述已写句）】\n$slicedTail\n' : ''}'
-                  '【当前拍指令（目标约 $bw 字）】${jsonEncode(beatObj)}',
+                  '【赛道与段落硬规】赛道：${track['label']}。${track['craft_rule']}；单段不超过 ${(trackKey == 'brainhole_farming' || trackKey == 'urban_brainhole') ? 65 : 100} 字（${(trackKey == 'brainhole_farming' || trackKey == 'urban_brainhole') ? '1~3句短段约20~35字/段，转场用1~2句连贯动作/感官衔接，忌连排3段单分句碎行；若属脑洞演化赛道且涉及词条觉醒/变异/收益结算，须单独起行写简短【词条名：效果/代价】提示块，禁仅用比喻隐写' : '短中长错落约38~60字/段，大场面适度中段蓄势、交锋切短段'}）。\n【当前拍指令（目标约 $bw 字）】${jsonEncode(beatObj)}',
             },
           ];
         } else {
@@ -2317,6 +2559,14 @@ class BridgeProjectsRagHandler {
           String prevSummaries = '';
           String prevChapterTail = '';
           final avoidPhrases = <String>[];
+          final ignoreTerms = <String>[];
+          if (proj != null) {
+            if (proj.title.trim().length >= 2) ignoreTerms.add(proj.title.trim());
+            for (final m in RegExp(r'(?:^|\n)\s*(?:[-*]|#{1,4})\s*\**([\u4e00-\u9fff]{2,5})\**\s*[（(：:|]').allMatches(proj.characterMatrix)) {
+              final name = (m.group(1) ?? '').trim();
+              if (name.length >= 2) ignoreTerms.add(name);
+            }
+          }
           int exampleSeed = 1;
           if (pid != null && pid > 0 && body['include_prev_memory'] != false) {
             final allChs = await _db.listChapters(pid);
@@ -2342,14 +2592,14 @@ class BridgeProjectsRagHandler {
               if (lastCh.content.trim().isNotEmpty) {
                 prevChapterTail = lastCh.content.trim();
                 avoidPhrases.addAll(
-                  WebnovelEngine.extractOverusedPhrasesLocal(lastCh.content, minCount: 3, maxItems: 5),
+                  WebnovelEngine.extractOverusedPhrasesLocal(lastCh.content, minCount: 3, maxItems: 5, ignoreTerms: ignoreTerms),
                 );
               }
             }
           }
           final draftStr = (body['draft_text'] ?? '').toString();
           if (draftStr.trim().isNotEmpty) {
-            for (final p in WebnovelEngine.extractOverusedPhrasesLocal(draftStr, minCount: 3, maxItems: 5)) {
+            for (final p in WebnovelEngine.extractOverusedPhrasesLocal(draftStr, minCount: 3, maxItems: 5, ignoreTerms: ignoreTerms)) {
               if (!avoidPhrases.contains(p)) avoidPhrases.add(p);
             }
           }
@@ -2418,7 +2668,7 @@ class BridgeProjectsRagHandler {
           buf.write(tok);
           await BridgeHttp.sendSseEvent(res, {'type': 'token', 'content': tok});
         }
-        final finalText = buf.toString();
+        final finalText = WebnovelEngine.breakLongParagraphs(buf.toString());
         final actualChars = WebnovelEngine.countCleanChars(finalText);
         await BridgeHttp.sendSseEvent(res, {
           'type': 'done',
@@ -2437,11 +2687,39 @@ class BridgeProjectsRagHandler {
       final body = await BridgeHttp.readJsonBody(req);
       final settings = await _db.getSettings();
       final act = (body['action'] ?? 'expand_detail').toString();
+      final sel = (body['selected_text'] ?? '').toString();
+      final selLen = sel.trim().length;
+      final actionPrompts = <String, String>{
+        'expand_detail': '请对【选中片段】进行自然流畅的场景交互与剧情张力扩写（约原长 1.8~2.5 倍）：把情绪转化为干脆动作、台词交锋与剧情推进，严禁硬塞反复端茶/前踏半寸等微距凑字动作、无意义精密小数或 AI 味套壳词；严格控制字数上限，短选区不发散注水。',
+        'add_reaction': '请在【选中片段】之后或之中自然融入一段【配角震惊反应链】（由轻视→诧异→震撼→台词或动作反馈），切忌使用“倒吸一口凉气/全场哗然”等工具人模板；严格控制字数上限，避免凑字注水或过度发散。',
+        'shorten_pace': '请对【选中片段】进行极致精简与提速（缩短为原长 50%~70%）：砍掉多余形容词与心理废话，全部换成短句与强动词。',
+        'rewrite_variants': '请保留【选中片段】的核心剧情信息，用完全不同的叙事切入点重写本段。',
+        'check_conflict': '请核对【选中片段】是否与【动态世界书设定】或上下文逻辑冲突（战力/人设/信息差），直接输出简洁的核查结论与修改建议。',
+      };
+      final actPrompt = actionPrompts[act] ?? actionPrompts['rewrite_variants']!;
+      String lengthHint = '';
+      if (act == 'expand_detail' && selLen > 0) {
+        final lo = (selLen * 1.8).round() > selLen + 20 ? (selLen * 1.8).round() : selLen + 20;
+        final hi = (selLen * 2.5).round() > lo + 20 ? (selLen * 2.5).round() : lo + 20;
+        lengthHint = '\n字数目标：约 $lo~$hi 字（严禁超长发散）。';
+      } else if (act == 'add_reaction' && selLen > 0) {
+        final lo = (selLen * 1.4).round() > selLen + 80 ? (selLen * 1.4).round() : selLen + 80;
+        final rawHi = (selLen * 2.2).round() < selLen + 220 ? (selLen * 2.2).round() : selLen + 220;
+        final hi = rawHi > lo + 40 ? rawHi : lo + 40;
+        lengthHint = '\n字数目标：约 $lo~$hi 字（紧凑反应链，严禁超长发散）。';
+      } else if (act == 'shorten_pace' && selLen > 0) {
+        final lo = (selLen * 0.5).round() > 12 ? (selLen * 0.5).round() : 12;
+        final hi = (selLen * 0.7).round() > lo + 8 ? (selLen * 0.7).round() : lo + 8;
+        lengthHint = '\n字数目标：约 $lo~$hi 字（紧致短句，保留核心事实/伤势/数值，严禁丢设定）。';
+      }
+      final systemPrompt = act == 'check_conflict'
+          ? '你是 Cursor/Sudowrite 级别的男频网文行内精修助手。直接输出核查结论。'
+          : '你是 Cursor/Sudowrite 级别的男频网文行内精修助手。直接输出替换后的正文文本，不要输出任何前言、解释或引号。输出必须且只能是选中片段的替换文本，长度按任务指令控制，不要输出未选中部分。';
       final out = await _llm.chatCompletion(
         settings,
         [
-          {'role': 'system', 'content': '你是网文精修专家。请针对选中片段执行 $act 操作，直接输出改写后的文本。'},
-          {'role': 'user', 'content': '指令：${body['instruction'] ?? ''}\n选中文本：${body['selected_text'] ?? ''}'},
+          {'role': 'system', 'content': systemPrompt},
+          {'role': 'user', 'content': '【任务指令】$actPrompt$lengthHint\n指令：${body['instruction'] ?? ''}\n【选中片段】\n$sel'},
         ],
         tier: 'writer',
         temperature: 0.7,
@@ -2523,14 +2801,14 @@ class BridgeProjectsRagHandler {
             {
               'role': 'system',
               'content':
-                  '你是职业网文总导演兼分镜编剧（赛道：${track['label']}）。${track['craft_rule']}\n'
-                  '请将本章拆分为 4~5 个连续分镜拍，第1拍直入核心矛盾、详略得当，每拍含角色认知边界与脱敏止步线（绝不剧透下拍反转），严格输出合法 JSON：'
-                  '{"chapter_hook_goal":"章末钩子","beats":[{"beat_no":1,"scene_type":"battle|dialogue|thrill|daily|suspense|scene","pov_character":"主角名","emotion_level":5,"goal":"本拍核心目标","character_knowledge":{"protagonist_knows":"此刻已知","protagonist_blind":"此刻未知","others_misjudge":"配角误判"},"exit_handoff":"脱敏止步线","do_not_touch":"负向禁区","action_anchors":"关键事件节点","dialogue_tone":"台词意图","target_words":500}]}',
+                  '你是职业网文总导演兼分镜编剧。\n'
+                  '请将本章整合拆分为 3~4 个完整大场次拍（650~900 字/拍，减少碎片化切镜），第1拍直入核心看点、详略得当，每拍含角色认知边界与脱敏止步线（绝不剧透下拍反转），严格输出合法 JSON：'
+                  '{"chapter_hook_goal":"章末钩子","beats":[{"beat_no":1,"scene_type":"battle|dialogue|thrill|daily|suspense|scene","pov_character":"主角名","emotion_level":5,"goal":"本拍核心目标","character_knowledge":{"protagonist_knows":"此刻已知","protagonist_blind":"此刻未知","others_misjudge":"配角误判"},"exit_handoff":"脱敏止步线","do_not_touch":"负向禁区","action_anchors":"关键事件节点","dialogue_tone":"台词意图","target_words":750}]}',
             },
             {
               'role': 'user',
               'content':
-                  '${staticPrefix.toString()}【本章细纲】${body['chapter_outline'] ?? ''}$draftNote\n【作者指令】${body['instruction'] ?? ''}',
+                  '${staticPrefix.toString()}【赛道约束】${track['label']}。${track['craft_rule']}\n【本章细纲】${body['chapter_outline'] ?? ''}$draftNote\n【作者指令】${body['instruction'] ?? ''}',
             },
           ],
           tier: 'architect',
@@ -2589,7 +2867,7 @@ class BridgeProjectsRagHandler {
                   '你是顶级网文群像编剧，正在「小黑屋对话飙戏沙盒」中演练高质量对手戏。\n'
                   '要求：\n'
                   '1. 严格区分角色语言风格、口癖、身份称呼与潜台词；\n'
-                  '2. 对话紧扣冲突推进，自然夹带关键动作，砍掉无意义的“他冷笑道”；\n'
+                  '2. 对话紧扣冲突推进，仅在剧情或姿态真实变化时穿插关键动作，勿每轮机械强加重复手部小动作，砍掉无意义的“他冷笑道”；\n'
                   '3. 严格遵守信息差：不知道底牌的角色只能按自己的误判试探与施压；\n'
                   '4. 直接输出可直接拼入小说正文的高质感对话段落，不要加剧本式角色冒号前缀。',
             },
@@ -2671,13 +2949,13 @@ class BridgeProjectsRagHandler {
           [
             {
               'role': 'system',
-              'content': '你是职业网文白金作家（赛道：${track['label']} | 风格：$platformStyle），正在对第 $beatIdx/$totalBeats 拍进行高质量扩写。${track['craft_rule']} $angleNote\n情绪必须落到具体动作、生理反应与物件反馈，禁心理播报、廉价比喻与升华尾巴，直接输出约 $targetWords 字正文。',
+              'content': '你是职业网文白金作家，正在进行高质量分拍正文扩写。\n情绪必须落到具体动作、生理反应与物件反馈，禁心理播报、廉价比喻与升华尾巴，严格按 user 指定的字数与视角要求直接输出正文。',
             },
             {
               'role': 'user',
               'content':
                   '${proj != null ? '【作品】《${proj.title}》\n' : ''}'
-                  '【本拍目标】$goal\n'
+                  '【赛道与风格】赛道：${track['label']} | 风格：$platformStyle | 第 $beatIdx/$totalBeats 拍 | 目标约 $targetWords 字\n【技法约束】${track['craft_rule']} $angleNote\n【本拍目标】$goal\n'
                   '${conflict.isNotEmpty ? '【核心冲突】$conflict\n' : ''}'
                   '${pastSummary.isNotEmpty ? '【前拍推进】\n$pastSummary\n' : ''}'
                   '${tailCtx.isNotEmpty ? '【紧接前文】\n$tailCtx\n' : ''}'
@@ -2734,7 +3012,7 @@ class BridgeProjectsRagHandler {
             {
               'role': 'system',
               'content':
-                  '你是三席位联合职业网文审稿总监（赛道：${track['label']}；一致性审计官 + 试读评审团 + 声纹督察）。\n'
+                  '你是三席位联合职业网文审稿总监（一致性审计官 + 试读评审团 + 声纹督察）。\n'
                   '【客观评分铁律】：严禁无脑吹捧，也严禁为了压分硬凑莫须有的毒点！逻辑严密、节奏流畅且无明显 AI 味的优质稿可直接给 85~95 分放行（patches 留空）；有真实硬伤或套壳词再给精准局部替换补丁。严格返回 JSON 对象：\n'
                   '{"scores":{"logic":82,"thrill":82,"craft":82,"retention":82,"voice":82},'
                   '"critic_issues":[{"severity":"high|medium","detail":"具体问题","fix":"修改方向"}],'
@@ -2745,7 +3023,7 @@ class BridgeProjectsRagHandler {
             {
               'role': 'user',
               'content':
-                  '客观体检：网感分 ${preDeAi.score}/100，均句 ${preDeAi.avgSentenceLen}字，短段比例 ${(preDeAi.shortParaRatio * 100).round()}%。\n'
+                  '【赛道】${track['label']}\n客观体检：网感分 ${preDeAi.score}/100，均句 ${preDeAi.avgSentenceLen}字，短段比例 ${(preDeAi.shortParaRatio * 100).round()}%。\n'
                   '${wbHint.isNotEmpty ? '【世界观约束】\n$wbHint\n' : ''}'
                   '${cmHint.isNotEmpty ? '【人物卡约束】\n$cmHint\n' : ''}'
                   '【待审正文】\n$excerpt',
@@ -2881,5 +3159,52 @@ class BridgeProjectsRagHandler {
       if (d is Map) return Map<String, dynamic>.from(d);
     } catch (_) {}
     return const {};
+  }
+
+
+  List<String> _extractFusionReportLines(String reportJson) {
+    if (reportJson.trim().isEmpty) return [];
+    try {
+      final dec = jsonDecode(reportJson);
+      if (dec is! Map) return [];
+      final lines = <String>[];
+      final verdict = (dec['summary_verdict'] ?? '').toString().trim();
+      if (verdict.isNotEmpty) lines.add('核心商业判断：${verdict.length > 220 ? verdict.substring(0, 220) : verdict}');
+      final pkg = dec['commercial_packaging'];
+      if (pkg is Map) {
+        final ll = (pkg['logline'] ?? '').toString().trim();
+        final gg = (pkg['goldfinger_grade'] ?? '').toString().trim();
+        final gl = (pkg['goldfinger_loop'] ?? '').toString().trim();
+        if (ll.isNotEmpty || gl.isNotEmpty) lines.add('卖点与金手指：$ll | $gg $gl');
+      }
+      final wc = dec['world_and_characters'];
+      if (wc is Map) {
+        final pr = (wc['protagonist_profile'] ?? '').toString().trim();
+        final wh = (wc['world_hook'] ?? '').toString().trim();
+        if (pr.isNotEmpty || wh.isNotEmpty) lines.add('人设与世界观：$pr | $wh');
+      }
+      final pc = dec['pacing_and_expectation'];
+      if (pc is Map) {
+        final cy = (pc['climax_cycle'] ?? '').toString().trim();
+        if (cy.isNotEmpty) lines.add('节奏周期：$cy');
+      }
+      final fm = dec['reusable_formulas'];
+      if (fm is List && fm.isNotEmpty) {
+        final items = fm.take(3).map((e) => e.toString().trim()).where((e) => e.isNotEmpty).toList();
+        if (items.isNotEmpty) lines.add('可复用公式：${items.join('；')}');
+      }
+      final rfa = dec['reader_feedback_audit'];
+      if (rfa is Map && rfa['poison_points'] is List) {
+        final pp = <String>[];
+        for (final item in (rfa['poison_points'] as List).take(4)) {
+          final txt = item is Map ? (item['issue'] ?? item['desc'] ?? item['title'] ?? '').toString().trim() : item.toString().trim();
+          if (txt.isNotEmpty) pp.add(txt.length > 90 ? txt.substring(0, 90) : txt);
+        }
+        if (pp.isNotEmpty) lines.add('读者毒点避坑：${pp.join('；')}');
+      }
+      return lines;
+    } catch (_) {
+      return [];
+    }
   }
 }

@@ -132,6 +132,103 @@ def select_relevant_markdown_sections(
     return "\n\n".join(body for _, body in chosen)
 
 
+
+
+def _match_chapter_range_in_text(text: str, chapter_num: int) -> bool:
+    if not text or chapter_num <= 0:
+        return False
+    if re.search(rf"第\s*0*{chapter_num}\s*章", text):
+        return True
+    for m in re.finditer(r"第?\s*(\d{1,4})\s*(?:[-~–—至到])\s*(\d{1,4})\s*章", text):
+        lo, hi = int(m.group(1)), int(m.group(2))
+        if lo <= chapter_num <= hi and (hi - lo) <= 120:
+            return True
+    return False
+
+
+def _extract_golden_three_rows(md: str, chapter_num: int) -> str:
+    if not md or chapter_num not in (1, 2, 3):
+        return ""
+    for heading, body in _split_markdown_sections(md):
+        if "黄金三章" in heading or "黄金三章" in body[:120]:
+            return body[:1000]
+    rows = [ln.strip() for ln in md.splitlines() if chr(124) in ln and (f"第{chapter_num}章" in ln or f"第 {chapter_num} 章" in ln or "黄金三章" in ln)]
+    return "\n".join(rows[:6])[:900]
+
+
+def select_outline_stage_slice(
+    total_outline: str,
+    volume_outlines: str,
+    chapter_num: Optional[int],
+    query_blob: str = "",
+    max_chars: int = 2400,
+) -> str:
+    vol = (volume_outlines or "").strip()
+    tot = (total_outline or "").strip()
+    if not vol and not tot:
+        return ""
+    def _score_sections(md: str, budget: int) -> str:
+        if not md or budget <= 0:
+            return ""
+        if len(md) <= budget:
+            return md
+        sections = _split_markdown_sections(md)
+        if len(sections) <= 1:
+            return md[:budget]
+        keywords = _extract_keywords(query_blob)
+        scored = []
+        for idx, (heading, body) in enumerate(sections):
+            score = 0.0
+            if chapter_num is not None:
+                if _match_chapter_range_in_text(heading, chapter_num):
+                    score += 200.0
+                elif _match_chapter_range_in_text(body, chapter_num):
+                    score += 120.0
+                if chapter_num in (1, 2, 3) and ("黄金三章" in heading or "黄金三章" in body[:180]):
+                    score += 180.0
+            if any(k in heading for k in ("故事卡", "阶段", "卷纲", "核心路线", "天地双线")):
+                score += 12.0
+            for kw in keywords:
+                if kw in heading:
+                    score += 7.5
+                elif kw in body:
+                    score += 1.5 + 0.5 * (min(3, body.count(kw)) - 1)
+            if idx == 0:
+                score += 6.0
+            scored.append((score, idx, body))
+        scored.sort(key=lambda x: (-x[0], x[1]))
+        chosen = []
+        used = 0
+        for _sc, idx, body in scored:
+            rem = budget - used
+            if rem <= 80:
+                break
+            piece = body if len(body) <= rem else body[:rem]
+            chosen.append((idx, piece))
+            used += len(piece) + 2
+        chosen.sort(key=lambda x: x[0])
+        return "\n\n".join(b for _, b in chosen)
+    parts = []
+    remaining = max_chars
+    if chapter_num in (1, 2, 3) and tot:
+        g3 = _extract_golden_three_rows(tot, chapter_num)
+        if g3:
+            clipped = g3[: min(850, remaining)]
+            parts.append(f"【总纲·黄金三章锚点】\n{clipped}")
+            remaining -= len(clipped) + 16
+    if vol and remaining > 120:
+        vol_budget = remaining if not tot else int(remaining * 0.72)
+        vs = _score_sections(vol, min(remaining - 24, max(300, vol_budget)) if remaining > 320 else max(80, remaining - 24))
+        if vs:
+            parts.append(f"【分卷细纲/当前阶段】\n{vs}")
+            remaining -= len(vs) + 16
+    if tot and remaining > 160:
+        ts = _score_sections(tot, remaining)
+        if ts and (not parts or ts[:80] not in parts[0]):
+            parts.append(f"【全书总纲相关切片】\n{ts}")
+    return "\n\n".join(parts)[:max_chars].strip()
+
+
 def split_markdown_static_and_dynamic(
     md: str,
     query_blob: str,
@@ -463,6 +560,7 @@ def assemble_writer_memory(
     include_style_fingerprint: bool = True,
     include_prev_memory: bool = True,
     include_lorebook: bool = True,
+    include_outline_context: bool = True,
     scene_type: str = "",
 ) -> Dict[str, Any]:
     """Assemble 4-layer lossless writing context for a project & chapter."""
@@ -480,6 +578,7 @@ def assemble_writer_memory(
     benchmark_guide = ""
     benchmark_report_id = 0
     project_genre = ""
+    outline_stage_context = ""
     lorebook_entities: List[Dict[str, Any]] = []
     lorebook_relations: List[Dict[str, Any]] = []
     ledger_items: List[Dict[str, Any]] = []
@@ -490,7 +589,7 @@ def assemble_writer_memory(
     with db_session() as conn:
         proj = conn.execute(
             """
-            SELECT genre, world_bible, character_matrix, style_fingerprint, benchmark_report_id
+            SELECT genre, world_bible, character_matrix, total_outline, volume_outlines, style_fingerprint, benchmark_report_id
             FROM projects WHERE id = ?
             """,
             (project_id,),
@@ -530,6 +629,8 @@ def assemble_writer_memory(
                 character_matrix = "\n\n".join(x for x in (character_matrix_static, character_matrix_dynamic) if x)
             if include_style_fingerprint and proj["style_fingerprint"]:
                 style_fingerprint = proj["style_fingerprint"]
+            if include_outline_context and ((proj["volume_outlines"] or "").strip() or (proj["total_outline"] or "").strip()):
+                outline_stage_context = select_outline_stage_slice(proj["total_outline"] or "", proj["volume_outlines"] or "", current_ch_num, query_blob, max_chars=2200)
             if proj["benchmark_report_id"]:
                 benchmark_report_id = int(proj["benchmark_report_id"])
                 benchmark_guide = load_benchmark_pacing_guide(benchmark_report_id, scene_type=scene_type)
@@ -625,6 +726,7 @@ def assemble_writer_memory(
         "benchmark_guide": benchmark_guide,
         "benchmark_report_id": benchmark_report_id,
         "chapter_outline": resolved_outline,
+        "outline_stage_context": outline_stage_context,
         "current_ch_num": current_ch_num,
         "lorebook_entities": lorebook_entities,
         "lorebook_relations": lorebook_relations,

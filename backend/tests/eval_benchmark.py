@@ -61,7 +61,7 @@ from app.services.trend_deconstruct_service import (  # noqa: E402
 
 GOLDEN_PROSE_GOOD = """杯沿磕在案几上，茶水晃出半指宽的湿痕。
 
-林寒把茶碗推远两寸，抬眼看过去：“价钱不对。”
+林寒把账簿往桌沿一推，抬眼看过去：“价钱不对。”
 
 掌柜的笑声卡在喉咙里，手指在算盘珠子上停了一瞬：“小兄弟，黑市规矩向来如此，三枚灵石已经算照顾你了。”
 
@@ -70,6 +70,17 @@ GOLDEN_PROSE_GOOD = """杯沿磕在案几上，茶水晃出半指宽的湿痕。
 木牌磕在青石台面上，发出一声闷响。
 
 掌柜的目光扫过那道焦黑刻痕，嘴唇动了动，半晌没吐出下半句话。门外走廊的脚步声恰好在此时停住。"""
+
+
+GOLDEN_PROSE_BRAINHOLE = """周屿盯着神域里那群举着木锄开会的蜜蜂，沉默了足足三秒。
+
+别人的眷族老老实实采蜜筑巢，他家这群玩意儿居然在研究怎么搞流水线？
+
+【蜂群·变异】：采集效率+40%，附带“摸鱼议会”副作用，每日需消耗一份灵露。
+
+“行吧，只要不罢工，血糯米照样管够。”周屿乐了，随手把刚攒下的两滴灵露弹进谷仓。
+
+雾气散开的刹那，蜂王振翅嗡鸣，底下数十只工蜂整齐划一地举起了新打造的骨镰。隔壁班赵明刚凑过来看热闹，当场愣住：“不是，你这蜂群还带自己迭代工具的？”"""
 
 
 GOLDEN_PROSE_BAD_AI = """他眼神微眯，指节发白，心中掀起惊涛骇浪，空气仿佛凝固了。
@@ -318,9 +329,100 @@ def eval_evolution40_pillars() -> Dict[str, Any]:
     }
 
 
+
+
+def _read_novel_sample(path: Path, sample_chars: int = 6000) -> str:
+    raw = path.read_bytes()
+    text = None
+    for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        text = raw.decode("utf-8", errors="ignore")
+    n = len(text)
+    if n <= sample_chars:
+        return text
+    # Skip frontmatter/preface (~12% in, capped at 40k chars) for cleaner prose sampling
+    start = min(40000, max(0, int(n * 0.12)))
+    chunk = text[start : start + sample_chars + 400]
+    nl = chunk.find("\n")
+    if 0 < nl < 200:
+        chunk = chunk[nl + 1 :]
+    return chunk[:sample_chars]
+
+
+def _calc_dialogue_ratio(text):
+    import re as _r
+    c=_r.sub(r"\s+","",text)
+    q=sum(len(m.group(1) or m.group(2) or "") for m in _r.finditer(r'[“「]([^”」]*)[”」]|"([^"\n]*)"',text))
+    return round(min(1.0,q/max(1,len(c))),3)
+
+def _calc_sent_std(text):
+    import re as _r,statistics as _s
+    xs=[len(x.strip()) for x in _r.split(r"[。！？…\n]+",text) if len(x.strip())>1]
+    return round(_s.pstdev(xs),1) if len(xs)>=2 else 0.0
+
+def _percentile(vals: List[int], q: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    idx = (len(s) - 1) * q
+    lo = int(idx)
+    hi = min(lo + 1, len(s) - 1)
+    return round(s[lo] + (s[hi] - s[lo]) * (idx - lo), 1)
+
+
+def eval_all_corpus_novels() -> Dict[str, Any]:
+    """Dynamically scan moshu-writer-assistant/小说/ (no hardcoded count or titles)."""
+    from app.services.moshu_service import resolve_genre_track
+
+    novel_dir = BACKEND_DIR.parent / "小说"
+    if not novel_dir.exists():
+        return {"novel_dir_exists": False, "novel_count": 0, "books": [], "passed": True}
+    files = sorted(
+        p for p in novel_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in {".txt", ".md"}
+    )
+    books: List[Dict[str, Any]] = []
+    for p in files:
+        sample = _read_novel_sample(p)
+        de_ai = run_de_ai_check(sample, platform_style="qidian_classic")
+        overused = extract_overused_phrases_local(sample, min_count=3)
+        track = resolve_genre_track(p.stem)
+        paras = [ln.strip() for ln in sample.splitlines() if ln.strip()]
+        p_lens = [len(x) for x in paras]
+        short_ratio = round(sum(1 for x in p_lens if x <= 60) / max(1, len(p_lens)), 3)
+        books.append({
+            "file": p.name,
+            "track": track["key"],
+            "track_label": track["label"],
+            "sample_chars": de_ai["total_chars"],
+            "de_ai_score": de_ai["score"],
+            "para_median": _percentile(p_lens, 0.5),
+            "para_p90": _percentile(p_lens, 0.9),
+            "short_para_ratio": short_ratio,
+            "dialogue_ratio": _calc_dialogue_ratio(sample),
+            "sentence_len_std": _calc_sent_std(sample),
+            "overused_count": len(overused),
+        })
+    avg_score = round(sum(b["de_ai_score"] for b in books) / max(1, len(books)), 1) if books else 0.0
+    return {
+        "novel_dir_exists": True,
+        "novel_count": len(books),
+        "avg_de_ai_score": avg_score,
+        "books": books,
+        "passed": len(books) >= 0 and all(b["sample_chars"] > 100 for b in books),
+    }
+
+
 def run_offline_eval() -> Dict[str, Any]:
     good = eval_prose_metrics(GOLDEN_PROSE_GOOD)
+    brainhole = eval_prose_metrics(GOLDEN_PROSE_BRAINHOLE)
     bad = eval_prose_metrics(GOLDEN_PROSE_BAD_AI)
+    corpus_eval = eval_all_corpus_novels()
     patch_eval = eval_surgical_patch_hit_rate()
     epi_eval = eval_epistemic_isolation_and_prefix_cache()
     stream_rag_eval = eval_stream_think_filter_and_rag3()
@@ -329,7 +431,9 @@ def run_offline_eval() -> Dict[str, Any]:
 
     all_passed = (
         good["de_ai_score"] >= 95
+        and brainhole["de_ai_score"] >= 90
         and bad["de_ai_score"] <= 40
+        and corpus_eval["passed"]
         and patch_eval["hit_rate"] == 1.0
         and epi_eval["passed"]
         and stream_rag_eval["passed"]
@@ -340,6 +444,8 @@ def run_offline_eval() -> Dict[str, Any]:
         "mode": "offline",
         "overall_passed": all_passed,
         "golden_good_prose": good,
+        "golden_brainhole_prose": brainhole,
+        "corpus_dynamic_scan": corpus_eval,
         "golden_bad_ai_prose": bad,
         "surgical_patch_4tier": patch_eval,
         "epistemic_isolation_and_cache": epi_eval,

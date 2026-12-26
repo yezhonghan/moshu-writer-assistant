@@ -1658,8 +1658,8 @@ void main() {
       exampleSeed: 2,
     );
     expect(msgs.length, 2);
-    expect(msgs[0]['content'], contains('悬疑诡异'));
-    expect(msgs[0]['content'], contains('单段不超过 85 字'));
+    expect(msgs[1]['content'], contains('悬疑诡异'));
+    expect(msgs[1]['content'], contains('单段不超过 65 字'));
     expect(msgs[0]['content']!.length, lessThan(900));
     expect(msgs[1]['content'], contains('门把手渗出一层细密水珠'));
     expect(msgs[1]['content'], contains('午夜十二点禁止照镜子'));
@@ -2749,5 +2749,441 @@ void main() {
     expect(cacheStats['deconstruct_chapters'], 1);
     expect(cacheStats['book_reviews'], 1);
     expect(cacheStats['para_comments'], 1);
+  });
+
+  test('v4.1 six-track routing, proper-noun guard, and static prefix cache stability', () {
+    expect(WebnovelEngine.resolveGenreTrack('全民神域种田')['key'], equals('brainhole_farming'));
+    expect(WebnovelEngine.resolveGenreTrack('历史权谋争霸')['key'], equals('history_intrigue'));
+    expect(WebnovelEngine.resolveGenreTrack('玄幻')['label'], equals('经典玄幻/升级'));
+    expect(WebnovelEngine.detectChapterType(chapterOutline: '词条变异与福地发育', genre: '全民地仙'), equals('脑洞发育'));
+
+    const sample = '云霄仙府的灵脉今天又涨了一截。周屿站在云霄仙府门口数着灵石，赵明凑过来说云霄仙府的蜜蜂居然在开会。周屿笑着拍了拍赵明，转身回云霄仙府继续推演。';
+    final filtered = WebnovelEngine.extractOverusedPhrasesLocal(
+      sample,
+      minCount: 3,
+      ignoreTerms: const ['云霄仙府', '周屿', '赵明'],
+    );
+    expect(filtered.contains('云霄仙府'), isFalse);
+    final report = WebnovelEngine.runDeAiCheck(
+      sample,
+      platformStyle: 'qidian_classic',
+      ignoreTerms: const ['云霄仙府', '周屿', '赵明'],
+    );
+    expect(report.score, greaterThanOrEqualTo(95));
+
+    final proj = NovelProject(
+      id: 99,
+      title: '测试演化录',
+      genre: '全民地仙',
+      logline: '全民开辟福地',
+      worldBible: '',
+      characterMatrix: '',
+      styleFingerprint: '',
+      createdAt: '2026-12-26T00:00:00Z',
+      updatedAt: '2026-12-26T00:00:00Z',
+    );
+    final m1 = WebnovelEngine.buildWriterMessages(
+      project: proj,
+      mode: 'expand_outline',
+      platformStyle: PlatformStyle.qidianClassic,
+      instruction: '',
+      draftText: '',
+      chapterOutline: '福地变异推演',
+      referenceChunks: const [],
+      targetWords: 2000,
+      includeWorldBible: false,
+      includeCharacters: false,
+    );
+    final m2 = WebnovelEngine.buildWriterMessages(
+      project: proj,
+      mode: 'expand_outline',
+      platformStyle: PlatformStyle.qidianClassic,
+      instruction: '',
+      draftText: '前文已写。',
+      chapterOutline: '日常互怼',
+      referenceChunks: const [],
+      targetWords: 2500,
+      includeWorldBible: false,
+      includeCharacters: false,
+    );
+    expect(m1.first['content'], equals(m2.first['content']));
+    expect(m1.first['content']!.length, lessThan(900));
+    expect(m1.last['content']!.contains('脑洞人味'), isTrue);
+  
+    final overlapSample = '${List.filled(5, '他握紧五粒碎灵砂，那五粒碎灵砂发白。').join('\\n')}\\n${List.filled(5, '少年练成三段斗之气，三段斗之气微微震颤。').join('\\n')}';
+    final overlapRes = WebnovelEngine.extractOverusedPhrasesLocal(overlapSample, minCount: 3);
+    expect(overlapRes, isNot(contains('五粒碎')));
+    expect(overlapRes, isNot(contains('粒碎灵')));
+    expect(overlapRes, isNot(contains('段斗之')));
+    expect(overlapRes.length, lessThanOrEqualTo(3));
+    expect(WebnovelEngine.resolveGenreTrack('全民地仙')['outline_hint'], isNotNull);
+    expect(WebnovelEngine.resolveGenreTrack('东方玄幻')['outline_hint'], isNotNull);
+  });
+
+  test('Cycle 8: applyNonOverlappingSurgicalPatches exact match, overlap guard & untouched preservation', () {
+    const orig = '第一段吐槽原样保留。\n\n林渊账本写了五十四粒，实收不足十八粒，亏空三十六粒有余。\n\n结尾风声依旧。';
+    final res = WebnovelEngine.applyNonOverlappingSurgicalPatches(orig, [
+      {
+        'issue_type': 'logic',
+        'original_excerpt': '实收不足十八粒，亏空三十六粒有余。',
+        'revised_excerpt': '实收十三粒碎砂，连同折耗亏空共四十一粒。',
+        'reason': '统一账本口径',
+      },
+      {
+        'issue_type': 'logic',
+        'original_excerpt': '亏空三十六粒',
+        'revised_excerpt': '冲突重叠补丁',
+        'reason': 'overlap should be skipped',
+      },
+      {
+        'issue_type': 'logic',
+        'original_excerpt': '原文根本不存在的片段',
+        'revised_excerpt': '不应写入',
+        'reason': 'miss should be skipped',
+      },
+    ]);
+    final patched = res['patched_content'] as String;
+    expect((res['applied_patches'] as List).length, equals(1));
+    expect(res['skipped_count'], equals(2));
+    expect(patched, contains('第一段吐槽原样保留。'));
+    expect(patched, contains('结尾风声依旧。'));
+    expect(patched, contains('实收十三粒碎砂'));
+    expect(patched, isNot(contains('冲突重叠补丁')));
+    expect((res['preservation_ratio'] as double), greaterThan(0.5));
+    final noop = WebnovelEngine.applyNonOverlappingSurgicalPatches(orig, const []);
+    expect(noop['patched_content'], equals(orig));
+    expect(noop['preservation_ratio'], equals(1.0));
+  });
+
+  test('Cycle 14: breakLongParagraphs lossless guard splits unbroken wall without mutation', () {
+    const normal = '第一段正常长度。\n\n第二段也完全正常，不该被拆分。';
+    expect(WebnovelEngine.breakLongParagraphs(normal), normal);
+    final wall = List.filled(15, '夜色沉了下来，雨点顺着铁皮雨棚不断滚落。').join();
+    expect(wall.length, greaterThan(280));
+    final out = WebnovelEngine.breakLongParagraphs(wall);
+    final parts = out.split('\n');
+    expect(parts.length, greaterThan(1));
+    expect(parts.join(), wall);
+    expect(parts.every((p) => p.length <= 220), isTrue);
+    final quoted = List.filled(12, '他说：“第一句话很长。第二句话也很长！”然后他停顿了一下。').join();
+    final qout = WebnovelEngine.breakLongParagraphs(quoted);
+    expect(qout.replaceAll('\n', ''), quoted);
+    for (final seg in qout.split('\n')) {
+      expect('“'.allMatches(seg).length, '”'.allMatches(seg).length);
+    }
+  });
+
+  test('Cycle 18: offline repair-audit dry-run vs apply persistence', () async {
+    await HttpOverrides.runWithHttpOverrides(() async {
+      LlmClientService.instance.resetSharedClientForTest();
+      final prev = await LocalDbService.instance.getSettings();
+      final savedBase = prev.llmBaseUrl;
+      final savedKey = prev.llmApiKey;
+      final savedModel = prev.llmModel; final savedArch = prev.architectBaseUrl; final savedArchKey = prev.architectApiKey; final savedFast = prev.fastBaseUrl; final savedFastKey = prev.fastApiKey;
+      int llmCalls = 0;
+      final mockLlm = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      mockLlm.listen((HttpRequest req) async {
+        llmCalls++;
+        await utf8.decoder.bind(req).join();
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(jsonEncode({'choices': [{'message': {'content': jsonEncode({'patches': [{'issue_type': 'logic', 'original_excerpt': '实收不足十八粒，亏空三十六粒有余。', 'revised_excerpt': '实收十三粒碎砂，连同折耗亏空共四十一粒。', 'reason': '统一账本口径'}]})}}]}));
+        await req.response.close();
+      });
+      final client = HttpClient();
+      try {
+        prev.llmBaseUrl = 'http://127.0.0.1:${mockLlm.port}/v1';
+        prev.llmApiKey = 'sk-test-c18';
+        prev.architectBaseUrl = ''; prev.architectApiKey = ''; prev.fastBaseUrl = ''; prev.fastApiKey = ''; prev.llmModel = 'mock-repair';
+        await LocalDbService.instance.saveSettings(prev);
+        final baseUrl = await LocalDesktopBridgeServer.instance.ensureStarted();
+        Future<(int, dynamic)> reqJson(String m, String path, [Map<String, dynamic>? body]) async {
+          final req = await client.openUrl(m, Uri.parse(baseUrl).resolve(path));
+          if (body != null) {
+            req.headers.contentType = ContentType.json;
+            req.add(utf8.encode(jsonEncode(body)));
+          }
+          final res = await req.close();
+          final txt = await utf8.decoder.bind(res).join();
+          return (res.statusCode, txt.isNotEmpty ? jsonDecode(txt) : null);
+        }
+        const orig = '第一段吐槽原样保留。\n\n林渊账本写了五十四粒，实收不足十八粒，亏空三十六粒有余。\n\n结尾风声依旧。';
+        final (ps, proj) = await reqJson('POST', '/api/projects', {'title': 'C18修补', 'genre': '玄幻', 'logline': '测试'});
+        expect(ps, 200);
+        final pid = (proj as Map)['id'] as int;
+        final (cs, ch) = await reqJson('POST', '/api/projects/$pid/chapters', {'chapter_num': 1, 'title': '账本', 'outline': '核对', 'content': orig});
+        expect(cs, 200);
+        final cid = (ch as Map)['id'] as int;
+        final ep = '/api/projects/$pid/chapters/$cid/repair-audit';
+        final vEp = '/api/projects/$pid/chapters/$cid/versions';
+        final hEp = '/api/projects/ai-history?kind=audit_repair&project_id=$pid&chapter_id=$cid';
+        final vBefore = ((await reqJson('GET', vEp)).$2 as List).length;
+        expect((((await reqJson('GET', hEp)).$2 as Map)['items'] as List), isEmpty);
+
+        final (es, emptyRes) = await reqJson('POST', ep, {'consistency_issues': const [], 'apply': true});
+        expect(es, 200);
+        expect(llmCalls, 0);
+        expect((emptyRes as Map)['applied_to_chapter'], isFalse);
+
+        final issue = [{'severity': 'high', 'issue': '账本不符'}];
+        final (ds, dryRes) = await reqJson('POST', ep, {'consistency_issues': issue, 'apply': false});
+        expect(ds, 200, reason: dryRes.toString());
+        expect(llmCalls, 1);
+        expect((dryRes as Map)['patches_applied'], 1);
+        expect(dryRes['applied_to_chapter'], isFalse);
+        final chDry = (((await reqJson('GET', '/api/projects/$pid')).$2 as Map)['chapters'] as List).firstWhere((e) => e['id'] == cid) as Map;
+        expect(chDry['content'], orig);
+        expect(((await reqJson('GET', vEp)).$2 as List).length, vBefore);
+        expect((((await reqJson('GET', hEp)).$2 as Map)['items'] as List), isEmpty);
+
+        final (as1, appRes) = await reqJson('POST', ep, {'consistency_issues': issue, 'apply': true});
+        expect(as1, 200);
+        expect(llmCalls, 2);
+        expect((appRes as Map)['applied_to_chapter'], isTrue);
+        final chAfter = (((await reqJson('GET', '/api/projects/$pid')).$2 as Map)['chapters'] as List).firstWhere((e) => e['id'] == cid) as Map;
+        expect(chAfter['content'] as String, contains('实收十三粒碎砂'));
+        expect(chAfter['content'] as String, contains('第一段吐槽原样保留。'));
+        final vAfter = ((await reqJson('GET', vEp)).$2 as List);
+        expect(vAfter.length, vBefore + 1);
+        final hAfter = (((await reqJson('GET', hEp)).$2 as Map)['items'] as List);
+        expect(hAfter.length, 1);
+      } finally {
+        client.close(force: true);
+        await mockLlm.close(force: true);
+        prev.llmBaseUrl = savedBase;
+        prev.llmApiKey = savedKey;
+        prev.llmModel = savedModel; prev.architectBaseUrl = savedArch; prev.architectApiKey = savedArchKey; prev.fastBaseUrl = savedFast; prev.fastApiKey = savedFastKey;
+        await LocalDbService.instance.saveSettings(prev);
+      }
+    }, _DirectHttpOverrides());
+  });
+  test('Cycle 21: mobile bridge system prompts stay static (zero dynamic \$ interpolation)', () {
+    final servicesDir = Directory('lib/services');
+    expect(servicesDir.existsSync(), isTrue);
+    final leaks = [];
+    for (final f in servicesDir.listSync(recursive: false).whereType<File>()) {
+      if (!f.path.endsWith('.dart')) continue;
+      final lines = f.readAsLinesSync();
+      for (int i = 0; i < lines.length; i++) {
+        final l = lines[i];
+        if (l.contains("'role': 'system'") && l.contains('\'') && l.contains('\$')) {
+          leaks.add('${f.path}:${i + 1}: ${l.trim()}');
+        }
+      }
+    }
+    expect(leaks, isEmpty, reason: 'Dynamic \$ interpolation leaked into system prompt: ${leaks.join('\\n')}');
+  });
+  test('Cycle 23: core WebnovelEngine helpers handle edge cases cleanly', () {
+    const edges = ['', '   \n\t  ', 'a', "。", '……！？，；：“”'];
+    for (final s in edges) {
+      expect(WebnovelEngine.breakLongParagraphs(s), s);
+      expect(WebnovelEngine.extractOverusedPhrasesLocal(s), isEmpty);
+      expect(WebnovelEngine.runDeAiCheck(s).score, 100);
+      expect(WebnovelEngine.resolveGenreTrack(s)['key'], isA<String>());
+      expect(WebnovelEngine.detectChapterType(chapterOutline: s).isNotEmpty, isTrue);
+      final msgs = WebnovelEngine.buildAuditRepairMessages(content: s, consistencyIssues: const []);
+      expect(msgs.length, 2);
+      expect(msgs[0]['role'], 'system');
+    }
+  });
+  test('Cycle 27: generic suspense_mystery keywords route accurately', () {
+    for (final label in const ['死亡游戏', '轮回游戏', '规则怪谈', '逃生', '刑侦', '罪案', '密室', '探案']) {
+      expect(WebnovelEngine.resolveGenreTrack(label)['key'], 'suspense_mystery', reason: label);
+    }
+    expect(WebnovelEngine.resolveGenreTrack('全民领主种田')['key'], 'brainhole_farming');
+    expect(WebnovelEngine.resolveGenreTrack('玄幻修真')['key'], 'upgrade_thrill');
+  });
+  test('Cycle 31: mobile inline-action adds length targets and avoids escaped newline', () {
+    final src = File('lib/services/bridge_handlers_projects_rag.dart').readAsStringSync();
+    expect(src.contains(r'字数目标：约 $lo~$hi 字（严禁超长发散）。'), isTrue);
+    expect(src.contains(r'字数目标：约 $lo~$hi 字（紧凑反应链，严禁超长发散）。'), isTrue);
+    expect(src.contains(r'操作：\$act\\n'), isFalse);
+  });
+
+  test('Cycle 32: mobile inline-action aligns action prompts, shorten_pace target, and check_conflict system', () {
+    final src = File('lib/services/bridge_handlers_projects_rag.dart').readAsStringSync();
+    for (final k in ['expand_detail', 'add_reaction', 'shorten_pace', 'rewrite_variants', 'check_conflict']) {
+      expect(src.contains("'$k':"), isTrue);
+    }
+    expect(src.contains(r'字数目标：约 $lo~$hi 字（紧致短句，保留核心事实/伤势/数值，严禁丢设定）。'), isTrue);
+    expect(src.contains('直接输出核查结论。'), isTrue);
+    expect(src.contains(r'【任务指令】$actPrompt$lengthHint'), isTrue);
+  });
+
+  test('Cycle 33: plan-beats, beat-variants, and director-refine keep system prompts static', () {
+    final src = File('lib/services/bridge_handlers_projects_rag.dart').readAsStringSync();
+    expect(src.contains(r"'你是职业网文总导演兼分镜编剧。\n'"), isTrue);
+    expect(src.contains(r"'你是职业网文白金作家，正在进行高质量分拍正文扩写。\n"), isTrue);
+    expect(src.contains(r"'你是三席位联合职业网文审稿总监（一致性审计官 + 试读评审团 + 声纹督察）。\n'"), isTrue);
+    expect(src.contains(r'正在对第 $beatIdx/$totalBeats 拍进行高质量扩写'), isFalse);
+    expect(src.contains(r"赛道：${track['label']}；一致性审计官"), isFalse);
+  });
+
+  test('Cycle 34: multiline system purity scan across all lib/services/*.dart', () {
+    final dir = Directory('lib/services');
+    final files = dir.listSync().whereType<File>().where((f) => f.path.endsWith('.dart')).toList()..sort((a, b) => a.path.compareTo(b.path));
+    final blkRe = RegExp(r'[\x27\x22]role[\x27\x22]\s*:\s*[\x27\x22]system[\x27\x22].*?\},', dotAll: true);
+    final dollarRe = RegExp(r'(?<!\\)\$');
+    final leaks = <String>[];
+    var total = 0;
+    for (final f in files) {
+      final content = f.readAsStringSync();
+      for (final m in blkRe.allMatches(content)) {
+        total++;
+        if (dollarRe.hasMatch(m.group(0)!)) {
+          final ln = content.substring(0, m.start).split('\n').length;
+          leaks.add('${f.path}:$ln');
+        }
+      }
+    }
+    expect(total, greaterThan(20));
+    expect(leaks, isEmpty);
+  });
+
+  test('Cycle 38: mobile generate-chapter-outline locks ledger currency/unit names in user prompt', () {
+    final src = File('lib/services/bridge_handlers_projects_rag.dart').readAsStringSync();
+    expect(src.contains('严格沿用账本/设定原文的货币与资源单位名称，禁止自行改称近义词'), isTrue);
+    expect(src.contains('【主角数值与资产硬账本】'), isTrue);
+  });
+
+  test('Cycle 39: mobile batch-chapter-outlines locks ledger unit names when present', () {
+    final src = File('lib/services/bridge_handlers_projects_rag.dart').readAsStringSync();
+    expect(src.contains('【主角硬账本】'), isTrue);
+    expect(src.split('严格沿用账本/设定原文的货币与资源单位名称，禁止自行改称近义词').length - 1, greaterThanOrEqualTo(2));
+  });
+
+  test('Cycle 41: mobile audit repair supports 去AI craft category and filters empty list cleanly', () {
+    final filtered = WebnovelEngine.filterAuditRepairIssues([
+      {'severity': 'low', 'category': '其他', 'issue': '忽略项'},
+      {'severity': 'low', 'category': '去AI', 'issue': '替换高频套话：她顿了顿'},
+      {'severity': 'medium', 'category': '其他', 'issue': '中优保留'},
+    ]);
+    expect(filtered.length, 2);
+    expect(filtered.map((e) => e['category']).toList(), ['去AI', '其他']);
+    expect(WebnovelEngine.filterAuditRepairIssues([{'severity': 'low', 'category': '其他', 'issue': '忽略'}]), isEmpty);
+
+    final msgsA = WebnovelEngine.buildAuditRepairMessages(
+      content: '他停下脚步。',
+      consistencyIssues: [{'severity': 'low', 'category': '去AI', 'issue': '替换套话：她顿了顿', 'evidence': '她顿了顿'}],
+      genre: '悬疑',
+    );
+    final msgsB = WebnovelEngine.buildAuditRepairMessages(
+      content: '另一段。',
+      consistencyIssues: [{'severity': 'medium', 'category': '物态伤势', 'issue': '银元重复收回'}],
+      genre: '玄幻',
+    );
+    expect(msgsA[0]['content'], equals(msgsB[0]['content']));
+    expect(msgsA[0]['content'], contains('logic|craft'));
+    expect(msgsA[0]['content'], contains('去AI'));
+    expect(msgsA[1]['content'], contains('她顿了顿'));
+  });
+
+  test('Cycle 44: mobile expand-beat locks ledger unit names when present', () {
+    final src = File('lib/services/bridge_handlers_projects_rag.dart').readAsStringSync();
+    expect(src.contains(r'$ledgerBlock'), isTrue);
+    expect(src.split('严格沿用账本/设定原文的货币与资源单位名称，禁止自行改称近义词').length - 1, greaterThanOrEqualTo(3));
+  });
+
+
+  test('Cycle 47: mobile repair-audit HTTP contract filters unlisted low issues and persists 去AI craft patch', () async {
+    await HttpOverrides.runWithHttpOverrides(() async {
+      LlmClientService.instance.resetSharedClientForTest();
+      final prev = await LocalDbService.instance.getSettings();
+      final savedBase = prev.llmBaseUrl;
+      final savedKey = prev.llmApiKey;
+      final savedModel = prev.llmModel; final savedArch = prev.architectBaseUrl; final savedArchKey = prev.architectApiKey; final savedFast = prev.fastBaseUrl; final savedFastKey = prev.fastApiKey;
+      int llmCalls = 0;
+      final mockLlm = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      mockLlm.listen((HttpRequest req) async {
+        llmCalls++;
+        await utf8.decoder.bind(req).join();
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(jsonEncode({'choices': [{'message': {'content': jsonEncode({'patches': [{'issue_type': 'craft', 'original_excerpt': '她顿了顿，才把铜钥匙递过去。', 'revised_excerpt': '她指节在柜沿轻敲一下，才把铜钥匙递过去。', 'reason': '去AI套话'}]})}}]}));
+        await req.response.close();
+      });
+      final client = HttpClient();
+      try {
+        prev.llmBaseUrl = 'http://127.0.0.1:${mockLlm.port}/v1';
+        prev.llmApiKey = 'sk-test-c47';
+        prev.architectBaseUrl = ''; prev.architectApiKey = ''; prev.fastBaseUrl = ''; prev.fastApiKey = ''; prev.llmModel = 'mock-repair-c47';
+        await LocalDbService.instance.saveSettings(prev);
+        final baseUrl = await LocalDesktopBridgeServer.instance.ensureStarted();
+        Future<(int, dynamic)> reqJson(String m, String path, [Map<String, dynamic>? body]) async {
+          final req = await client.openUrl(m, Uri.parse(baseUrl).resolve(path));
+          if (body != null) {
+            req.headers.contentType = ContentType.json;
+            req.add(utf8.encode(jsonEncode(body)));
+          }
+          final res = await req.close();
+          final txt = await utf8.decoder.bind(res).join();
+          return (res.statusCode, txt.isNotEmpty ? jsonDecode(txt) : null);
+        }
+        const orig = '雨声敲着窗棂。\n\n她顿了顿，才把铜钥匙递过去。\n\n柜台后的钟走得很慢。';
+        final (ps, proj) = await reqJson('POST', '/api/projects', {'title': 'C47去AI修补', 'genre': '悬疑', 'logline': '测试'});
+        expect(ps, 200);
+        final pid = (proj as Map)['id'] as int;
+        final (cs, ch) = await reqJson('POST', '/api/projects/$pid/chapters', {'chapter_num': 1, 'title': '铜钥', 'outline': '交接', 'content': orig});
+        expect(cs, 200);
+        final cid = (ch as Map)['id'] as int;
+        final ep = '/api/projects/$pid/chapters/$cid/repair-audit';
+        final hEp = '/api/projects/ai-history?kind=audit_repair&project_id=$pid&chapter_id=$cid';
+
+        final (fs, filteredRes) = await reqJson('POST', ep, {
+          'consistency_issues': [{'severity': 'low', 'category': '其他', 'issue': '忽略项'}],
+          'apply': true,
+        });
+        expect(fs, 200);
+        expect(llmCalls, 0);
+        expect((filteredRes as Map)['source_issues_count'], 0);
+        expect(filteredRes['applied_to_chapter'], isFalse);
+        expect((((await reqJson('GET', hEp)).$2 as Map)['items'] as List), isEmpty);
+
+        final (ds, deAiRes) = await reqJson('POST', ep, {
+          'consistency_issues': [{'severity': 'low', 'category': '去AI', 'issue': '替换高频套话：她顿了顿', 'evidence': '她顿了顿'}],
+          'apply': true,
+        });
+        expect(ds, 200, reason: deAiRes.toString());
+        expect(llmCalls, 1);
+        expect((deAiRes as Map)['patches_applied'], 1);
+        expect(deAiRes['applied_to_chapter'], isTrue);
+        final chAfter = (((await reqJson('GET', '/api/projects/$pid')).$2 as Map)['chapters'] as List).firstWhere((e) => e['id'] == cid) as Map;
+        expect(chAfter['content'] as String, contains('她指节在柜沿轻敲一下，才把铜钥匙递过去。'));
+        expect(chAfter['content'] as String, contains('雨声敲着窗棂。'));
+        final hAfter = (((await reqJson('GET', hEp)).$2 as Map)['items'] as List);
+        expect(hAfter.length, 1);
+        final hContent = jsonDecode(hAfter.first['content'].toString()) as Map;
+        expect((hContent['applied_patches'] as List).first['issue_type'], 'craft');
+      } finally {
+        client.close(force: true);
+        await mockLlm.close(force: true);
+        prev.llmBaseUrl = savedBase;
+        prev.llmApiKey = savedKey;
+        prev.llmModel = savedModel; prev.architectBaseUrl = savedArch; prev.architectApiKey = savedArchKey; prev.fastBaseUrl = savedFast; prev.fastApiKey = savedFastKey;
+        await LocalDbService.instance.saveSettings(prev);
+      }
+    }, _DirectHttpOverrides());
+  });
+  test('FusionProposal parses viabilityScore and riskAudit with backwards compat', () {
+    final full = FusionProposal.fromJson({
+      'title': '旧案账房',
+      'genre': '悬疑',
+      'logline': '验伪查案',
+      'goldfinger': '代价验伪',
+      'conflict': '连环错账',
+      'fusion_notes': '主骨架A+机制B',
+      'viability_score': 86,
+      'risk_audit': '防止中后期战力膨胀',
+    });
+    expect(full.viabilityScore, 86);
+    expect(full.riskAudit, '防止中后期战力膨胀');
+    final legacy = FusionProposal.fromJson({
+      'title': '旧版',
+      'genre': '历史',
+      'viability_score': '79',
+    });
+    expect(legacy.viabilityScore, 79);
+    expect(legacy.riskAudit, '');
+    final bare = FusionProposal.fromJson({'title': '极简'});
+    expect(bare.viabilityScore, isNull);
+    expect(bare.riskAudit, '');
   });
 }

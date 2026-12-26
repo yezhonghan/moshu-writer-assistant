@@ -39,6 +39,7 @@ import { NovelIdeEditor } from './NovelIdeEditor';
 import { ResizableThreeColumns } from './ResizableColumns';
 import { AiHistoryBar } from './ui/AiHistoryBar';
 import { ModalShell } from './ui/ModalShell';
+import { buildOutlineVolumeGroups, findStageForChapter, flattenStages } from '../utils/outlineStages';
 import { computeCharDiff, formatWebnovelProse } from '../utils/diff';
 import { toast as globalToast } from '../utils/toast';
 import type {
@@ -47,6 +48,7 @@ import type {
   Chapter,
   ChapterScene,
   ChapterVersion,
+  AuditRepairResponse,
   CloseLoopReport,
   ComplianceReport,
   DeAiReport,
@@ -68,6 +70,7 @@ interface Props {
   activeChapterId: number | null;
   onSelectProject: (id: number | null) => void;
   onSelectChapter: (id: number | null) => void;
+  onJumpToOutlines?: (projectId: number, opts?: { chapterNum?: number; stageStart?: number; stageEnd?: number }) => void;
 }
 
 type GenMode = 'director_craft' | 'expand_outline' | 'continue' | 'imitate_style' | 'beat_sheet' | 'partial_rewrite';
@@ -78,6 +81,7 @@ export function WriterWorkbench({
   activeChapterId,
   onSelectProject,
   onSelectChapter,
+  onJumpToOutlines,
 }: Props) {
   const [projects, setProjects] = useState<NovelProject[]>([]);
   const [project, setProject] = useState<NovelProject | null>(null);
@@ -155,6 +159,10 @@ export function WriterWorkbench({
   // Audits & Versions
   const [deAiReport, setDeAiReport] = useState<DeAiReport | null>(null);
   const [closeLoopReport, setCloseLoopReport] = useState<CloseLoopReport | null>(null);
+  const [auditRepairPreview, setAuditRepairPreview] = useState<AuditRepairResponse | null>(null);
+  const [auditRepairHistory, setAuditRepairHistory] = useState<AiGenerationHistoryItem[]>([]);
+  const [activeAuditRepairHistId, setActiveAuditRepairHistId] = useState<number | null>(null);
+  const [repairingAudit, setRepairingAudit] = useState(false);
   const [closingLoop, setClosingLoop] = useState(false);
   const [versions, setVersions] = useState<ChapterVersion[] | null>(null);
   const [directorReport, setDirectorReport] = useState<DirectorReport | null>(null);
@@ -556,13 +564,16 @@ export function WriterWorkbench({
     pid: number | null,
     cid: number | null,
     hydrateBeats = false,
-    selectLatest?: 'director_report' | 'close_loop' | 'director_beats'
+    selectLatest?: 'director_report' | 'close_loop' | 'director_beats' | 'audit_repair'
   ) => {
     const seq = ++historyReqSeqRef.current;
     if (!pid || !cid) {
       setDirectorReportHistory([]);
       setCloseLoopHistory([]);
       setDirectorBeatsHistory([]);
+      setAuditRepairHistory([]);
+      setAuditRepairPreview(null);
+      setActiveAuditRepairHistId(null);
       if (hydrateBeats) {
         setDirectorBeats([]);
         setDirectorHookGoal('');
@@ -571,18 +582,28 @@ export function WriterWorkbench({
       return;
     }
     try {
-      const [drRes, clRes, btRes] = await Promise.all([
+      const [drRes, clRes, btRes, arRes] = await Promise.all([
         aiHistoryApi.list({ kind: 'director_report', project_id: pid, chapter_id: cid, limit: 15 }).catch(() => ({ items: [] })),
         aiHistoryApi.list({ kind: 'close_loop', project_id: pid, chapter_id: cid, limit: 15 }).catch(() => ({ items: [] })),
         aiHistoryApi.list({ kind: 'director_beats', project_id: pid, chapter_id: cid, limit: 15 }).catch(() => ({ items: [] })),
+        aiHistoryApi.list({ kind: 'audit_repair', project_id: pid, chapter_id: cid, limit: 15 }).catch(() => ({ items: [] })),
       ]);
       if (historyReqSeqRef.current !== seq) return;
       const drItems = drRes.items || [];
       const clItems = clRes.items || [];
       const btItems = btRes.items || [];
+      const arItems = arRes.items || [];
       setDirectorReportHistory(drItems);
       setCloseLoopHistory(clItems);
       setDirectorBeatsHistory(btItems);
+      setAuditRepairHistory(arItems);
+      if (hydrateBeats) {
+        setAuditRepairPreview(null);
+        setActiveAuditRepairHistId(null);
+      }
+      if (selectLatest === 'audit_repair' && arItems.length > 0) {
+        setActiveAuditRepairHistId(arItems[0].id);
+      }
       if (selectLatest === 'director_report' && drItems.length > 0) {
         setActiveDirectorRepHistId(drItems[0].id);
       }
@@ -896,6 +917,50 @@ export function WriterWorkbench({
     }
   };
 
+  const handlePreviewAuditRepair = async () => {
+    if (!project || !closeLoopReport || closeLoopReport.consistency_issues.length === 0 || repairingAudit) return;
+    const saved = await saveChapterInternal();
+    if (!saved) return;
+    setRepairingAudit(true);
+    try {
+      const res = await api.repairChapterAudit(project.id, saved.id, {
+        consistency_issues: closeLoopReport.consistency_issues,
+        apply: false,
+      });
+      setAuditRepairPreview(res);
+      showToast(res.patches_applied > 0 ? `已生成 ${res.patches_applied}/${res.patches_proposed} 处修补预览（保留率 ${(res.preservation_ratio * 100).toFixed(1)}%）` : `未命中可安全应用的精确修补补丁`);
+    } catch (err) {
+      showToast(`生成修补预览失败：${(err as Error).message}`);
+    } finally {
+      setRepairingAudit(false);
+    }
+  };
+
+  const handleApplyAuditRepair = async () => {
+    if (!project || !closeLoopReport || !auditRepairPreview || repairingAudit) return;
+    const saved = await saveChapterInternal();
+    if (!saved) return;
+    setRepairingAudit(true);
+    try {
+      const res = await api.repairChapterAudit(project.id, saved.id, {
+        consistency_issues: closeLoopReport.consistency_issues,
+        apply: true,
+      });
+      if (res.applied_to_chapter) {
+        setDraftText(res.patched_content);
+        setAuditRepairPreview(null);
+        void loadChapterAiHistories(project.id, saved.id, false, 'audit_repair');
+        showToast(`已应用 ${res.patches_applied} 处外科修补并保存版本快照`);
+      } else {
+        showToast(`本次未修改正文`);
+      }
+    } catch (err) {
+      showToast(`应用修补失败：${(err as Error).message}`);
+    } finally {
+      setRepairingAudit(false);
+    }
+  };
+
   const handleStopGenerate = () => {
     abortRef.current?.abort();
     abortRef.current = null;
@@ -1046,7 +1111,37 @@ export function WriterWorkbench({
     }
   };
 
+  const activeChapterObj = useMemo(
+    () => (project?.chapters || []).find((c) => c.id === activeChapterId) || null,
+    [project?.chapters, activeChapterId]
+  );
+  const outlineStages = useMemo(
+    () => flattenStages(buildOutlineVolumeGroups(project?.volume_outlines || '', project?.chapters || [])),
+    [project?.volume_outlines, project?.chapters]
+  );
+  const currentOutlineStage = useMemo(
+    () => (activeChapterObj ? findStageForChapter(outlineStages, activeChapterObj.chapter_num) : null),
+    [outlineStages, activeChapterObj]
+  );
+  const nextOutlineStage = useMemo(() => {
+    if (!currentOutlineStage) return null;
+    const idx = outlineStages.findIndex((st) => st.id === currentOutlineStage.id);
+    return idx >= 0 && idx + 1 < outlineStages.length ? outlineStages[idx + 1] : null;
+  }, [outlineStages, currentOutlineStage]);
+  const isOutlineMissing = Boolean(activeChapterObj && !chapterOutline.trim());
+  const isStageCompletePrompt = Boolean(
+    currentOutlineStage &&
+      nextOutlineStage &&
+      nextOutlineStage.outlineCount === 0 &&
+      activeChapterObj &&
+      currentOutlineStage.chapters.filter((c) => (c.outline || '').trim()).slice(-1)[0]?.id === activeChapterObj.id
+  );
+
   const handleGenerate = async (useExistingBeats = false) => {
+    if (isOutlineMissing) {
+      showToast('当前章节尚未生成细纲，请先前往「02 大纲章节」补全本阶段章纲');
+      return;
+    }
     let selectedText = '';
     let selStart = 0;
     let selEnd = 0;
@@ -1079,7 +1174,7 @@ export function WriterWorkbench({
     const beforeSel = draftText.slice(0, selStart);
     const afterSel = draftText.slice(selEnd);
     const prefix = appendMode && draftText.trim() ? draftText.trimEnd() + '\n\n' : '';
-    if (mode !== 'partial_rewrite' && !appendMode) setDraftText('');
+    if (mode !== 'partial_rewrite' && mode !== 'beat_sheet' && !appendMode) setDraftText('');
 
     let generated = '';
     try {
@@ -1137,7 +1232,7 @@ export function WriterWorkbench({
             if (mode === 'partial_rewrite') {
               setDraftText(beforeSel + generated + afterSel);
             } else if (mode === 'beat_sheet') {
-              setChapterOutline((prev) => (prev ? prev + p.content : p.content));
+              setChapterOutline(generated);
             } else {
               setDraftText(prefix + generated);
             }
@@ -1167,7 +1262,10 @@ export function WriterWorkbench({
             if (typeof p.content === 'string' && p.content) {
               if (mode === 'partial_rewrite') {
                 setDraftText(beforeSel + p.content + afterSel);
-              } else if (mode !== 'beat_sheet') {
+              } else if (mode === 'beat_sheet') {
+                generated = p.content;
+                setChapterOutline(p.content);
+              } else {
                 setDraftText(prefix + p.content);
               }
             }
@@ -1190,9 +1288,22 @@ export function WriterWorkbench({
           }
         }
       }
+      if (mode === 'beat_sheet' && generated.trim()) {
+        if (activeChapterId) setChapters((prev) => prev.map((c) => (c.id === activeChapterId ? { ...c, outline: generated } : c)));
+        if (project?.id) {
+          try {
+            const freshProj = await api.getProject(project.id);
+            if (Array.isArray(freshProj.chapters)) {
+              setChapters(freshProj.chapters);
+              const freshCh = activeChapterId ? freshProj.chapters.find((c) => c.id === activeChapterId) : undefined;
+              if (freshCh && typeof freshCh.outline === 'string' && freshCh.outline.trim()) setChapterOutline(freshCh.outline);
+            }
+          } catch {}
+        }
+      }
       showToast(
         mode === 'beat_sheet'
-          ? '节拍骨架已生成到左侧章纲框！'
+          ? '节拍骨架已替换并保存到左侧章纲框！'
           : mode === 'director_craft'
             ? '导演分拍精写完成！不满意的单个分拍可直接点「重Roll」原地重写'
             : '生成完成！可点击「完成闭环审计」检查 AI 味与吃书'
@@ -2432,6 +2543,31 @@ export function WriterWorkbench({
           </div>
         )}
 
+        {(isOutlineMissing || isStageCompletePrompt) && project && (
+          <div className="mx-4 mt-3 rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="text-slate-200">
+              {isOutlineMissing
+                ? `第 ${activeChapterObj?.chapter_num ?? ''} 章尚无细纲：已暂停 AI 生成/续写/扩写（你仍可手动输入编辑正文）`
+                : '本阶段正文已完成，后续章节细纲未生成'}
+            </div>
+            {onJumpToOutlines && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (isOutlineMissing && activeChapterObj) {
+                    onJumpToOutlines(project.id, { chapterNum: activeChapterObj.chapter_num, stageStart: currentOutlineStage?.startChapter, stageEnd: currentOutlineStage?.endChapter });
+                  } else if (nextOutlineStage) {
+                    onJumpToOutlines(project.id, { stageStart: nextOutlineStage.startChapter, stageEnd: nextOutlineStage.endChapter });
+                  }
+                }}
+                className="shrink-0 rounded-lg bg-slate-100 px-3 py-1 text-[11px] font-semibold text-slate-950 hover:opacity-90 transition cursor-pointer"
+              >
+                {isOutlineMissing ? '前往 02 大纲章节生成细纲' : '前往下一阶段生成细纲'}
+              </button>
+            )}
+          </div>
+        )}
+
         {/* V4.0 Novel IDE Editor (60-step Undo/Redo, Inline Highlights, Entity Inspector, Find/Replace, Ghost Text, Style Pin) */}
         <NovelIdeEditor
           editorRef={editorRef}
@@ -2700,13 +2836,109 @@ export function WriterWorkbench({
             </div>
             {closeLoopReport.consistency_issues.length > 0 && (
               <div className="space-y-1.5">
-                <div className="text-xs font-semibold text-rose-300">吃书/一致性排查：</div>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-semibold text-rose-300">吃书/一致性排查：</div>
+                  <button
+                    onClick={handlePreviewAuditRepair}
+                    disabled={repairingAudit}
+                    className="px-2 py-1 rounded border border-emerald-500/40 bg-emerald-500/10 text-[11px] text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 cursor-pointer"
+                  >
+                    {repairingAudit ? '生成中...' : '生成外科修补预览'}
+                  </button>
+                </div>
+                {auditRepairPreview && (
+                  <div className="rounded-lg border border-emerald-500/35 bg-slate-950/90 p-2.5 space-y-2 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-emerald-300 font-medium">
+                        命中 {auditRepairPreview.patches_applied}/{auditRepairPreview.patches_proposed} 处 · 原文保留率 {(auditRepairPreview.preservation_ratio * 100).toFixed(1)}%
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        {!auditRepairPreview.applied_to_chapter && auditRepairPreview.patches_applied > 0 && (
+                          <button
+                            onClick={handleApplyAuditRepair}
+                            disabled={repairingAudit}
+                            className="px-2 py-0.5 rounded bg-emerald-600/80 text-white hover:bg-emerald-500 disabled:opacity-50 cursor-pointer"
+                          >
+                            应用修补到正文
+                          </button>
+                        )}
+                        <button
+                          onClick={() => setAuditRepairPreview(null)}
+                          className="px-2 py-0.5 rounded border border-slate-700 text-slate-300 hover:bg-slate-800 cursor-pointer"
+                        >
+                          取消预览
+                        </button>
+                      </div>
+                    </div>
+                    {auditRepairPreview.applied_patches.map((pt, pidx) => {
+                      const isCraft = pt.issue_type === 'craft' || pt.category === '去AI';
+                      const typeLabel = isCraft ? '文笔' : '逻辑';
+                      const catLabel = pt.category || '';
+                      return (
+                        <div key={pidx} className="rounded bg-slate-900/80 border border-slate-800 p-2 space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                            <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium border ${isCraft ? 'bg-amber-500/15 border-amber-500/30 text-amber-300' : 'bg-sky-500/15 border-sky-500/30 text-sky-300'}`}>
+                              {typeLabel}
+                            </span>
+                            {catLabel && (
+                              <span className="rounded px-1.5 py-0.5 text-[10px] bg-slate-800 border border-slate-700 text-slate-300">
+                                {catLabel}
+                              </span>
+                            )}
+                            <span>{pt.reason}</span>
+                          </div>
+                          <div className="text-rose-300 line-through">{pt.original_excerpt}</div>
+                          <div className="text-emerald-300">{pt.revised_excerpt}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
                 {closeLoopReport.consistency_issues.map((c, idx) => (
                   <div key={idx} className="rounded bg-rose-500/10 border border-rose-500/30 p-2 text-xs">
                     <div className="text-rose-300 font-medium">[{c.severity}] {c.issue}</div>
                     <div className="text-slate-400 mt-0.5">建议：{c.suggestion}</div>
                   </div>
                 ))}
+              </div>
+            )}
+            {auditRepairHistory.length > 0 && (
+              <div className="rounded-lg border border-emerald-500/25 bg-slate-950/60 p-2 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-emerald-300">修补历史 ({auditRepairHistory.length})</span>
+                  <AiHistoryBar
+                    compact
+                    label="修补记录"
+                    items={auditRepairHistory}
+                    activeId={activeAuditRepairHistId}
+                    onSelect={(item) => {
+                      try {
+                        const parsed = JSON.parse(item.content);
+                        setActiveAuditRepairHistId(item.id);
+                        setAuditRepairPreview({
+                          patched_content: '',
+                          applied_patches: Array.isArray(parsed?.applied_patches) ? parsed.applied_patches : [],
+                          patches_proposed: Number(parsed?.patches_applied ?? 0) + Number(parsed?.skipped_count ?? 0),
+                          patches_applied: Number(parsed?.patches_applied ?? 0),
+                          skipped_count: Number(parsed?.skipped_count ?? 0),
+                          preservation_ratio: Number(parsed?.preservation_ratio ?? 1),
+                          applied_to_chapter: true,
+                          source_issues_count: Number(parsed?.patches_applied ?? 0),
+                        });
+                      } catch {}
+                    }}
+                    onDelete={async (item) => {
+                      try {
+                        await aiHistoryApi.remove(item.id);
+                        const next = auditRepairHistory.filter((x) => x.id !== item.id);
+                        setAuditRepairHistory(next);
+                        if (activeAuditRepairHistId === item.id) {
+                          setActiveAuditRepairHistId(next.length > 0 ? next[0].id : null);
+                        }
+                      } catch {}
+                    }}
+                  />
+                </div>
               </div>
             )}
             {closeLoopReport.ledger_updates && closeLoopReport.ledger_updates.length > 0 && (

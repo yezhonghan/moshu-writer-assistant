@@ -141,13 +141,13 @@ extension RankCrawlerDeconstructExtension on RankCrawlerMobileService {
         {
           'role': 'system',
           'content':
-              '你是起点白金责编兼番茄百万爆款主编。请在已有拆书报告基础上**继续追加拆解第 $startCh–$endCh 章**（所有结论须锚定具体人物/道具/事件，禁空泛套话），严格返回合法 JSON 对象：\n'
-              '{"updated_summary_verdict":"融合第1–$endCh章的升级版商业定调","new_chapter_beats":[{"chapter_num":$startCh,"title":"章名","role":"剧情定位","setup_cost":"困境/代价","info_asymmetry":"信息差","conflict":"核心矛盾","payoff":"爽点兑现","hook":"章末钩子","pacing_score":8}],"updated_pacing_and_expectation":{"climax_cycle":"更新后爽点周期","expectation_ladder":"期待感阶梯升级","reaction_chain":"群像反应链"},"new_style_dna_rules":["新增可复用文风硬规"],"scene_style_dna":{"battle":"","dialogue":"","thrill":"","suspense":""},"new_reusable_formulas":["新增可复用桥段公式"],"new_validated_highlights":[{"chapter_num":$startCh,"excerpt_hint":"高光桥段","why_it_works":"原因"}],"new_poison_points":[{"location":"第$startCh–$endCh章","issue":"新暴露毒点或节奏硬伤","avoidance_rule":"避坑硬规"}]}',
+              '你是起点白金责编兼番茄百万爆款主编。请在已有拆书报告基础上**按 user 指定区间继续追加拆解**（所有结论须锚定具体人物/道具/事件，禁空泛套话），严格返回合法 JSON 对象：\n'
+              '{"updated_summary_verdict":"融合全部已拆章节的升级版商业定调","new_chapter_beats":[{"chapter_num":0,"title":"章名","role":"剧情定位","setup_cost":"困境/代价","info_asymmetry":"信息差","conflict":"核心矛盾","payoff":"爽点兑现","hook":"章末钩子","pacing_score":8}],"updated_pacing_and_expectation":{"climax_cycle":"更新后爽点周期","expectation_ladder":"期待感阶梯升级","reaction_chain":"群像反应链"},"new_style_dna_rules":["新增可复用文风硬规"],"scene_style_dna":{"battle":"","dialogue":"","thrill":"","suspense":""},"new_reusable_formulas":["新增可复用桥段公式"],"new_validated_highlights":[{"chapter_num":0,"excerpt_hint":"高光桥段","why_it_works":"原因"}],"new_poison_points":[{"location":"章节位置","issue":"新暴露毒点或节奏硬伤","avoidance_rule":"避坑硬规"}]}',
         },
         {
           'role': 'user',
           'content':
-              '作品：《${existingReport.title}》（已有前 $existingMax 章定调：${prevMap['summary_verdict'] ?? '无'}）\n'
+              '【续拆区间】第 $startCh–$endCh 章\n作品：《${existingReport.title}》（已有前 $existingMax 章定调：${prevMap['summary_verdict'] ?? '无'}）\n'
               '前序最近节拍：$prevTailJson$chaptersDigest',
         },
       ],

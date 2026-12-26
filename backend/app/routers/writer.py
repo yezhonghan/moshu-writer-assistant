@@ -27,6 +27,7 @@ from ..services.graph_service import get_chapter_subgraph
 from ..services.moshu_service import (
     STYLE_SCENE_META,
     build_beat_expand_messages,
+    break_long_paragraphs,
     build_de_ai_rewrite_messages,
     build_director_beat_plan_messages,
     build_inline_action_messages,
@@ -141,6 +142,7 @@ def _load_writer_context(payload: Any) -> Dict[str, Any]:
     prev_memory = ""
     volume_memory = ""
     open_foreshadows = ""
+    outline_stage_context = ""
     benchmark_guide = ""
     benchmark_report_id = 0
     project_genre = ""
@@ -180,10 +182,9 @@ def _load_writer_context(payload: Any) -> Dict[str, Any]:
         style_fingerprint = mem["style_fingerprint"]
         prev_memory = mem["prev_memory"]
         prev_ch_content = str(mem.get("prev_chapter_content") or "")
-        if prev_ch_content:
-            prev_avoid_phrases = extract_overused_phrases_local(prev_ch_content, min_count=3)[:5]
         volume_memory = mem["volume_memory"]
         open_foreshadows = mem.get("open_foreshadows", "")
+        outline_stage_context = mem.get("outline_stage_context", "")
         benchmark_guide = mem["benchmark_guide"]
         benchmark_report_id = int(mem.get("benchmark_report_id") or 0)
         chapter_outline = mem["chapter_outline"]
@@ -248,7 +249,19 @@ def _load_writer_context(payload: Any) -> Dict[str, Any]:
         for it in ledger_items
     )
 
+    ignore_terms: List[str] = []
+    for _ent in lorebook_entities or []:
+        _nm = str(_ent.get("name") or "").strip()
+        if len(_nm) >= 2 and _nm not in ignore_terms:
+            ignore_terms.append(_nm)
+    for _m in re.findall(r"(?:^|\n)[#\-*\s]*(?:主角|核心角色|配角|反派|女主|男主)?[:：\s]*([\u4e00-\u9fff]{2,4})(?:[（(｜|·,，:：\n]|$)", character_matrix or ""):
+        _nm = _m.strip()
+        if len(_nm) >= 2 and _nm not in ("角色", "主角", "反派", "女主", "男主", "性格", "动机", "小传", "身份", "阵营", "备注", "口癖", "名字", "关系", "核心", "成长") and _nm not in ignore_terms:
+            ignore_terms.append(_nm)
+    if prev_ch_content:
+        prev_avoid_phrases = extract_overused_phrases_local(prev_ch_content, min_count=3, ignore_terms=ignore_terms)[:5]
     return {
+        "ignore_terms": ignore_terms,
         "project_genre": project_genre,
         "world_bible": world_bible,
         "world_bible_static": world_bible_static,
@@ -264,6 +277,7 @@ def _load_writer_context(payload: Any) -> Dict[str, Any]:
         "prev_avoid_phrases": prev_avoid_phrases,
         "volume_memory": volume_memory,
         "open_foreshadows": open_foreshadows,
+        "outline_stage_context": outline_stage_context,
         "benchmark_guide": benchmark_guide,
         "benchmark_report_id": benchmark_report_id,
         "chapter_outline": chapter_outline,
@@ -379,8 +393,8 @@ def _compute_beat_word_budget(
     written_chars: int = 0,
     remaining_beats: int = 1,
 ) -> int:
-    """Compute a per-beat target word count clamped to [220, 1200], dynamically rebalancing remaining budget."""
-    planned = max(220, min(1200, int(planned_target or 450)))
+    """Compute a per-beat target word count clamped to [220, 1400], dynamically rebalancing remaining budget."""
+    planned = max(220, min(1400, int(planned_target or 700)))
     if total_target_words is None or total_target_words <= 0:
         return planned
     rem_beats = max(1, int(remaining_beats))
@@ -389,7 +403,7 @@ def _compute_beat_word_budget(
         balanced = rem_total
     else:
         balanced = int(round(0.5 * planned + 0.5 * (rem_total / rem_beats)))
-    return max(220, min(1200, balanced))
+    return max(220, min(1400, balanced))
 
 
 async def _run_beat_de_ai_gate(
@@ -397,17 +411,24 @@ async def _run_beat_de_ai_gate(
     enabled: bool = True,
     voice_anchor: str = "",
     exit_handoff: str = "",
+    platform_style: str = "qidian_classic",
+    ignore_terms: Optional[List[str]] = None,
+    track_label: str = "",
+    style_hint: str = "",
 ) -> Tuple[str, int, int, Dict[str, Any]]:
-    """Zero-cost local structural & blacklist de-AI check + 4-tier fault-tolerant micro surgical patch."""
-    report = run_de_ai_check(beat_text)
+    """Zero-cost local structural & blacklist de-AI check + track/style-aware micro surgical patch."""
+    beat_text = break_long_paragraphs(beat_text)
+    report = run_de_ai_check(beat_text, platform_style=platform_style, ignore_terms=ignore_terms)
     score = int(report.get("score", 100))
     if not enabled:
         return beat_text, score, 0, report
     hit_count = int(report.get("total_hit_count", 0))
     psych_hits = report.get("psych_tell_hits") or []
     struct_warns = report.get("structural_warnings") or []
+    # Only trigger fast-model patch on real AI tells or high-risk structural defects (never on non-punitive repetition hints alone)
+    hard_struct_warns = [w for w in struct_warns if "高频复读" not in w]
     end_warns = report.get("ending_warnings") or []
-    if hit_count == 0 and not psych_hits and not struct_warns and not end_warns:
+    if hit_count == 0 and not psych_hits and not hard_struct_warns and not end_warns:
         return beat_text, score, 0, report
 
     lines: List[str] = []
@@ -426,6 +447,8 @@ async def _run_beat_de_ai_gate(
             "\n".join(lines),
             voice_anchor=voice_anchor,
             exit_handoff=exit_handoff,
+            track_label=track_label,
+            style_hint=style_hint,
         )
         patch_obj = await chat_completion_json(
             patch_msgs,
@@ -456,7 +479,7 @@ async def _run_beat_de_ai_gate(
             working = beat_text
             for s0, e0, rev in sorted(located_edits, key=lambda x: x[0], reverse=True):
                 working = working[:s0] + rev + working[e0:]
-            new_report = run_de_ai_check(working)
+            new_report = run_de_ai_check(working, platform_style=platform_style, ignore_terms=ignore_terms)
             new_score = int(new_report.get("score", score))
             # Only accept patch if it improves or preserves quality (never degrade)
             if new_score >= score:
@@ -550,6 +573,7 @@ async def plan_director_beats(payload: WriterBeatPlanRequest):
         prev_memory=ctx["prev_memory"],
         volume_memory=ctx["volume_memory"],
         open_foreshadows=ctx["open_foreshadows"],
+        outline_context=ctx.get("outline_stage_context", ""),
         benchmark_guide=ctx["benchmark_guide"],
         lorebook_text=ctx["lorebook_text"],
         ledger_text=ctx["ledger_text"],
@@ -617,13 +641,13 @@ async def expand_single_beat(payload: WriterExpandBeatRequest, request: Request)
         )
     )
     avoid_phrases = list(dict.fromkeys(
-        extract_overused_phrases_local(payload.written_so_far, min_count=3) + list(ctx.get("prev_avoid_phrases") or [])
+        extract_overused_phrases_local(payload.written_so_far, min_count=3, ignore_terms=ctx.get("ignore_terms")) + list(ctx.get("prev_avoid_phrases") or [])
     ))[:8]
     bench_scene_dna = load_benchmark_scene_dna(ctx["benchmark_report_id"], scene_type=b_scene)
     sampling = get_scene_sampling_params(b_scene)
     beat_word_budget = _compute_beat_word_budget(payload.beat.get("target_words"))
     beat_for_prompt = {**payload.beat, "target_words": beat_word_budget}
-    example_seed = int(ctx.get("current_ch_num") or payload.chapter_id or 1)
+    example_seed = int(payload.project_id or 0)
 
     b_msgs = build_beat_expand_messages(
         beat=beat_for_prompt,
@@ -654,6 +678,7 @@ async def expand_single_beat(payload: WriterExpandBeatRequest, request: Request)
         example_seed=example_seed,
         genre=ctx["project_genre"],
         benchmark_scene_dna=bench_scene_dna,
+        outline_context=ctx.get("outline_stage_context", ""),
     )
 
     async def single_beat_stream():
@@ -664,7 +689,7 @@ async def expand_single_beat(payload: WriterExpandBeatRequest, request: Request)
                 temperature=sampling["temperature"],
                 frequency_penalty=sampling["frequency_penalty"],
                 presence_penalty=sampling["presence_penalty"],
-                max_tokens=max(400, int(beat_word_budget * 1.8)),
+                max_tokens=max(500, int(beat_word_budget * 2.0)),
                 tier="writer",
                 scene="writer.expand_beat",
                 scene_detail=f"第{payload.beat_index}/{payload.total_beats}拍 ({b_scene})",
@@ -679,6 +704,10 @@ async def expand_single_beat(payload: WriterExpandBeatRequest, request: Request)
                 enabled=payload.auto_de_ai_gate,
                 voice_anchor=ctx["character_voices"],
                 exit_handoff=str(payload.beat.get("exit_handoff") or ""),
+                platform_style=payload.platform_style,
+                ignore_terms=ctx.get("ignore_terms"),
+                track_label=ctx.get("project_genre", ""),
+                style_hint=global_style,
             )
             if applied > 0:
                 yield f"data: {json.dumps({'type': 'beat_refined', 'beat_index': payload.beat_index, 'content': final_text, 'applied_patches': applied, 'de_ai_score': de_ai_score}, ensure_ascii=False)}\n\n"
@@ -772,6 +801,7 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                         formulas=formulas,
                         draft_text=payload.draft_text or "",
                         genre=ctx["project_genre"],
+                        outline_context=ctx.get("outline_stage_context", ""),
                     )
                     plan_obj = await chat_completion_json(
                         plan_msgs,
@@ -809,7 +839,7 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                 total_beats = len(beats)
                 # 章级范例轮换种子：同章各拍共用，保证 system prefix 逐字节一致以命中缓存；
                 # 不同章使用不同种子，避免同一组白金意象跨章复读。
-                example_seed = int(ctx.get("current_ch_num") or payload.chapter_id or 1)
+                example_seed = int(payload.project_id or 0)
 
                 for idx, beat in enumerate(beats, start=1):
                     if await request.is_disconnected():
@@ -830,7 +860,7 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                         )
                     )
                     avoid_phrases = list(dict.fromkeys(
-                        extract_overused_phrases_local(full_written_acc, min_count=3) + list(ctx.get("prev_avoid_phrases") or [])
+                        extract_overused_phrases_local(full_written_acc, min_count=3, ignore_terms=ctx.get("ignore_terms")) + list(ctx.get("prev_avoid_phrases") or [])
                     ))[:8]
                     bench_scene_dna = load_benchmark_scene_dna(benchmark_report_id, scene_type=b_scene)
                     sampling = get_scene_sampling_params(b_scene)
@@ -875,6 +905,7 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                         example_seed=example_seed,
                         genre=ctx["project_genre"],
                         benchmark_scene_dna=bench_scene_dna,
+                        outline_context=ctx.get("outline_stage_context", ""),
                     )
                     beat_buf: List[str] = []
                     async for token in stream_chat_completion(
@@ -882,7 +913,7 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                         temperature=sampling["temperature"],
                         frequency_penalty=sampling["frequency_penalty"],
                         presence_penalty=sampling["presence_penalty"],
-                        max_tokens=max(400, int(beat_word_budget * 1.8)),
+                        max_tokens=max(500, int(beat_word_budget * 2.0)),
                         tier="writer",
                         scene="writer.director_beat_expand",
                         scene_detail=f"第{idx}/{total_beats}拍 ({b_scene})",
@@ -901,6 +932,10 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                                 enabled=payload.auto_de_ai_gate,
                                 voice_anchor=ctx["character_voices"],
                                 exit_handoff=str(beat.get("exit_handoff") or ""),
+                                platform_style=payload.platform_style,
+                                ignore_terms=ctx.get("ignore_terms"),
+                                track_label=ctx.get("project_genre", ""),
+                                style_hint=global_style,
                             ),
                             _update_scene_state_after_beat(raw_beat_text, live_scene_state, idx),
                         )
@@ -910,6 +945,10 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                             enabled=payload.auto_de_ai_gate,
                             voice_anchor=ctx["character_voices"],
                             exit_handoff=str(beat.get("exit_handoff") or ""),
+                            platform_style=payload.platform_style,
+                            ignore_terms=ctx.get("ignore_terms"),
+                            track_label=ctx.get("project_genre", ""),
+                            style_hint=global_style,
                         )
                     beat_texts.append(final_beat_text)
                     if applied > 0:
@@ -926,7 +965,21 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
 
                 final_full = "\n\n".join(beat_texts)
                 actual_chars = len(re.sub(r"\s+", "", final_full))
-                complete_task(_dc_tid, detail=f"导演分拍精写完成（共 {len(beats)} 拍 · 实测 {actual_chars} 字）")
+                if final_full.strip():
+                    try:
+                        from ..services.ai_history_service import save_ai_history
+                        save_ai_history(
+                            kind="writer_generate:director_craft",
+                            content=final_full,
+                            title=f"导演分拍精写 · {len(beats)} 拍 ({actual_chars}字)",
+                            project_id=payload.project_id,
+                            chapter_id=payload.chapter_id,
+                            meta={"mode": "director_craft", "actual_chars": actual_chars, "target_words": payload.target_words, "beats_count": len(beats)},
+                        )
+                    except Exception as _persist_exc:
+                        import logging
+                        logging.getLogger(__name__).warning("save_ai_history failed (director_craft): %s", _persist_exc)
+                complete_task(_dc_tid, detail=f"导演分拍精写完成（共 {len(beats)} 拍 · 实测 {actual_chars} 字）", result={"content": final_full, "actual_chars": actual_chars, "chapter_id": payload.chapter_id, "project_id": payload.project_id, "mode": "director_craft"})
                 yield f"data: {json.dumps({'type': 'done', 'content': final_full, 'beat_texts': beat_texts, 'actual_chars': actual_chars, 'target_words': payload.target_words, 'triggered_entities': [e['name'] for e in lorebook_entities]}, ensure_ascii=False)}\n\n"
             except asyncio.CancelledError:
                 from ..services.task_manager import cancel_task
@@ -945,7 +998,7 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
         else ""
     )
     regular_avoid_phrases = list(dict.fromkeys(
-        extract_overused_phrases_local(payload.draft_text or "", min_count=3) + list(ctx.get("prev_avoid_phrases") or [])
+        extract_overused_phrases_local(payload.draft_text or "", min_count=3, ignore_terms=ctx.get("ignore_terms")) + list(ctx.get("prev_avoid_phrases") or [])
     ))[:8]
     messages = build_writer_messages(
         mode=payload.mode,
@@ -978,8 +1031,9 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
         character_voices=ctx["character_voices"],
         self_book_recalls=ctx["self_book_recalls"],
         genre=ctx["project_genre"],
-        example_seed=int(ctx.get("current_ch_num") or payload.chapter_id or 1),
+        example_seed=int(payload.project_id or 0),
         avoid_phrases=regular_avoid_phrases,
+        outline_context=ctx.get("outline_stage_context", ""),
     )
 
     # P0-2: max_tokens 是输出上限而非字数目标。中文约 1 字≈1.3~1.5 token，1.8 系数留余量但不放纵；
@@ -1051,7 +1105,44 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
             }
             if de_ai_score is not None:
                 done_payload["de_ai_score"] = de_ai_score
-            complete_task(_gen_tid, detail=f"生成完成（实测 {actual_chars} 字）")
+            if final_text.strip():
+                try:
+                    from ..services.ai_history_service import save_ai_history
+                    save_ai_history(
+                        kind=f"writer_generate:{payload.mode}",
+                        content=final_text,
+                        title=f"{mode_label_map.get(payload.mode, payload.mode)} ({actual_chars}字)",
+                        project_id=payload.project_id,
+                        chapter_id=payload.chapter_id,
+                        meta={"mode": payload.mode, "actual_chars": actual_chars, "target_words": payload.target_words, "de_ai_score": de_ai_score},
+                    )
+                except Exception as _persist_exc:
+                    import logging
+                    logging.getLogger(__name__).warning("save_ai_history failed (%s): %s", payload.mode, _persist_exc)
+            outline_persisted = False
+            if payload.mode == "beat_sheet" and payload.chapter_id and final_text.strip():
+                try:
+                    from datetime import datetime, timezone
+                    _now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+                    with db_session() as _conn:
+                        _row = _conn.execute("SELECT outline, chapter_num, project_id FROM chapters WHERE id = ?", (payload.chapter_id,)).fetchone()
+                        if _row is not None:
+                            _old_outline = (_row["outline"] or "").strip()
+                            if _old_outline and _old_outline != final_text.strip():
+                                try:
+                                    from ..services.ai_history_service import save_ai_history
+                                    save_ai_history(kind="chapter_outline_snapshot", content=_old_outline, title=f"覆盖前备份 · 第{_row['chapter_num']}章细纲", project_id=payload.project_id or _row["project_id"], chapter_id=payload.chapter_id, meta={"reason": "beat_sheet_replace"})
+                                except Exception:
+                                    pass
+                            _conn.execute("UPDATE chapters SET outline = ?, updated_at = ? WHERE id = ?", (final_text, _now_iso, payload.chapter_id))
+                            _conn.commit()
+                            outline_persisted = True
+                    if outline_persisted:
+                        done_payload["outline_persisted"] = True
+                except Exception as _ol_exc:
+                    import logging
+                    logging.getLogger(__name__).warning("persist beat_sheet outline failed: %s", _ol_exc)
+            complete_task(_gen_tid, detail=f"生成完成（实测 {actual_chars} 字）", result={"content": final_text, "actual_chars": actual_chars, "chapter_id": payload.chapter_id, "project_id": payload.project_id, "mode": payload.mode, "outline_persisted": outline_persisted})
             yield f"data: {json.dumps(done_payload, ensure_ascii=False)}\n\n"
         except asyncio.CancelledError:
             cancel_task(_gen_tid)
@@ -1439,15 +1530,22 @@ async def run_dialogue_theater(payload: DialogueTheaterRequest):
     """V4.0 Dialogue Theater Sandbox: role-play 2-4 characters with distinct voice cards & epistemic blind spots."""
     voice_block = ""
     char_matrix = ""
+    world_ctx = ""
+    outline_ctx = ""
     if payload.project_id:
         hint = " ".join(payload.characters) + " " + payload.conflict_setup
         voice_block = load_character_voices_block(payload.project_id, hint_text=hint, limit=6)
         with db_session() as conn:
-            proj = conn.execute("SELECT character_matrix FROM projects WHERE id = ?", (payload.project_id,)).fetchone()
-            if proj and proj["character_matrix"]:
-                from ..services.memory_service import select_relevant_markdown_sections
+            proj = conn.execute("SELECT world_bible, character_matrix, total_outline, volume_outlines FROM projects WHERE id = ?", (payload.project_id,)).fetchone()
+            if proj:
+                from ..services.memory_service import select_outline_stage_slice, select_relevant_markdown_sections
 
-                char_matrix = select_relevant_markdown_sections(proj["character_matrix"], hint, max_chars=2200)
+                if proj["character_matrix"]:
+                    char_matrix = select_relevant_markdown_sections(proj["character_matrix"], hint, max_chars=2200)
+                if proj["world_bible"]:
+                    world_ctx = select_relevant_markdown_sections(proj["world_bible"], hint, max_chars=1400, always_include_hints=("核心梗", "力量体系", "势力"))
+                if (proj["volume_outlines"] or "").strip() or (proj["total_outline"] or "").strip():
+                    outline_ctx = select_outline_stage_slice(proj["total_outline"] or "", proj["volume_outlines"] or "", None, hint, max_chars=1200)
 
     chars_str = "、".join(payload.characters)
     msgs = [
@@ -1457,7 +1555,7 @@ async def run_dialogue_theater(payload: DialogueTheaterRequest):
                 "你是顶级网文群像编剧，正在「小黑屋对话飙戏沙盒」中演练一场高质量对手戏。\n"
                 "要求：\n"
                 "1. 严格区分每个角色的语言风格、口癖、身份称呼与潜台词，绝不千人一面；\n"
-                "2. 每轮台词必须夹带真实微动作或物件交互（倒茶、敲桌、停步、移开视线），砍掉无意义的“他冷笑道/他微微一笑道”；\n"
+                "2. 由对话意图、立场交锋与剧情节奏驱动场面，仅在情节转折或姿态/关系真实变化时穿插动作或物件交互，严禁每轮台词机械强加重复的手部/微动作（如搓手指、敲桌面、端茶停步等），砍掉无意义的“他冷笑道/他微微一笑道”；\n"
                 "3. 严格遵守信息差：不知道底牌的角色只能按自己的误判试探与施压；\n"
                 "4. 直接输出可直接拼入小说正文的高质感对话段落，不要加剧本式角色冒号前缀。"
             ),
@@ -1469,7 +1567,7 @@ async def run_dialogue_theater(payload: DialogueTheaterRequest):
 【信息差与盲区】{payload.hidden_info_gap or '各方互相试探，主角藏着未亮出的底牌'}
 【交锋基调与轮数】{payload.tone}（约 {payload.turns} 轮来回交锋）
 {f'\n【结构化角色声纹卡（必须严格执行口癖与称呼）】\n{voice_block}' if voice_block else ''}
-{f'\n【人物卡参考】\n{char_matrix}' if char_matrix else ''}""",
+{f'\n【世界观设定参考】\n{world_ctx}' if world_ctx else ''}\n{f'\n【总纲/分卷阶段参考】\n{outline_ctx}' if outline_ctx else ''}\n{f'\n【人物卡参考】\n{char_matrix}' if char_matrix else ''}""",
         },
     ]
     from ..services.ai_history_service import save_ai_history

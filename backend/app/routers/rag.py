@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from ..database import db_session
 from ..models import FormulaExtractRequest, RagDeepAnalyzeRequest, RagSearchRequest
 from ..services.json_utils import parse_json_robust
+from ..services.market_intel_service import extract_report_fusion_lines
 from ..services.llm_service import chat_completion
 from ..services.rag_service import (
     AVAILABLE_TAGS,
@@ -399,21 +400,9 @@ async def fuse_books(payload: FuseBooksRequest):
                 if rec["report_json"]:
                     try:
                         rep = json.loads(rec["report_json"])
-                        if rep.get("summary_verdict"):
-                            parts.append(f"  - 核心商业判断：{rep['summary_verdict']}")
-                        pkg = rep.get("commercial_packaging") or {}
-                        if pkg.get("logline") or pkg.get("goldfinger_loop"):
-                            parts.append(f"  - 卖点与金手指：{pkg.get('logline', '')} | {pkg.get('goldfinger_grade', '')} {pkg.get('goldfinger_loop', '')}")
-                        wc = rep.get("world_and_characters") or {}
-                        if wc.get("protagonist_profile") or wc.get("world_hook"):
-                            parts.append(f"  - 人设与世界观：{wc.get('protagonist_profile', '')} | {wc.get('world_hook', '')}")
-                        pacing = rep.get("pacing_and_expectation") or {}
-                        if pacing.get("climax_cycle"):
-                            parts.append(f"  - 节奏周期：{pacing.get('climax_cycle', '')}")
-                        formulas = rep.get("reusable_formulas") or []
-                        if formulas:
-                            parts.append(f"  - 可复用公式：{'；'.join(str(x) for x in formulas[:2])}")
-                    except Exception:
+                        for _fl in extract_report_fusion_lines(rep):
+                            parts.append(f"  - {_fl}")
+                    except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
                         pass
                 sample_text = "\n".join(parts) if parts else "  - （榜单热门作品）"
                 s_mode = rec["source_mode"] or ""
@@ -438,11 +427,7 @@ async def fuse_books(payload: FuseBooksRequest):
         {
             "role": "system",
             "content": (
-                "你是起点/番茄金牌策划编辑，擅长「七分八股三分创新」的多书杂交选题。\n"
-                "请将用户选中的多本参考书/榜单拆书作品的核心爽点、世界观规则、金手指机制或人物张力进行化学杂交，输出 3 套差异化新书立项方案。\n"
-                "注意：若样本同时包含「全文实拆」与「元数据推演」，请优先以全文实拆样本的真实节奏与金手指闭环为骨架，仅提取元数据推演样本的题材与卖点切口。\n"
-                "严格输出合法 JSON：\n"
-                '{"proposals":[{"title":"书名","genre":"题材流派","logline":"一句话核心卖点","goldfinger":"金手指/系统/外挂设计","conflict":"核心人物关系与前期矛盾","fusion_notes":"融合拆解（说明分别借用了哪本书的什么元素以及创新点）","viability_score":85,"risk_audit":"潜在题材冲突排雷与中后期崩盘预防建议"}]}'
+                '你是起点/番茄金牌策划编辑，擅长「七分八股三分创新」的多书结构化杂交选题。\n请将用户选中的多本参考书/榜单拆书作品的核心机制、节奏周期与人物张力进行化学融合，输出 3 套差异化新书立项方案。\n1. 样本置信度：若同时包含「全文实拆」与「元数据推演」，须优先以全文实拆样本的真实节奏与金手指闭环为骨架，仅提取元数据推演样本的题材与卖点切口。\n2. 赛道解耦：尊重目标题材自身规律，允许种田发育/悬疑推理/情感日常/权谋博弈/脑洞等多元节奏，严禁向非打脸赛道强行套用打脸、装逼或系统面板公式。\n3. 结构化化学反应（拒绝A设定+B背景生硬拼贴）：须写清主骨架来源、金手指/核心机制的代价与上限约束、融合后新增的原创矛盾，以及黄金三章的关键节拍与毒点规避。\n4. 严禁捏造留存率、追读率、均订、榜首数据等虚构商业指标；viability_score 须客观分布在 60-95 区间。\n严格输出合法 JSON：\n{"proposals":[{"title":"书名","genre":"题材流派","logline":"一句话核心卖点","goldfinger":"核心机制/金手指（含规则、代价与上限约束）","conflict":"核心人物关系、新增原创矛盾与黄金三章钩子","fusion_notes":"融合拆解（主骨架来源 + 借用机制 + 新增化学反应 + 黄金三章关键节拍 + 毒点避坑）","viability_score":82,"risk_audit":"潜在题材冲突排雷与中后期崩盘预防建议"}]}'
             ),
         },
         {
@@ -562,15 +547,13 @@ async def refine_fusion_proposals(payload: FusionRefineRequest):
         {
             "role": "system",
             "content": (
-                "你是起点/番茄金牌策划编辑。现在需要在作者已有多本融合立项方案的基础上，严格按照作者的新要求进行**定向二次迭代优化**。\n"
-                f"请返回与输入数量完全一致的 {len(targets)} 套调整后的方案，严格输出合法 JSON：\n"
-                '{"proposals":[{"title":"书名","genre":"题材流派","logline":"一句话核心卖点","goldfinger":"金手指/系统/外挂设计","conflict":"核心人物关系与前期矛盾","fusion_notes":"融合拆解（保留并更新融合元素与本次微调亮点）"}]}'
+                '你是起点/番茄金牌策划编辑。现在需要在作者已有多本融合立项方案的基础上，严格按照作者的新要求进行**定向二次迭代优化**。\n核心约束：赛道解耦（勿向非打脸题材强塞打脸/装逼/系统公式）；金手指/机制须保留代价与上限约束；严禁捏造留存率/追读率/均订等虚构商业指标；返回与输入数量完全一致的方案数，并保留/更新 viability_score（60-95 客观区间）与 risk_audit。\n严格输出合法 JSON：\n{"proposals":[{"title":"书名","genre":"题材流派","logline":"一句话核心卖点","goldfinger":"核心机制/金手指（含代价与上限约束）","conflict":"核心人物关系、原创矛盾与黄金三章钩子","fusion_notes":"融合拆解（保留并更新融合元素、三章关键节拍与本次微调亮点）","viability_score":82,"risk_audit":"潜在题材冲突排雷与中后期崩盘预防建议"}]}'
             ),
         },
         {
             "role": "user",
             "content": (
-                f"【融合样本来源】{src_line}\n"
+                f"【目标输出数量】请严格返回 {len(targets)} 套调整后的方案（与输入数量一致）。\n【融合样本来源】{src_line}\n"
                 f"【当前待调整方案（共 {len(targets)} 套）】\n"
                 f"{json.dumps(targets, ensure_ascii=False, indent=2)}\n\n"
                 f"【作者二次调整要求】\n{instruction}\n\n"

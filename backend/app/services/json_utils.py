@@ -122,7 +122,7 @@ def parse_json_robust(raw: str, expect_array: bool = False) -> Optional[Any]:
         res = _check(json.loads(re.sub(r",\s*([}\]])", r"\1", candidate), strict=False))
         if res is not None:
             return res
-    except Exception:
+    except (json.JSONDecodeError, TypeError, ValueError):
         pass
 
     # Stage 2: Single-pass inner quote + control char repair
@@ -131,7 +131,7 @@ def parse_json_robust(raw: str, expect_array: bool = False) -> Optional[Any]:
         res = _check(json.loads(fixed, strict=False))
         if res is not None:
             return res
-    except Exception:
+    except (json.JSONDecodeError, TypeError, ValueError):
         pass
 
     # Stage 3: Auto-close truncated JSON
@@ -140,7 +140,7 @@ def parse_json_robust(raw: str, expect_array: bool = False) -> Optional[Any]:
         res = _check(json.loads(closed, strict=False))
         if res is not None:
             return res
-    except Exception:
+    except (json.JSONDecodeError, TypeError, ValueError):
         pass
 
     return None

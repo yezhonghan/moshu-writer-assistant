@@ -2246,7 +2246,7 @@ class TestP1P2HardeningAndIntegrations(IsolatedDbTestCase):
             draft_text="林深推开铁门，走廊尽头的红灯忽明忽暗。",
             genre="悬疑诡异",
         )
-        self.assertIn("悬疑诡异", plan_msgs[0]["content"])
+        self.assertIn("悬疑诡异", plan_msgs[1]["content"])
         self.assertIn("林深推开铁门", plan_msgs[1]["content"])
 
         beat_msgs = build_beat_expand_messages(
@@ -2263,7 +2263,7 @@ class TestP1P2HardeningAndIntegrations(IsolatedDbTestCase):
             genre="悬疑诡异",
             benchmark_scene_dna="【对标书《测试》本拍场景 DNA（battle）】短句爆破控制在10字内",
         )
-        self.assertIn("单段不超过 85 字", beat_msgs[0]["content"])
+        self.assertIn("单段不超过 65 字", beat_msgs[1]["content"])
         self.assertIn("短句爆破控制在10字内", beat_msgs[1]["content"])
 
         # Regular mode budget-compiled + cross-chapter avoid phrases + micro patch anchor lock
@@ -2282,7 +2282,7 @@ class TestP1P2HardeningAndIntegrations(IsolatedDbTestCase):
             genre="历史权谋",
             avoid_phrases=["端起茶碗", "敲了敲桌面"],
         )
-        self.assertIn("历史权谋", reg_msgs[0]["content"])
+        self.assertIn("历史权谋", reg_msgs[1]["content"])
         self.assertIn("端起茶碗", reg_msgs[1]["content"])
         self.assertLess(len(reg_msgs[1]["content"]), 9500)
 

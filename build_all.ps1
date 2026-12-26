@@ -481,7 +481,8 @@ if ($Test) {
         }
         Write-Step "[Test 4/4] Running Flutter Analyze & Unit Tests (mobile_app)"
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        Invoke-Native "flutter" @("analyze") $MobileDir
+        $analyzeArgs = if (Test-Path (Join-Path $MobileDir ".dart_tool\package_config.json")) { @("analyze", "--no-pub") } else { @("analyze") }
+        Invoke-Native "flutter" $analyzeArgs $MobileDir
         Invoke-Native "flutter" @("test", "--no-pub") $MobileDir
         $sw.Stop()
         $Results.Add([PSCustomObject]@{
@@ -734,8 +735,22 @@ if ($DoAndroid) {
     if ($Clean) {
         Invoke-Native "flutter" @("clean") $MobileDir
     }
-    Invoke-Native "flutter" @("pub", "get") $MobileDir
-    Invoke-Native "flutter" @("build", "apk", "--release") $MobileDir
+    $pkgCfg = Join-Path $MobileDir ".dart_tool\package_config.json"
+    $devModeOn = $false
+    try {
+        $regVal = Get-ItemPropertyValue -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" -Name "AllowDevelopmentWithoutDevLicense" -ErrorAction Stop
+        $devModeOn = ($regVal -eq 1)
+    } catch {}
+    if ((-not $Clean) -and (Test-Path $pkgCfg) -and (-not $devModeOn)) {
+        Write-Host "Windows Developer Mode is OFF; reusing existing .dart_tool/package_config.json and building APK with --no-pub." -ForegroundColor Yellow
+        Invoke-Native "flutter" @("build", "apk", "--release", "--no-pub") $MobileDir
+    } else {
+        if (-not $devModeOn) {
+            Write-Host "HINT: Flutter pub get needs Windows Developer Mode for plugin symlinks (run: start ms-settings:developers)." -ForegroundColor Yellow
+        }
+        Invoke-Native "flutter" @("pub", "get") $MobileDir
+        Invoke-Native "flutter" @("build", "apk", "--release", "--no-pub") $MobileDir
+    }
     $sw.Stop()
 
     $apkPath = Join-Path $MobileDir "build\app\outputs\flutter-apk\app-release.apk"
