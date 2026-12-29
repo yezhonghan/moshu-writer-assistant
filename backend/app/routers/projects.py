@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 import json
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Literal
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -29,6 +29,12 @@ from ..models import (
     SceneUpdate,
     StyleExtractRequest,
     WorldAuditRequest,
+    GuardBatchSnapshotRequest,
+    GuardDirtyClearRequest,
+    GuardImpactPreviewRequest,
+    GuardLockRequest,
+    GuardPostCheckRequest,
+    ClearUnlockedOutlinesRequest,
 )
 from ..services.export_service import export_project_epub, sync_project_markdown
 from ..services.moshu_service import (
@@ -173,6 +179,186 @@ def remove_ai_generation_history(history_id: int):
     return {"ok": True}
 
 
+class SnapshotCreateRequest(BaseModel):
+    kind: str
+    content: str
+    title: str = ""
+    trigger: str = "手存"
+    chapter_id: Optional[int] = None
+    model_name: str = ""
+
+
+@router.post("/{project_id}/snapshots")
+def create_manual_snapshot(project_id: int, payload: SnapshotCreateRequest):
+    from ..services.ai_history_service import save_snapshot
+
+    try:
+        item = save_snapshot(
+            kind=payload.kind,
+            content=payload.content,
+            title=payload.title,
+            trigger=payload.trigger or "手存",
+            project_id=project_id,
+            chapter_id=payload.chapter_id,
+            model_name=payload.model_name,
+            skip_if_duplicate=False,
+        )
+        if not item:
+            raise HTTPException(status_code=400, detail="快照内容为空")
+        return {"ok": True, "item": item}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/ai-history/{history_id}/restore")
+def restore_history_snapshot(history_id: int):
+    from ..services.ai_history_service import restore_snapshot
+
+    try:
+        res = restore_snapshot(history_id)
+        pid = int(res.get("project_id") or 0)
+        if pid > 0:
+            sync_project_markdown(pid)
+        return res
+    except PermissionError as exc:
+        raise HTTPException(status_code=423, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/{project_id}/guard/status")
+def get_project_guard_status(project_id: int):
+    from ..services.safety_guard_service import get_guard_status
+
+    try:
+        return get_guard_status(project_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.put("/{project_id}/guard/lock")
+def toggle_project_guard_lock(project_id: int, payload: GuardLockRequest):
+    from ..services.safety_guard_service import set_lock
+
+    try:
+        return set_lock(
+            project_id,
+            target_type=payload.target_type,
+            target_id=payload.target_id,
+            field=payload.field,
+            locked=payload.locked,
+            scope=payload.scope,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/{project_id}/guard/impact-preview")
+def preview_project_guard_impact(project_id: int, payload: GuardImpactPreviewRequest):
+    from ..services.safety_guard_service import scan_impact
+
+    try:
+        return scan_impact(
+            project_id,
+            target_type=payload.target_type,
+            target_key=payload.target_key,
+            new_text=payload.new_text,
+            keywords=payload.keywords,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/{project_id}/guard/post-check")
+def check_project_guard_post(project_id: int, payload: GuardPostCheckRequest):
+    from ..services.safety_guard_service import run_post_check
+
+    return run_post_check(
+        project_id,
+        target_type=payload.target_type,
+        target_key=payload.target_key,
+        old_text=payload.old_text,
+        new_text=payload.new_text,
+    )
+
+
+@router.post("/{project_id}/guard/dirty/clear")
+def clear_project_guard_dirty(project_id: int, payload: GuardDirtyClearRequest):
+    from ..services.safety_guard_service import clear_dirty
+
+    try:
+        return clear_dirty(
+            project_id,
+            target_type=payload.target_type,
+            target_id=payload.target_id,
+            field=payload.field,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/{project_id}/guard/batch-snapshots")
+def list_project_guard_batch_snapshots(project_id: int, limit: int = 20):
+    from ..services.safety_guard_service import list_batch_snapshots
+
+    return {"items": list_batch_snapshots(project_id, limit=limit)}
+
+
+@router.post("/{project_id}/guard/batch-snapshots")
+def create_project_guard_batch_snapshot(project_id: int, payload: GuardBatchSnapshotRequest):
+    from ..services.safety_guard_service import create_batch_snapshot
+
+    try:
+        item = create_batch_snapshot(
+            project_id,
+            label=payload.label,
+            trigger=payload.trigger,
+            chapter_ids=payload.chapter_ids,
+        )
+        return {"ok": True, "item": item}
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/guard/batch-snapshots/{history_id}/restore")
+def restore_project_guard_batch_snapshot(history_id: int):
+    from ..services.safety_guard_service import restore_batch_snapshot
+
+    try:
+        res = restore_batch_snapshot(history_id)
+        if res.get("project_id"):
+            sync_project_markdown(int(res["project_id"]))
+        return res
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/{project_id}/search")
+def search_project_keyword(project_id: int, q: str = "", limit: int = 40):
+    """Zero-token SQLite keyword search across chapters, project assets, and snapshots."""
+    from ..services.chapter_tools_service import search_project_all
+
+    try:
+        return search_project_all(project_id, q, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.get("/{project_id}/chapters/{chapter_id}/elements")
+def get_chapter_elements(project_id: int, chapter_id: int):
+    """Zero-token chapter element analyzer (characters/locations/items/events, candidates, conflicts, continuity)."""
+    from ..services.chapter_tools_service import analyze_chapter_elements
+
+    try:
+        return analyze_chapter_elements(project_id, chapter_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
 @router.get("/{project_id}")
 def get_project(project_id: int):
     with db_session() as conn:
@@ -201,19 +387,42 @@ def get_project(project_id: int):
 @router.put("/{project_id}")
 def update_project(project_id: int, payload: ProjectUpdate):
     from ..services.cloud_sync_service import clear_sync_tombstone, record_sync_tombstone
+    from ..services.safety_guard_service import (
+        ASSET_LABELS,
+        mark_downstream_dirty,
+        parse_locked_fields,
+        run_post_check,
+    )
 
-    updates = {k: v for k, v in payload.model_dump().items() if v is not None}
+    raw_updates = payload.model_dump()
+    skip_post_check = bool(raw_updates.pop("skip_post_check", False))
+    updates = {k: v for k, v in raw_updates.items() if v is not None}
     if not updates:
         return get_project(project_id)
 
+    changed_asset_fields = [k for k in updates.keys() if k in ASSET_LABELS]
     updates["updated_at"] = datetime.now().isoformat(timespec="seconds")
     set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
     values = list(updates.values()) + [project_id]
 
     with db_session() as conn:
-        old_row = conn.execute("SELECT title FROM projects WHERE id = ?", (project_id,)).fetchone()
+        old_row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not old_row:
             raise HTTPException(status_code=404, detail="小说项目不存在")
+        locked_fields = set(parse_locked_fields(old_row["locked_fields_json"] if "locked_fields_json" in old_row.keys() else "[]"))
+        blocked_fields = [f for f in changed_asset_fields if f in locked_fields and str(updates[f]) != str(old_row[f] or "")]
+        if blocked_fields:
+            names = "、".join(ASSET_LABELS.get(f, f) for f in blocked_fields)
+            raise HTTPException(status_code=423, detail=f"以下资产已定稿锁定，禁止覆盖或修改：{names}（请先解锁）")
+        if not skip_post_check:
+            for f in changed_asset_fields:
+                old_val = str(old_row[f] or "")
+                new_val = str(updates[f] or "")
+                if old_val == new_val:
+                    continue
+                chk = run_post_check(project_id, target_type="asset", target_key=f, old_text=old_val, new_text=new_val, conn=conn)
+                if not chk["ok"]:
+                    raise HTTPException(status_code=409, detail={"message": f"「{ASSET_LABELS.get(f, f)}」落盘前 POST 自检未通过", "issues": chk["issues"]})
         old_title = str(old_row["title"] or "").strip()
         new_title = str(updates.get("title") or "").strip() if "title" in updates else old_title
         ch_nums = (
@@ -233,6 +442,13 @@ def update_project(project_id: int, payload: ProjectUpdate):
             for c_num in ch_nums:
                 record_sync_tombstone(conn, "chapter", f"{old_title}::{c_num}")
                 clear_sync_tombstone(conn, "chapter", f"{new_title}::{c_num}")
+    if changed_asset_fields:
+        with db_session() as conn:
+            for f in changed_asset_fields:
+                old_val = str(old_row[f] or "")
+                new_val = str(updates[f] or "")
+                if old_val != new_val and (old_val.strip() or new_val.strip()):
+                    mark_downstream_dirty(project_id, source_type="asset", source_key=f, source_label=ASSET_LABELS.get(f, f), new_text=new_val, conn=conn)
     sync_project_markdown(project_id)
     return get_project(project_id)
 
@@ -271,8 +487,45 @@ async def generate_asset(project_id: int, payload: AssetGenerateRequest):
         if not row:
             raise HTTPException(status_code=404, detail="小说项目不存在")
         project = dict(row)
+    from ..services.safety_guard_service import ASSET_LABELS, parse_locked_fields
+    if payload.asset_type in set(parse_locked_fields(project.get("locked_fields_json"))):
+        raise HTTPException(
+            status_code=423,
+            detail=f"「{ASSET_LABELS.get(payload.asset_type, payload.asset_type)}」已定稿锁定，禁止 AI 覆盖重写（请先解锁）",
+        )
 
-    messages = build_asset_messages(project, payload.asset_type, payload.extra_instruction)
+    effective_char_mode = (payload.char_mode or "full_replace").strip() if payload.asset_type == "character_matrix" else None
+    effective_append = bool(payload.append_mode) and payload.asset_type in ("world_bible", "total_outline", "volume_outlines")
+    chapters_summary = ""
+    if (payload.asset_type == "character_matrix" and effective_char_mode == "expand_new") or effective_append:
+        with db_session() as conn:
+            ch_rows = conn.execute(
+                "SELECT chapter_num, title, outline, content FROM chapters WHERE project_id = ? ORDER BY chapter_num ASC",
+                (project_id,),
+            ).fetchall()
+        sum_lines = []
+        for cr in ch_rows[-12:]:
+            ch_num = int(cr["chapter_num"])
+            ch_title = str(cr["title"] or "").strip()
+            ch_outline = str(cr["outline"] or "").strip().replace("\n", " ")[:180]
+            ch_content = str(cr["content"] or "").strip()
+            tail = ch_content[-120:].replace("\n", " ") if ch_content else ""
+            parts = [f"第{ch_num}章《{ch_title or f'第{ch_num}章'}》"]
+            if ch_outline:
+                parts.append(f"细纲：{ch_outline}")
+            if tail:
+                parts.append(f"正文尾段：{tail}")
+            sum_lines.append("｜".join(parts))
+        chapters_summary = "\n".join(sum_lines)
+
+    messages = build_asset_messages(
+        project,
+        payload.asset_type,
+        payload.extra_instruction,
+        char_mode=effective_char_mode,
+        chapters_summary=chapters_summary,
+        append_mode=effective_append,
+    )
 
     asset_scene_map = {
         "world_bible": "project.generate_world_bible",
@@ -289,18 +542,31 @@ async def generate_asset(project_id: int, payload: AssetGenerateRequest):
     asset_scene = asset_scene_map.get(payload.asset_type, "project.generate_asset")
     asset_label = asset_label_map.get(payload.asset_type, payload.asset_type)
     prev_asset_text = str(project.get(payload.asset_type) or "").strip()
+    use_web_search = payload.enable_web_search is True
 
     async def event_stream():
-        from ..services.ai_history_service import save_ai_history
+        from ..services.ai_history_service import save_snapshot
         from ..services.task_manager import tracked_task_context
 
         full_text = []
         try:
+            _asset_task_title = (
+                f"扩展新人物：《{project['title']}》"
+                if payload.asset_type == "character_matrix" and effective_char_mode == "expand_new"
+                else f"续写后续卷：《{project['title']}》"
+                if payload.asset_type == "total_outline" and effective_append
+                else f"续写下一卷故事卡：《{project['title']}》"
+                if payload.asset_type == "volume_outlines" and effective_append
+                else f"补充新设定：《{project['title']}》"
+                if payload.asset_type == "world_bible" and effective_append
+                else f"生成{asset_label}：《{project['title']}》"
+            )
+            _task_verb = _asset_task_title.split("：")[0]
             async with tracked_task_context(
                 task_type="project_asset",
-                title=f"生成{asset_label}：《{project['title']}》",
-                detail=f"正在流式生成{asset_label}...",
-                done_detail=f"{asset_label}已生成并落盘",
+                title=_asset_task_title,
+                detail=f"正在流式{_task_verb}...",
+                done_detail=f"{_task_verb}已完成并落盘",
             ):
                 async for token in stream_chat_completion(
                     messages,
@@ -308,26 +574,60 @@ async def generate_asset(project_id: int, payload: AssetGenerateRequest):
                     tier="architect",
                     scene=asset_scene,
                     scene_detail=f"《{project['title']}》{payload.asset_type}"[:80],
+                    enable_web_search=use_web_search,
                 ):
                     full_text.append(token)
                     yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
 
-                final_content = "".join(full_text)
+                generated_text = "".join(full_text).strip()
+                if (
+                    payload.asset_type == "character_matrix"
+                    and effective_char_mode == "expand_new"
+                    and prev_asset_text
+                    and generated_text
+                ):
+                    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+                    final_content = f"{prev_asset_text}\n\n## 增量扩展新人物（{stamp}）\n\n{generated_text}"
+                elif effective_append and prev_asset_text and generated_text:
+                    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+                    heading_map = {
+                        "world_bible": "增量补充新设定",
+                        "total_outline": "续写后续卷",
+                        "volume_outlines": "续写下一卷故事卡",
+                    }
+                    sec_heading = heading_map.get(payload.asset_type, "增量续写")
+                    final_content = f"{prev_asset_text}\n\n## {sec_heading}（{stamp}）\n\n{generated_text}"
+                else:
+                    final_content = "".join(full_text)
                 if prev_asset_text and prev_asset_text != final_content.strip():
-                    save_ai_history(
+                    save_snapshot(
                         kind=f"asset_snapshot:{payload.asset_type}",
                         content=prev_asset_text,
                         title=f"覆盖前备份 · {asset_label}",
+                        trigger="重生成",
                         project_id=project_id,
+                        new_content=final_content,
                     )
                 now = datetime.now().isoformat(timespec="seconds")
+                from ..services.safety_guard_service import mark_downstream_dirty, parse_dirty_fields
                 with db_session() as conn:
                     conn.execute(
                         f"UPDATE projects SET {payload.asset_type} = ?, updated_at = ? WHERE id = ?",
                         (final_content, now, project_id),
                     )
+                    if prev_asset_text != final_content.strip():
+                        mark_downstream_dirty(project_id, source_type="asset", source_key=payload.asset_type, source_label=asset_label, new_text=final_content, conn=conn)
+                    prow = conn.execute("SELECT dirty_fields_json FROM projects WHERE id = ?", (project_id,)).fetchone()
+                    if prow:
+                        dirty_map = parse_dirty_fields(prow["dirty_fields_json"])
+                        if payload.asset_type in dirty_map:
+                            dirty_map.pop(payload.asset_type, None)
+                            conn.execute(
+                                "UPDATE projects SET dirty_fields_json = ? WHERE id = ?",
+                                (json.dumps(dirty_map, ensure_ascii=False), project_id),
+                            )
                 sync_project_markdown(project_id)
-                yield f"data: {json.dumps({'type': 'done', 'content': final_content}, ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps({'type': 'done', 'content': final_content, 'web_search': use_web_search}, ensure_ascii=False)}\n\n"
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)}, ensure_ascii=False)}\n\n"
 
@@ -343,6 +643,7 @@ async def audit_world(project_id: int, payload: WorldAuditRequest):
         project = dict(row)
 
     messages = build_world_audit_messages(project, payload.extra_focus)
+    use_web_search = payload.enable_web_search is True
 
     async def event_stream():
         from ..services.ai_history_service import save_ai_history
@@ -362,6 +663,7 @@ async def audit_world(project_id: int, payload: WorldAuditRequest):
                     tier="architect",
                     scene="project.audit_world",
                     scene_detail=f"《{project['title']}》"[:80],
+                    enable_web_search=use_web_search,
                 ):
                     full_text.append(token)
                     yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
@@ -373,7 +675,7 @@ async def audit_world(project_id: int, payload: WorldAuditRequest):
                         content=final_audit,
                         title=f"排雷10问 · 《{project['title']}》",
                         project_id=project_id,
-                        meta={"extra_focus": (payload.extra_focus or "")[:120]},
+                        meta={"extra_focus": (payload.extra_focus or "")[:120], "web_search": use_web_search},
                     )
                 yield f"data: {json.dumps({'type': 'done', 'content': final_audit, 'history_item': saved_rec}, ensure_ascii=False)}\n\n"
         except Exception as exc:
@@ -385,17 +687,20 @@ async def audit_world(project_id: int, payload: WorldAuditRequest):
 @router.post("/{project_id}/extract-style")
 async def extract_style(project_id: int, payload: StyleExtractRequest):
     with db_session() as conn:
-        row = conn.execute("SELECT id, title, style_fingerprint FROM projects WHERE id = ?", (project_id,)).fetchone()
+        row = conn.execute("SELECT id, title, style_fingerprint, locked_fields_json FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="小说项目不存在")
         existing_raw = row["style_fingerprint"] or ""
         proj_title = str(row["title"] or "")
+        from ..services.safety_guard_service import ASSET_LABELS, parse_locked_fields
+        if "style_fingerprint" in set(parse_locked_fields(row["locked_fields_json"] if "locked_fields_json" in row.keys() else "[]")):
+            raise HTTPException(status_code=423, detail="「文风指纹」已定稿锁定，禁止 AI 覆盖重写（请先解锁）")
 
     scene_type = (payload.scene_type or "all").strip()
     messages = build_style_extract_messages(payload.samples, scene_type=scene_type)
 
     async def event_stream():
-        from ..services.ai_history_service import save_ai_history
+        from ..services.ai_history_service import save_snapshot
         from ..services.task_manager import tracked_task_context
 
         full_text = []
@@ -417,11 +722,13 @@ async def extract_style(project_id: int, payload: StyleExtractRequest):
                     yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
                 final_content = "".join(full_text)
                 if existing_raw.strip():
-                    save_ai_history(
+                    save_snapshot(
                         kind="asset_snapshot:style_fingerprint",
                         content=existing_raw,
                         title=f"覆盖前备份 · 文风指纹 ({scene_type})",
+                        trigger="重生成",
                         project_id=project_id,
+                        new_content=final_content,
                     )
                 if scene_type == "all":
                     scenes = parse_multi_scene_extraction(final_content)
@@ -433,11 +740,14 @@ async def extract_style(project_id: int, payload: StyleExtractRequest):
                     scenes["global"] = final_content.strip()
                 serialized = serialize_style_fingerprint(scenes)
                 now = datetime.now().isoformat(timespec="seconds")
+                from ..services.safety_guard_service import mark_downstream_dirty
                 with db_session() as conn:
                     conn.execute(
                         "UPDATE projects SET style_fingerprint = ?, updated_at = ? WHERE id = ?",
                         (serialized, now, project_id),
                     )
+                    if existing_raw.strip() != serialized.strip():
+                        mark_downstream_dirty(project_id, source_type="asset", source_key="style_fingerprint", source_label=ASSET_LABELS.get("style_fingerprint", "文风指纹"), new_text=serialized, conn=conn)
                 sync_project_markdown(project_id)
                 yield f"data: {json.dumps({'type': 'done', 'content': serialized, 'scenes': scenes}, ensure_ascii=False)}\n\n"
         except Exception as exc:
@@ -487,7 +797,21 @@ def create_chapter(project_id: int, payload: ChapterCreate):
 
 @router.put("/{project_id}/chapters/{chapter_id}")
 def update_chapter(project_id: int, chapter_id: int, payload: ChapterUpdate):
-    updates = {k: v for k, v in payload.model_dump().items() if v is not None}
+    from ..services.safety_guard_service import (
+        check_chapter_lock_reason,
+        mark_downstream_dirty,
+        run_post_check,
+    )
+
+    raw_updates = payload.model_dump()
+    skip_post_check = bool(raw_updates.pop("skip_post_check", False))
+    updates = {k: v for k, v in raw_updates.items() if v is not None}
+    if not updates:
+        with db_session() as conn:
+            ch = conn.execute("SELECT * FROM chapters WHERE id = ? AND project_id = ?", (chapter_id, project_id)).fetchone()
+            if not ch:
+                raise HTTPException(status_code=404, detail="章节不存在")
+            return dict(ch)
     if "content" in updates:
         updates["word_count"] = len(re.sub(r"\s+", "", updates["content"]))
         updates["content_hash"] = compute_content_hash(updates["content"])
@@ -495,13 +819,35 @@ def update_chapter(project_id: int, chapter_id: int, payload: ChapterUpdate):
 
     set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
     values = list(updates.values()) + [chapter_id, project_id]
+    outline_changed = False
+    new_outline_val = ""
+    ch_num_val = 0
     with db_session() as conn:
+        old_ch = conn.execute("SELECT * FROM chapters WHERE id = ? AND project_id = ?", (chapter_id, project_id)).fetchone()
+        if not old_ch:
+            raise HTTPException(status_code=404, detail="章节不存在")
+        ch_num_val = int(old_ch["chapter_num"] or 0)
+        really_changed = [k for k in ("outline", "content", "title", "chapter_num") if k in updates and str(updates[k]) != str(old_ch[k] or "")]
+        lock_err = check_chapter_lock_reason(old_ch, really_changed)
+        if lock_err:
+            raise HTTPException(status_code=423, detail=lock_err)
+        if not skip_post_check:
+            for field_name, target_t in (("outline", "chapter_outline"), ("content", "chapter_content")):
+                if field_name in really_changed:
+                    chk = run_post_check(project_id, target_type=target_t, target_key=str(chapter_id), old_text=str(old_ch[field_name] or ""), new_text=str(updates[field_name] or ""), conn=conn)
+                    if not chk["ok"]:
+                        raise HTTPException(status_code=409, detail={"message": f"第{ch_num_val}章落盘前 POST 自检未通过", "issues": chk["issues"]})
+        if "outline" in really_changed:
+            outline_changed = True
+            new_outline_val = str(updates["outline"] or "")
         cur = conn.execute(
             f"UPDATE chapters SET {set_clause} WHERE id = ? AND project_id = ?",
             values,
         )
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="章节不存在")
+        if outline_changed:
+            mark_downstream_dirty(project_id, source_type="chapter_outline", source_key=str(chapter_id), source_label=f"第{ch_num_val}章细纲", new_text=new_outline_val, conn=conn)
         ch = conn.execute("SELECT * FROM chapters WHERE id = ?", (chapter_id,)).fetchone()
     if "content" in updates and ch:
         reindex_chapter_chunks(project_id, chapter_id, int(ch["chapter_num"]), str(ch["title"] or ""), str(ch["content"] or ""))
@@ -548,7 +894,7 @@ def delete_chapter(project_id: int, chapter_id: int):
     with db_session() as conn:
         row = conn.execute(
             """
-            SELECT c.chapter_num, p.title AS project_title
+            SELECT c.chapter_num, c.is_locked, c.outline_locked, c.content_locked, p.title AS project_title
             FROM chapters c
             JOIN projects p ON p.id = c.project_id
             WHERE c.id = ? AND c.project_id = ?
@@ -557,6 +903,8 @@ def delete_chapter(project_id: int, chapter_id: int):
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="章节不存在")
+        if int(row["is_locked"] or 0) or int(row["outline_locked"] or 0) or int(row["content_locked"] or 0):
+            raise HTTPException(status_code=423, detail=f"第{int(row['chapter_num'] or 0)}章存在锁定保护，禁止删除（请先解锁）")
         conn.execute(
             "DELETE FROM chapters WHERE id = ? AND project_id = ?",
             (chapter_id, project_id),
@@ -571,7 +919,7 @@ def _load_outline_entity_state(conn, project_id: int, before_chapter: int) -> st
         """
         SELECT id, name, category, status, description, last_updated_chapter
         FROM entities
-        WHERE project_id = ? AND (last_updated_chapter IS NULL OR last_updated_chapter < ?)
+        WHERE project_id = ? AND COALESCE(is_archived, 0) = 0 AND (last_updated_chapter IS NULL OR last_updated_chapter < ?)
         ORDER BY last_updated_chapter DESC, id DESC
         LIMIT 24
         """,
@@ -667,18 +1015,26 @@ async def generate_chapter_outline(project_id: int, payload: ChapterOutlineGener
     )
 
     async def event_stream():
+        from ..services.task_manager import tracked_task_context
+
         full_text = []
         try:
-            async for token in stream_chat_completion(
+            async with tracked_task_context(
+                task_type="chapter_outline",
+                title=f"生成第{payload.chapter_num}章细纲：《{project['title']}》",
+                detail=f"正在流式生成第{payload.chapter_num}章细纲...",
+                done_detail=f"第{payload.chapter_num}章细纲已生成",
+            ):
+              async for token in stream_chat_completion(
                 messages,
                 temperature=0.72,
                 tier="architect",
                 scene="project.generate_chapter_outline",
-                scene_detail=f"第{payload.chapter_num}章",
-            ):
-                full_text.append(token)
-                yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
-            yield f"data: {json.dumps({'type': 'done', 'content': ''.join(full_text)}, ensure_ascii=False)}\n\n"
+                  scene_detail=f"第{payload.chapter_num}章",
+              ):
+                  full_text.append(token)
+                  yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
+              yield f"data: {json.dumps({'type': 'done', 'content': ''.join(full_text)}, ensure_ascii=False)}\n\n"
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)}, ensure_ascii=False)}\n\n"
 
@@ -750,18 +1106,31 @@ async def generate_batch_chapter_outlines(project_id: int, payload: BatchChapter
         benchmark_guide=benchmark_guide,
         entities_state_text=entities_state_text,
     )
-    data = await chat_completion_json(
-        msgs,
-        temperature=0.55,
-        tier="architect",
-        scene="project.batch_chapter_outlines",
-        scene_detail=f"第{payload.start_chapter}章起共{payload.count}章",
-    )
+    from ..services.task_manager import tracked_task_context
+
+    _end_ch = payload.start_chapter + payload.count - 1
+    async with tracked_task_context(
+        task_type="batch_chapter_outlines",
+        title=f"批量细纲（第{payload.start_chapter}-{_end_ch}章）：《{project['title']}》",
+        detail=f"正在规划第{payload.start_chapter}~{_end_ch}章连续细纲...",
+        done_detail=f"已生成第{payload.start_chapter}~{_end_ch}章细纲",
+    ):
+        data = await chat_completion_json(
+            msgs,
+            temperature=0.55,
+            tier="architect",
+            scene="project.batch_chapter_outlines",
+            scene_detail=f"第{payload.start_chapter}章起共{payload.count}章",
+        )
     if not isinstance(data, dict) or not isinstance(data.get("chapters"), list):
         raise HTTPException(status_code=400, detail="未能解析出连续章纲规划，请重试")
 
     arc_theme = str(data.get("arc_theme") or "").strip()
     planned: List[Dict] = []
+    created_chapters: List[int] = []
+    updated_chapters: List[int] = []
+    skipped_locked: List[int] = []
+    skipped_existing: List[int] = []
     now = datetime.now().isoformat(timespec="seconds")
 
     with db_session() as conn:
@@ -782,16 +1151,34 @@ async def generate_batch_chapter_outlines(project_id: int, payload: BatchChapter
             saved_id = 0
             if payload.auto_create_chapters:
                 existing = conn.execute(
-                    "SELECT id, outline FROM chapters WHERE project_id = ? AND chapter_num = ?",
+                    "SELECT id, title, outline, is_locked, outline_locked FROM chapters WHERE project_id = ? AND chapter_num = ?",
                     (project_id, ch_num),
                 ).fetchone()
                 if existing:
                     saved_id = int(existing["id"])
-                    if not (existing["outline"] or "").strip():
+                    is_ch_locked = bool(int(existing["is_locked"] or 0) or int(existing["outline_locked"] or 0))
+                    has_outline = bool((existing["outline"] or "").strip())
+                    if is_ch_locked:
+                        skipped_locked.append(ch_num)
+                    elif has_outline and not payload.overwrite_existing:
+                        skipped_existing.append(ch_num)
+                    else:
+                        _new_t = (title if ((not (existing["title"] or "").strip() or bool(re.fullmatch(rf"第\s*{ch_num}\s*章", (existing["title"] or "").strip()))) and title and not bool(re.fullmatch(rf"第\s*{ch_num}\s*章", title.strip()))) else ((existing["title"] or "").strip() or title))
                         conn.execute(
-                            "UPDATE chapters SET title = COALESCE(NULLIF(title, ''), ?), outline = ?, updated_at = ? WHERE id = ?",
-                            (title, outline_body, now, saved_id),
+                            "UPDATE chapters SET title = ?, outline = ?, updated_at = ? WHERE id = ?",
+                            (_new_t, outline_body, now, saved_id),
                         )
+                        updated_chapters.append(ch_num)
+                        if has_outline:
+                            from ..services.safety_guard_service import mark_downstream_dirty
+                            mark_downstream_dirty(
+                                project_id,
+                                source_type="chapter_outline",
+                                source_key=str(saved_id),
+                                source_label=f"第{ch_num}章细纲",
+                                new_text=outline_body,
+                                conn=conn,
+                            )
                 else:
                     cur = conn.execute(
                         """
@@ -801,6 +1188,7 @@ async def generate_batch_chapter_outlines(project_id: int, payload: BatchChapter
                         (project_id, ch_num, title, outline_body, now),
                     )
                     saved_id = int(cur.lastrowid)
+                    created_chapters.append(ch_num)
 
             planned.append(
                 {
@@ -820,22 +1208,86 @@ async def generate_batch_chapter_outlines(project_id: int, payload: BatchChapter
         "arc_theme": arc_theme,
         "count": len(planned),
         "chapters": planned,
+        "created_chapters": created_chapters,
+        "updated_chapters": updated_chapters,
+        "skipped_locked": skipped_locked,
+        "skipped_existing": skipped_existing,
     }
+
+
+@router.post("/{project_id}/chapters/clear-unlocked-outlines")
+def clear_unlocked_outlines(project_id: int, payload: Optional[ClearUnlockedOutlinesRequest] = None):
+    from ..services.safety_guard_service import create_batch_snapshot
+    from ..services.cloud_sync_service import record_sync_tombstone
+
+    delete_empty = bool(payload and payload.delete_empty_chapters)
+
+    with db_session() as conn:
+        prow = conn.execute("SELECT id, title FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not prow:
+            raise HTTPException(status_code=404, detail="小说项目不存在")
+        project_title = prow["title"] or ""
+
+        target_ids = sorted({int(x) for x in payload.chapter_ids if int(x) > 0}) if (payload and payload.chapter_ids) else None
+        target_nums = sorted({int(x) for x in payload.chapter_numbers if int(x) > 0}) if (payload and payload.chapter_numbers) else None
+
+        if target_ids and target_nums:
+            iph, nph = ",".join("?" for _ in target_ids), ",".join("?" for _ in target_nums)
+            rows = conn.execute(f"SELECT id, chapter_num, title, outline, content, is_locked, outline_locked, content_locked FROM chapters WHERE project_id = ? AND (id IN ({iph}) OR chapter_num IN ({nph})) ORDER BY chapter_num ASC", (project_id, *target_ids, *target_nums)).fetchall()
+        elif target_ids:
+            iph = ",".join("?" for _ in target_ids)
+            rows = conn.execute(f"SELECT id, chapter_num, title, outline, content, is_locked, outline_locked, content_locked FROM chapters WHERE project_id = ? AND id IN ({iph}) ORDER BY chapter_num ASC", (project_id, *target_ids)).fetchall()
+        elif target_nums:
+            nph = ",".join("?" for _ in target_nums)
+            rows = conn.execute(f"SELECT id, chapter_num, title, outline, content, is_locked, outline_locked, content_locked FROM chapters WHERE project_id = ? AND chapter_num IN ({nph}) ORDER BY chapter_num ASC", (project_id, *target_nums)).fetchall()
+        else:
+            rows = conn.execute("SELECT id, chapter_num, title, outline, content, is_locked, outline_locked, content_locked FROM chapters WHERE project_id = ? ORDER BY chapter_num ASC", (project_id,)).fetchall()
+
+        to_mutate, skipped_locked, skipped_has_content = [], [], []
+        for r in rows:
+            ch_num = int(r["chapter_num"])
+            if bool(int(r["is_locked"] or 0) or int(r["outline_locked"] or 0) or int(r["content_locked"] or 0)):
+                skipped_locked.append(ch_num)
+                continue
+            if (r["content"] or "").strip():
+                skipped_has_content.append(ch_num)
+                continue
+            if delete_empty or (r["outline"] or "").strip():
+                to_mutate.append((int(r["id"]), ch_num))
+
+    cleared_chapters, deleted_chapters = [], []
+    if to_mutate:
+        snap_action = "批量删除空章" if delete_empty else "批量清空细纲"
+        create_batch_snapshot(project_id, label=f"{snap_action}前备份（{len(to_mutate)} 章）", trigger=snap_action)
+        now = datetime.now().isoformat(timespec="seconds")
+        with db_session() as conn:
+            for ch_id, ch_num in to_mutate:
+                if delete_empty:
+                    conn.execute("DELETE FROM chapters WHERE id = ? AND project_id = ?", (ch_id, project_id))
+                    record_sync_tombstone(conn, "chapter", f"{project_title}::{ch_num}")
+                    deleted_chapters.append(ch_num)
+                else:
+                    conn.execute("UPDATE chapters SET outline = '', updated_at = ? WHERE id = ? AND project_id = ?", (now, ch_id, project_id))
+                    cleared_chapters.append(ch_num)
+        sync_project_markdown(project_id)
+
+    return {"ok": True, "mode": "delete_empty_chapters" if delete_empty else "clear_outlines", "cleared_count": len(cleared_chapters), "cleared_chapters": cleared_chapters, "deleted_count": len(deleted_chapters), "deleted_chapters": deleted_chapters, "skipped_locked": skipped_locked, "skipped_has_content": skipped_has_content}
 
 
 # --- Dynamic Lorebook & Foreshadowing Ledger ---
 
 @router.get("/{project_id}/entities")
-def list_entities(project_id: int, category: str = ""):
+def list_entities(project_id: int, category: str = "", include_archived: bool = False):
     with db_session() as conn:
+        arch_clause = "" if include_archived else " AND COALESCE(is_archived, 0) = 0"
         if category:
             rows = conn.execute(
-                "SELECT * FROM entities WHERE project_id = ? AND category = ? ORDER BY updated_at DESC",
+                f"SELECT * FROM entities WHERE project_id = ? AND category = ?{arch_clause} ORDER BY updated_at DESC",
                 (project_id, category),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT * FROM entities WHERE project_id = ? ORDER BY category ASC, updated_at DESC",
+                f"SELECT * FROM entities WHERE project_id = ?{arch_clause} ORDER BY category ASC, updated_at DESC",
                 (project_id,),
             ).fetchall()
     return [dict(r) for r in rows]
@@ -890,11 +1342,19 @@ def update_entity(project_id: int, entity_id: int, payload: "EntityUpdate"):
     updates["updated_at"] = now
     set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
     values = list(updates.values()) + [entity_id, project_id]
+    from ..services.safety_guard_service import check_entity_locked, mark_downstream_dirty
     with db_session() as conn:
+        old_ent = conn.execute("SELECT * FROM entities WHERE id = ? AND project_id = ?", (entity_id, project_id)).fetchone()
+        if not old_ent:
+            raise HTTPException(status_code=404, detail="实体不存在")
+        if check_entity_locked(old_ent):
+            raise HTTPException(status_code=423, detail=f"实体「{old_ent['name']}」已锁定，禁止修改（请先解锁）")
         cur = conn.execute(f"UPDATE entities SET {set_clause} WHERE id = ? AND project_id = ?", values)
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="实体不存在")
         row = conn.execute("SELECT * FROM entities WHERE id = ?", (entity_id,)).fetchone()
+        if row and any(k in updates for k in ("name", "description", "status")):
+            mark_downstream_dirty(project_id, source_type="entity", source_key=str(entity_id), source_label=f"设定实体·{row['name']}", new_text=str(row["description"] or ""), conn=conn)
         if row and ("status" in updates or "description" in updates or "last_updated_chapter" in updates):
             snap_ch = int(row["last_updated_chapter"] or 0)
             conn.execute(
@@ -913,7 +1373,13 @@ def update_entity(project_id: int, entity_id: int, payload: "EntityUpdate"):
 
 @router.delete("/{project_id}/entities/{entity_id}")
 def delete_entity(project_id: int, entity_id: int):
+    from ..services.safety_guard_service import check_entity_locked
     with db_session() as conn:
+        old_ent = conn.execute("SELECT name, is_locked FROM entities WHERE id = ? AND project_id = ?", (entity_id, project_id)).fetchone()
+        if not old_ent:
+            raise HTTPException(status_code=404, detail="实体不存在")
+        if check_entity_locked(old_ent):
+            raise HTTPException(status_code=423, detail=f"实体「{old_ent['name']}」已锁定，禁止删除（请先解锁）")
         cur = conn.execute("DELETE FROM entities WHERE id = ? AND project_id = ?", (entity_id, project_id))
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="实体不存在")
@@ -922,6 +1388,7 @@ def delete_entity(project_id: int, entity_id: int):
 
 class RefineEntityRequest(BaseModel):
     instruction: str
+    enable_web_search: Optional[bool] = None
 
 
 @router.post("/{project_id}/entities/{entity_id}/refine")
@@ -943,11 +1410,13 @@ async def refine_entity(project_id: int, entity_id: int, payload: RefineEntityRe
         raise HTTPException(status_code=404, detail="实体或项目不存在")
 
     ent_d = dict(ent)
+    if int(ent_d.get("is_locked") or 0):
+        raise HTTPException(status_code=423, detail=f"设定条目「{ent_d.get('name', '')}」已锁定，请先解锁后再 AI 微调")
     messages = [
         {
             "role": "system",
             "content": (
-                f"你是起点/番茄顶级网文设定策划，正在微调作品《{proj['title']}》（{proj['genre'] or '网文'}）的一条设定集条目。\n"
+                "你是起点/番茄顶级网文设定策划，擅长微调小说设定集条目。\n"
                 "请严格按作者要求更新该条目的状态、别名、触发词与核心设定描述，保留未被要求修改的原有信息。\n"
                 "严格输出合法 JSON 对象：\n"
                 '{"name":"名称","status":"当前状态","aliases":"别名(逗号分隔)","trigger_keywords":"触发关键词(逗号分隔)","description":"更新后的精炼设定描述"}'
@@ -968,12 +1437,14 @@ async def refine_entity(project_id: int, entity_id: int, payload: RefineEntityRe
         },
     ]
 
+    use_web_search = payload.enable_web_search is True
     raw = await chat_completion(
         messages,
         temperature=0.45,
         tier="architect",
         scene="project.refine_entity",
         scene_detail=f"{ent_d['category']}:{ent_d['name']}"[:60],
+        enable_web_search=use_web_search,
     )
     if not raw or not raw.strip():
         raw = await chat_completion(
@@ -982,6 +1453,7 @@ async def refine_entity(project_id: int, entity_id: int, payload: RefineEntityRe
             tier="writer",
             scene="project.refine_entity",
             scene_detail=f"{ent_d['category']}:{ent_d['name']}"[:60],
+            enable_web_search=use_web_search,
         )
     parsed = _repair_and_parse_json_obj(raw)
     if not isinstance(parsed, dict):
@@ -1016,6 +1488,16 @@ async def refine_entity(project_id: int, entity_id: int, payload: RefineEntityRe
                     created_at = excluded.created_at
                 """,
                 (project_id, entity_id, snap_ch, new_status, new_desc, now),
+            )
+        if (new_name != str(ent_d.get("name") or "") or new_status != str(ent_d.get("status") or "") or new_desc != str(ent_d.get("description") or "")):
+            from ..services.safety_guard_service import mark_downstream_dirty
+            mark_downstream_dirty(
+                project_id,
+                source_type="entity",
+                source_key=str(entity_id),
+                source_label=f"实体「{new_name}」已 AI 微调",
+                new_text=new_desc,
+                conn=conn,
             )
     return dict(updated)
 
@@ -1101,14 +1583,17 @@ async def extract_entities_from_assets(project_id: int):
 
     now = datetime.now().isoformat(timespec="seconds")
     inserted = 0
+    archived = 0
     relations_inserted = 0
     alias_split_re = re.compile(r"[,，、;；\s]+")
 
     with db_session() as conn:
         existing_rows = conn.execute(
-            "SELECT id, name, aliases FROM entities WHERE project_id = ?", (project_id,)
+            "SELECT id, name, aliases, is_locked, COALESCE(is_archived, 0) AS is_archived, category FROM entities WHERE project_id = ?", (project_id,)
         ).fetchall()
         lookup_by_key = {}
+        matched_ids = set()
+        extracted_valid_count = 0
         for r in existing_rows:
             nm = str(r["name"] or "").strip().lower()
             if nm:
@@ -1126,7 +1611,10 @@ async def extract_entities_from_assets(project_id: int):
                 continue
             aliases_raw = str(item.get("aliases", "")).strip()[:160]
             cand_keys = [ename.lower()] + [a.strip().lower() for a in alias_split_re.split(aliases_raw) if a.strip()]
-            if any(k in lookup_by_key for k in cand_keys):
+            extracted_valid_count += 1
+            matched_existing_id = next((lookup_by_key[k] for k in cand_keys if k in lookup_by_key), None)
+            if matched_existing_id is not None:
+                matched_ids.add(int(matched_existing_id))
                 continue
             ecat = item.get("category", "角色") if item.get("category") in ("角色", "势力", "功法", "宝物", "地点", "伏笔") else "角色"
             estatus = str(item.get("status", "活跃")).strip()[:40]
@@ -1158,7 +1646,21 @@ async def extract_entities_from_assets(project_id: int):
                 """,
                 (project_id, new_eid, estatus, edesc, now),
             )
+            matched_ids.add(new_eid)
             inserted += 1
+
+        if extracted_valid_count > 0:
+            for r in existing_rows:
+                rid = int(r["id"])
+                if rid in matched_ids:
+                    if int(r["is_archived"] or 0) == 1:
+                        conn.execute("UPDATE entities SET is_archived = 0, updated_at = ? WHERE id = ? AND project_id = ?", (now, rid, project_id))
+                    continue
+                if int(r["is_locked"] or 0) == 1 or str(r["name"] or "").strip() == "市场读者毒点避坑红线":
+                    continue
+                if int(r["is_archived"] or 0) == 0:
+                    conn.execute("UPDATE entities SET is_archived = 1, updated_at = ? WHERE id = ? AND project_id = ?", (now, rid, project_id))
+                    archived += 1
 
         for rel in rels:
             if not isinstance(rel, dict):
@@ -1218,7 +1720,7 @@ async def extract_entities_from_assets(project_id: int):
                 ),
             )
 
-    return {"inserted": inserted, "relations_inserted": relations_inserted}
+    return {"inserted": inserted, "archived": archived, "relations_inserted": relations_inserted}
 
 
 @router.post("/{project_id}/chapters/{chapter_id}/close-loop")
@@ -1267,7 +1769,7 @@ async def _close_loop_chapter_impl(project_id: int, chapter_id: int):
         if not (ch["content"] or "").strip():
             raise HTTPException(status_code=400, detail="章节正文为空")
 
-        entities = conn.execute("SELECT name, category, status, description FROM entities WHERE project_id = ?", (project_id,)).fetchall()
+        entities = conn.execute("SELECT name, category, status, description FROM entities WHERE project_id = ? AND COALESCE(is_archived, 0) = 0", (project_id,)).fetchall()
         ledgers = conn.execute(
             "SELECT item_name, category, numeric_value, unit, text_value, notes FROM ledger_items WHERE project_id = ?",
             (project_id,),
@@ -1417,13 +1919,13 @@ async def _close_loop_chapter_impl(project_id: int, chapter_id: int):
 
         def _find_entity_by_name_or_alias(target_name: str):
             exact = conn.execute(
-                "SELECT id, name, aliases, description FROM entities WHERE project_id = ? AND name = ?",
+                "SELECT id, name, aliases, description, is_locked FROM entities WHERE project_id = ? AND COALESCE(is_archived, 0) = 0 AND name = ?",
                 (project_id, target_name),
             ).fetchone()
             if exact:
                 return exact
             all_rows = conn.execute(
-                "SELECT id, name, aliases, description FROM entities WHERE project_id = ?",
+                "SELECT id, name, aliases, description, is_locked FROM entities WHERE project_id = ? AND COALESCE(is_archived, 0) = 0",
                 (project_id,),
             ).fetchall()
             t_low = target_name.lower()
@@ -1463,6 +1965,8 @@ async def _close_loop_chapter_impl(project_id: int, chapter_id: int):
             edesc = str(eu.get("description") or "").strip()[:160]
             existing_ent = _find_entity_by_name_or_alias(ename)
             if existing_ent:
+                if int(existing_ent["is_locked"] or 0):
+                    continue
                 ent_id = int(existing_ent["id"])
                 conn.execute(
                     """
@@ -1635,9 +2139,14 @@ async def repair_chapter_audit(project_id: int, chapter_id: int, payload: Option
 
     req = payload or AuditRepairRequest()
     with db_session() as conn:
-        ch = conn.execute("SELECT id, chapter_num, title, content FROM chapters WHERE id = ? AND project_id = ?", (chapter_id, project_id)).fetchone()
+        ch = conn.execute("SELECT id, chapter_num, title, content, is_locked, outline_locked, content_locked FROM chapters WHERE id = ? AND project_id = ?", (chapter_id, project_id)).fetchone()
         if not ch:
             raise HTTPException(status_code=404, detail="章节不存在")
+        if req.apply:
+            from ..services.safety_guard_service import check_chapter_lock_reason
+            _lk = check_chapter_lock_reason(ch, ["content"])
+            if _lk:
+                raise HTTPException(status_code=423, detail=_lk)
         content = str(ch["content"] or "")
         if not content.strip():
             raise HTTPException(status_code=400, detail="章节正文为空")
@@ -1722,7 +2231,7 @@ def get_pacing_radar(project_id: int):
             (project_id,),
         ).fetchall()
         open_foreshadows = conn.execute(
-            "SELECT id, name, description, last_updated_chapter FROM entities WHERE project_id = ? AND category = '伏笔' AND status != '已回收'",
+            "SELECT id, name, description, last_updated_chapter FROM entities WHERE project_id = ? AND COALESCE(is_archived, 0) = 0 AND category = '伏笔' AND status != '已回收'",
             (project_id,),
         ).fetchall()
 
@@ -1765,7 +2274,7 @@ def get_project_graph(project_id: int, chapter_num: int = 9999):
 
     with db_session() as conn:
         nodes = conn.execute(
-            "SELECT id, name, aliases, category, status, description, effective_chapter FROM entities WHERE project_id = ? AND effective_chapter <= ?",
+            "SELECT id, name, aliases, category, status, description, effective_chapter FROM entities WHERE project_id = ? AND COALESCE(is_archived, 0) = 0 AND effective_chapter <= ?",
             (project_id, chapter_num),
         ).fetchall()
         node_map = {int(n["id"]): dict(n) for n in nodes}
@@ -1777,7 +2286,7 @@ def get_project_graph(project_id: int, chapter_num: int = 9999):
             FROM entity_relations r
             JOIN entities s ON r.source_id = s.id
             JOIN entities t ON r.target_id = t.id
-            WHERE r.project_id = ? AND r.effective_chapter <= ?
+            WHERE r.project_id = ? AND r.effective_chapter <= ? AND COALESCE(s.is_archived, 0) = 0 AND COALESCE(t.is_archived, 0) = 0
             """,
             (project_id, chapter_num),
         ).fetchall()
@@ -1812,6 +2321,72 @@ def delete_relation(project_id: int, relation_id: int):
     with db_session() as conn:
         conn.execute("DELETE FROM entity_relations WHERE id = ? AND project_id = ?", (relation_id, project_id))
     return {"ok": True}
+
+
+class CharacterEdgeUpsertPayload(BaseModel):
+    source_name: str
+    target_name: str
+    relation_type: str
+    description: str = ""
+    effective_chapter: int = 0
+    relation_id: Optional[int] = None
+
+
+class CharacterEdgeHidePayload(BaseModel):
+    edge_key: str
+
+
+@router.get("/{project_id}/character-graph")
+def get_project_character_graph(project_id: int, chapter_num: int = 9999):
+    from ..services.character_graph_service import build_character_graph
+
+    return build_character_graph(project_id, chapter_num=chapter_num)
+
+
+@router.post("/{project_id}/character-graph/edges")
+def upsert_character_graph_edge(project_id: int, payload: CharacterEdgeUpsertPayload):
+    from ..services.character_graph_service import upsert_character_edge_by_name
+
+    try:
+        return upsert_character_edge_by_name(
+            project_id=project_id,
+            source_name=payload.source_name,
+            target_name=payload.target_name,
+            relation_type=payload.relation_type,
+            description=payload.description,
+            effective_chapter=payload.effective_chapter,
+            relation_id=payload.relation_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/{project_id}/character-graph/edges/hide")
+def hide_character_graph_edge(project_id: int, payload: CharacterEdgeHidePayload):
+    from ..services.character_graph_service import hide_parsed_edge
+
+    try:
+        return hide_parsed_edge(project_id=project_id, edge_key=payload.edge_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.put("/{project_id}/relations/{relation_id}")
+def update_relation(project_id: int, relation_id: int, payload: CharacterEdgeUpsertPayload):
+    from ..services.character_graph_service import upsert_character_edge_by_name
+
+    try:
+        return upsert_character_edge_by_name(
+            project_id=project_id,
+            source_name=payload.source_name,
+            target_name=payload.target_name,
+            relation_type=payload.relation_type,
+            description=payload.description,
+            effective_chapter=payload.effective_chapter,
+            relation_id=relation_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 # --- Atomic Scenes ---
@@ -2081,7 +2656,18 @@ def delete_ledger_item(project_id: int, item_id: int):
 
 @router.post("/{project_id}/chapters/{chapter_id}/scenes/assemble")
 def assemble_scenes_to_chapter(project_id: int, chapter_id: int):
+    from ..services.safety_guard_service import check_chapter_lock_reason
+
     with db_session() as conn:
+        old_ch = conn.execute(
+            "SELECT id, chapter_num, is_locked, outline_locked, content_locked FROM chapters WHERE id = ? AND project_id = ?",
+            (chapter_id, project_id),
+        ).fetchone()
+        if not old_ch:
+            raise HTTPException(status_code=404, detail="章节不存在")
+        lock_err = check_chapter_lock_reason(old_ch, ["content"])
+        if lock_err:
+            raise HTTPException(status_code=423, detail=lock_err)
         scenes = conn.execute(
             "SELECT content FROM chapter_scenes WHERE chapter_id = ? ORDER BY scene_order ASC",
             (chapter_id,),
@@ -2111,7 +2697,7 @@ def get_story_analytics(project_id: int):
             (project_id,),
         ).fetchall()
         entities = conn.execute(
-            "SELECT category, status FROM entities WHERE project_id = ?",
+            "SELECT category, status FROM entities WHERE project_id = ? AND COALESCE(is_archived, 0) = 0",
             (project_id,),
         ).fetchall()
         ledger = conn.execute(
@@ -2304,28 +2890,33 @@ class AssetReviseRequest(BaseModel):
     asset_type: str
     current_content: str
     instruction: str
+    enable_web_search: Optional[bool] = None
 
 
 @router.post("/{project_id}/revise-asset")
 async def revise_asset(project_id: int, payload: AssetReviseRequest):
     with db_session() as conn:
-        row = conn.execute("SELECT title, genre FROM projects WHERE id = ?", (project_id,)).fetchone()
+        row = conn.execute("SELECT title, genre, locked_fields_json FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="项目不存在")
+        from ..services.safety_guard_service import is_field_locked
+        if is_field_locked(row["locked_fields_json"], payload.asset_type):
+            raise HTTPException(status_code=423, detail=f"设定字段「{payload.asset_type}」已锁定，请先解锁后再 AI 修订")
 
+    use_web_search = payload.enable_web_search is True
     messages = [
         {
             "role": "system",
-            "content": f"你是《{row['title']}》（{row['genre']}）的资深策划编辑。请严格根据作者的修改意见，对现有设定文本进行定向修改，保留未被要求改动的结构与表格，直接输出修改后的完整 Markdown。",
+            "content": "你是资深网文策划编辑。请严格根据作者的修改意见，对现有设定文本进行定向修改，保留未被要求改动的结构与表格，直接输出修改后的完整 Markdown。",
         },
         {
             "role": "user",
-            "content": f"【作者修改指令】\n{payload.instruction}\n\n【当前设定文本】\n{payload.current_content}",
+            "content": f"【作品信息】《{row['title']}》（{row['genre']}）\n\n【当前设定文本】\n{payload.current_content}\n\n【作者修改指令】\n{payload.instruction}",
         },
     ]
 
     async def event_stream():
-        from ..services.ai_history_service import save_ai_history
+        from ..services.ai_history_service import save_snapshot
         from ..services.task_manager import tracked_task_context
 
         full_text = []
@@ -2342,6 +2933,7 @@ async def revise_asset(project_id: int, payload: AssetReviseRequest):
                     tier="architect",
                     scene="project.revise_asset",
                     scene_detail=f"《{row['title']}》{payload.asset_type}"[:80],
+                    enable_web_search=use_web_search,
                 ):
                     full_text.append(token)
                     yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
@@ -2349,19 +2941,31 @@ async def revise_asset(project_id: int, payload: AssetReviseRequest):
                 now = datetime.now().isoformat(timespec="seconds")
                 if payload.asset_type in ("world_bible", "character_matrix", "total_outline", "volume_outlines", "style_fingerprint"):
                     if (payload.current_content or "").strip() and payload.current_content.strip() != final_content.strip():
-                        save_ai_history(
+                        save_snapshot(
                             kind=f"asset_snapshot:{payload.asset_type}",
                             content=payload.current_content.strip(),
                             title=f"修订前备份 · {payload.asset_type}",
+                            trigger="微调",
                             project_id=project_id,
+                            new_content=final_content,
                         )
                     with db_session() as conn:
                         conn.execute(
                             f"UPDATE projects SET {payload.asset_type} = ?, updated_at = ? WHERE id = ?",
                             (final_content, now, project_id),
                         )
+                        if (payload.current_content or "").strip() != final_content.strip():
+                            from ..services.safety_guard_service import ASSET_LABELS, mark_downstream_dirty
+                            mark_downstream_dirty(
+                                project_id,
+                                source_type="asset",
+                                source_key=payload.asset_type,
+                                source_label=ASSET_LABELS.get(payload.asset_type, payload.asset_type),
+                                new_text=final_content,
+                                conn=conn,
+                            )
                     sync_project_markdown(project_id)
-                yield f"data: {json.dumps({'type': 'done', 'content': final_content}, ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps({'type': 'done', 'content': final_content, 'web_search': use_web_search}, ensure_ascii=False)}\n\n"
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'detail': str(exc)}, ensure_ascii=False)}\n\n"
 
@@ -2498,6 +3102,7 @@ class RefineAssetRequest(BaseModel):
     field: str
     current_content: str = ""
     instruction: str
+    enable_web_search: Optional[bool] = None
 
 
 @router.post("/gacha-proposals")
@@ -2534,10 +3139,10 @@ async def gacha_proposals(payload: GachaProposalsRequest):
         {
             "role": "system",
             "content": (
-                f"你是起点/番茄 2026 金牌开书策划。作者希望通过「立项盲盒抽卡」获得 {count} 套风格迥异、拒绝同质化的新书方案。\n"
+                "你是起点/番茄 2026 金牌开书策划，擅长「立项盲盒抽卡」构思风格迥异、拒绝同质化的新书方案。\n"
                 "要求：\n"
                 "1. 每套方案必须遵循「七分八股三分创新」，金手指必须能改变人与人之间的关系，且开篇前三章必须有强冲突钩子。\n"
-                f"2. 必须输出 {count} 套明显不同切入点/脑洞方向的方案（例如分别侧重不同视角、反差或升级路径）。\n"
+                "2. 必须严格按用户消息指定的数量输出明显不同切入点/脑洞方向的方案（分别侧重不同视角、反差或升级路径）。\n"
                 "3. 严格输出合法 JSON（不要 markdown 代码块外多余文字）：\n"
                 '{"proposals":[{"title":"吸睛书名","genre":"具体题材流派","rarity":"SSR或SR或R（按商业潜力与新意评级）","hook_tags":["卖点标签1","卖点标签2","卖点标签3"],"logline":"一句话核心卖点与爽点","goldfinger":"金手指机制与关系变现方式","opening_conflict":"前三章核心矛盾与开篇钩子","monetization_loop":"前10章预期兑现与商业变现节拍"}]}'
             ),
@@ -2712,6 +3317,9 @@ async def refine_project_asset(project_id: int, payload: RefineAssetRequest):
     if not row:
         raise HTTPException(status_code=404, detail="作品不存在")
     proj = dict(row)
+    from ..services.safety_guard_service import is_field_locked
+    if is_field_locked(proj.get("locked_fields_json"), payload.field):
+        raise HTTPException(status_code=423, detail=f"设定字段「{allowed_fields[payload.field]}」已锁定，请先解锁后再 AI 微调")
     base_content = (payload.current_content or proj.get(payload.field) or "").strip()
     if not base_content:
         raise HTTPException(status_code=400, detail="当前内容为空，请先生成或填写基础内容后再微调")
@@ -2721,7 +3329,7 @@ async def refine_project_asset(project_id: int, payload: RefineAssetRequest):
         {
             "role": "system",
             "content": (
-                f"你是起点/番茄顶级网文总编，擅长在保留原稿骨架与核心设定的前提下，按作者要求对《{proj['title']}》的「{field_label}」进行精准二次修改与升级。\n"
+                "你是起点/番茄顶级网文总编，擅长在保留原稿骨架与核心设定的前提下，按作者要求对小说设定资产进行精准二次修改与升级。\n"
                 "要求：直接输出修改后的完整 Markdown 正文，不要输出多余的客套解释。"
             ),
         },
@@ -2736,7 +3344,7 @@ async def refine_project_asset(project_id: int, payload: RefineAssetRequest):
         },
     ]
 
-    from ..services.ai_history_service import save_ai_history
+    from ..services.ai_history_service import save_snapshot
     from ..services.task_manager import tracked_task_context
 
     async with tracked_task_context(
@@ -2745,12 +3353,14 @@ async def refine_project_asset(project_id: int, payload: RefineAssetRequest):
         detail=f"按指令微调：{instruction[:40]}",
         done_detail=f"{field_label}微调完成并已保存覆盖前快照",
     ):
+        use_web_search = payload.enable_web_search is True
         refined = await chat_completion(
             messages,
             temperature=0.5,
             tier="architect",
             scene="project.refine_asset",
             scene_detail=f"《{proj['title']}》{field_label}"[:80],
+            enable_web_search=use_web_search,
         )
         if not refined or not refined.strip():
             refined = await chat_completion(
@@ -2759,6 +3369,7 @@ async def refine_project_asset(project_id: int, payload: RefineAssetRequest):
                 tier="writer",
                 scene="project.refine_asset",
                 scene_detail=f"《{proj['title']}》{field_label}"[:80],
+                enable_web_search=use_web_search,
             )
     if not refined or not refined.strip():
         raise HTTPException(status_code=400, detail="模型返回内容为空，请重试")
@@ -2766,11 +3377,13 @@ async def refine_project_asset(project_id: int, payload: RefineAssetRequest):
     cleaned = re.sub(r"<think>[\s\S]*?</think>", "", refined, flags=re.IGNORECASE).strip()
     if payload.field in ("world_bible", "character_matrix", "total_outline", "volume_outlines") and base_content != cleaned:
         try:
-            save_ai_history(
+            save_snapshot(
                 kind=f"asset_snapshot:{payload.field}",
                 content=base_content,
                 title=f"微调前备份 · {field_label}",
+                trigger="微调",
                 project_id=project_id,
+                new_content=cleaned,
             )
         except Exception:
             pass
@@ -2780,7 +3393,18 @@ async def refine_project_asset(project_id: int, payload: RefineAssetRequest):
             f"UPDATE projects SET {payload.field} = ?, updated_at = ? WHERE id = ?",
             (cleaned, now, project_id),
         )
-    return {"ok": True, "field": payload.field, "content": cleaned, "updated_at": now}
+        if base_content != cleaned.strip():
+            from ..services.safety_guard_service import mark_downstream_dirty
+            mark_downstream_dirty(
+                project_id,
+                source_type="asset",
+                source_key=payload.field,
+                source_label=allowed_fields[payload.field],
+                new_text=cleaned,
+                conn=conn,
+            )
+    sync_project_markdown(project_id)
+    return {"ok": True, "field": payload.field, "content": cleaned, "updated_at": now, "web_search": use_web_search}
 
 
 class ChatTurn(BaseModel):
@@ -2791,6 +3415,12 @@ class ChatTurn(BaseModel):
 class ArchitectChatRequest(BaseModel):
     messages: list[ChatTurn]
     genre: str = ""
+    enable_web_search: Optional[bool] = None
+
+
+class ArchitectCommitRequest(ArchitectChatRequest):
+    mode: Literal["minimal", "full"] = "minimal"
+    outline_style: Optional[str] = None
 
 
 @router.post("/architect-chat")
@@ -2813,41 +3443,64 @@ async def architect_chat(payload: ArchitectChatRequest):
         ),
     }
     chat_msgs = [sys_msg] + [{"role": m.role, "content": m.content} for m in payload.messages]
+    use_web_search = payload.enable_web_search is True
     reply = await chat_completion(
         chat_msgs,
         temperature=0.75,
         tier="architect",
         scene="project.gacha_consultant",
         scene_detail=payload.genre.strip()[:40] or "立项对话",
+        enable_web_search=use_web_search,
     )
-    return {"reply": reply}
+    return {"reply": reply, "web_search": use_web_search}
 
 
 @router.post("/architect-commit")
-async def architect_commit(payload: ArchitectChatRequest):
+async def architect_commit(payload: ArchitectCommitRequest):
     if not payload.messages:
         raise HTTPException(status_code=400, detail="请先与 AI 对话后再立项")
+
+    import logging
+    from ..services.safety_guard_service import create_batch_snapshot
+    from ..services.task_manager import tracked_task_context
+
+    _arch_logger = logging.getLogger(__name__)
+    effective_mode = (payload.mode or "minimal").strip().lower()
+    if effective_mode not in ("minimal", "full"):
+        effective_mode = "minimal"
+    use_web_search = payload.enable_web_search is True
+    effective_outline_style = (payload.outline_style or "").strip() or "chronicle"
 
     transcript = "\n\n".join(
         f"{'作者' if m.role == 'user' else '策划AI'}：{m.content}" for m in payload.messages
     )
+    if effective_mode == "minimal":
+        sys_prompt = (
+            "你是资深网文编辑。请把下面这段作者与策划AI的立项讨论记录，提炼成轻量「立项卡」JSON（不要生成世界观/人物卡/总纲/章节细纲，不要输出代码块外多余文字）：\n"
+            '{"title":"书名","genre":"题材流派","logline":"一句话核心卖点与金手指","constraints_summary":"从对话中提炼的核心约束、雷区禁忌、风格要求与关键约定（精炼条目）"}'
+        )
+        task_detail = "正在提炼立项卡与对话约束纪要（最小建库）..."
+        task_done_detail = "最小立项卡已建库并创建初始快照"
+    else:
+        sys_prompt = (
+            "你是资深网文编辑。请把下面这段作者与策划AI的立项讨论记录，整理成可直接建库的结构化立项档案，严格输出合法 JSON（不要 markdown 代码块外多余文字）：\n"
+            '{"title":"书名","genre":"题材流派","logline":"一句话核心卖点与金手指","constraints_summary":"核心约束与约定","world_bible":"Markdown格式世界观设定集","character_matrix":"Markdown格式人物卡与关系网","total_outline":"Markdown格式天地双线总纲","golden_chapters":[{"title":"第1章 标题","outline":"第1章细纲"},{"title":"第2章 标题","outline":"第2章细纲"},{"title":"第3章 标题","outline":"第3章细纲"}]}'
+        )
+        task_detail = "正在将策划讨论结晶为世界观、人物卡、总纲、黄金三章与实体库..."
+        task_done_detail = "全套新书立项档案已建库"
+
     prompt = [
-        {
-            "role": "system",
-            "content": (
-                "你是资深网文编辑。请把下面这段作者与策划AI的立项讨论记录，整理成可直接建库的结构化立项档案，严格输出合法 JSON（不要 markdown 代码块外多余文字）：\n"
-                '{"title":"书名","genre":"题材流派","logline":"一句话核心卖点与金手指","world_bible":"Markdown格式世界观设定集","character_matrix":"Markdown格式人物卡与关系网","total_outline":"Markdown格式天地双线总纲","golden_chapters":[{"title":"第1章 标题","outline":"第1章细纲"},{"title":"第2章 标题","outline":"第2章细纲"},{"title":"第3章 标题","outline":"第3章细纲"}]}'
-            ),
-        },
+        {"role": "system", "content": sys_prompt},
         {"role": "user", "content": transcript},
     ]
-    from ..services.task_manager import tracked_task_context
 
+    project_id = 0
+    constraints_summary = ""
     async with tracked_task_context(
         task_type="architect_commit",
-        title=f"对话立项建库：{payload.genre.strip() or '新书项目'}",
-        detail="正在将策划讨论结晶为世界观、人物卡、总纲与黄金三章...",
-        done_detail="新书立项档案已建库",
+        title=f"对话立项建库（{'最小立项卡' if effective_mode == 'minimal' else '全套'}）：{payload.genre.strip() or '新书项目'}",
+        detail=task_detail,
+        done_detail=task_done_detail,
     ):
         raw = await chat_completion(
             prompt,
@@ -2856,53 +3509,94 @@ async def architect_commit(payload: ArchitectChatRequest):
             json_mode=True,
             scene="project.gacha_crystallize",
             scene_detail=payload.genre.strip()[:40] or "对话立项",
+            enable_web_search=use_web_search,
         )
-    data = parse_json_robust(raw, expect_array=False)
-    if not isinstance(data, dict):
-        raise HTTPException(status_code=400, detail="未能从对话中提取出立项 JSON")
+        data = parse_json_robust(raw, expect_array=False)
+        if not isinstance(data, dict):
+            raise HTTPException(status_code=400, detail="未能从对话中提取出立项 JSON")
 
-    now = datetime.now().isoformat(timespec="seconds")
-    title = str(data.get("title") or "AI对话立项新书").strip()
-    genre = str(data.get("genre") or payload.genre or "玄幻").strip()
-    logline = str(data.get("logline") or "").strip()
-    world_bible = str(data.get("world_bible") or "").strip()
-    character_matrix = str(data.get("character_matrix") or "").strip()
-    total_outline = str(data.get("total_outline") or "").strip()
-
-    with db_session() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO projects (
-                title, genre, logline, world_bible, character_matrix, total_outline,
-                outline_style, created_at, updated_at
+        now = datetime.now().isoformat(timespec="seconds")
+        title = str(data.get("title") or "AI对话立项新书").strip()
+        genre = str(data.get("genre") or payload.genre or "玄幻").strip()
+        logline = str(data.get("logline") or "").strip()
+        constraints_summary = str(data.get("constraints_summary") or data.get("chat_notes") or "").strip()
+        persisted_logline = logline
+        if constraints_summary:
+            persisted_logline = (
+                f"{logline}\n\n【对话约束纪要】\n{constraints_summary}"
+                if logline
+                else f"【对话约束纪要】\n{constraints_summary}"
             )
-            VALUES (?, ?, ?, ?, ?, ?, 'chronicle', ?, ?)
-            """,
-            (title, genre, logline, world_bible, character_matrix, total_outline, now, now),
-        )
-        project_id = cur.lastrowid
-        golden = data.get("golden_chapters") or []
-        if isinstance(golden, list):
-            for idx, gc in enumerate(golden[:3], start=1):
-                if not isinstance(gc, dict):
-                    continue
-                ch_title = str(gc.get("title") or f"第{idx}章").strip()
-                ch_outline = str(gc.get("outline") or "").strip()
-                conn.execute(
-                    """
-                    INSERT INTO chapters (project_id, chapter_num, title, outline, content, summary, word_count, updated_at)
-                    VALUES (?, ?, ?, ?, '', '', 0, ?)
-                    """,
-                    (project_id, idx, ch_title, ch_outline, now),
-                )
 
-    sync_project_markdown(project_id)
-    if world_bible or character_matrix:
+        if effective_mode == "minimal":
+            world_bible = ""
+            character_matrix = ""
+            total_outline = ""
+        else:
+            world_bible = str(data.get("world_bible") or "").strip()
+            character_matrix = str(data.get("character_matrix") or "").strip()
+            total_outline = str(data.get("total_outline") or "").strip()
+
+        with db_session() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO projects (
+                    title, genre, logline, world_bible, character_matrix, total_outline,
+                    outline_style, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    title,
+                    genre,
+                    persisted_logline,
+                    world_bible,
+                    character_matrix,
+                    total_outline,
+                    effective_outline_style,
+                    now,
+                    now,
+                ),
+            )
+            project_id = cur.lastrowid
+            if effective_mode == "full":
+                golden = data.get("golden_chapters") or []
+                if isinstance(golden, list):
+                    for idx, gc in enumerate(golden[:3], start=1):
+                        if not isinstance(gc, dict):
+                            continue
+                        ch_title = str(gc.get("title") or f"第{idx}章").strip()
+                        ch_outline = str(gc.get("outline") or "").strip()
+                        conn.execute(
+                            """
+                            INSERT INTO chapters (project_id, chapter_num, title, outline, content, summary, word_count, updated_at)
+                            VALUES (?, ?, ?, ?, '', '', 0, ?)
+                            """,
+                            (project_id, idx, ch_title, ch_outline, now),
+                        )
+
+        sync_project_markdown(project_id)
         try:
-            await extract_entities_from_assets(project_id)
-        except Exception:
-            pass
-    return {"project": get_project(project_id)}
+            create_batch_snapshot(
+                project_id,
+                label="对话立项初始建库（最小立项卡）" if effective_mode == "minimal" else "对话立项初始建库（全套）",
+                trigger="立项",
+            )
+        except Exception as snap_exc:
+            _arch_logger.warning("architect_commit initial snapshot failed for project_id=%s: %s", project_id, snap_exc)
+
+        if effective_mode == "full" and (world_bible or character_matrix):
+            try:
+                await extract_entities_from_assets(project_id)
+            except Exception as ent_exc:
+                _arch_logger.warning("architect_commit entity extraction failed for project_id=%s: %s", project_id, ent_exc)
+
+    return {
+        "project": get_project(project_id),
+        "mode": effective_mode,
+        "web_search": use_web_search,
+        "constraints_summary": constraints_summary,
+    }
 
 
 @router.post("/{project_id}/upload-object-storage")
@@ -3126,7 +3820,7 @@ def get_foreshadow_dashboard(project_id: int):
             """
             SELECT id, name, status, description, effective_chapter, last_updated_chapter, updated_at
             FROM entities
-            WHERE project_id = ? AND category = '伏笔'
+            WHERE project_id = ? AND COALESCE(is_archived, 0) = 0 AND category = '伏笔'
             ORDER BY CASE WHEN status = '已回收' THEN 1 ELSE 0 END ASC, effective_chapter ASC
             """,
             (project_id,),

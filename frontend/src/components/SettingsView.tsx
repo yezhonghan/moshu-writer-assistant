@@ -7,6 +7,7 @@ import {
   Download,
   Eye,
   EyeOff,
+  Globe2,
   KeyRound,
   Loader2,
   Save,
@@ -22,7 +23,7 @@ import { api, trendsApi } from '../api';
 import { LlmUsagePanel } from './LlmUsagePanel';
 import { SystemLogsPanel } from './SystemLogsPanel';
 import { toast as globalToast } from '../utils/toast';
-import type { AppSettings, StorageConfig, ThinkingMode } from '../types';
+import type { AppSettings, StorageConfig, ThinkingMode, WebSearchProvider } from '../types';
 
 type TierKey = 'architect' | 'writer' | 'fast' | 'embedding';
 type TierStatus = { ok: boolean; msg: string } | null;
@@ -64,6 +65,9 @@ const INITIAL_FORM: AppSettings = {
   embedding_model: 'text-embedding-3-small',
   compliance_enabled: 'true',
   reviews_in_ai_enabled: 'true',
+  web_search_enabled: 'false',
+  web_search_provider: 'auto',
+  web_search_max_results: 5,
 };
 
 interface SettingsViewProps {
@@ -818,6 +822,63 @@ export function SettingsView({ initialSection = 'all' }: SettingsViewProps) {
                   />
                   <span>{(form.reviews_in_ai_enabled ?? 'true') !== 'false' ? '已开启' : '已关闭'}</span>
                 </label>
+              </div>
+
+              {/* Web Search Config (Manual opt-in enforced in 01 设定) */}
+              <div className="rounded-xl border border-slate-800 bg-slate-900 px-5 py-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <Globe2 className="w-4 h-4 text-amber-400 shrink-0" />
+                    <div>
+                      <div className="text-xs font-semibold text-slate-100">联网搜索（默认关闭 · 01 设定需手动勾选）</div>
+                      <div className="text-[11px] text-slate-500">
+                        默认关闭，不触发任何联网调用；在「01 设定」中生成、微调或续写时，仅当你手动勾选「联网检索」才会发起搜索（勾选后持续保持，直到你手动取消），避免误耗费联网费用。
+                      </div>
+                    </div>
+                  </div>
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={form.web_search_enabled === 'true'}
+                      onChange={(e) => patchForm({ web_search_enabled: e.target.checked ? 'true' : 'false' })}
+                      className="accent-amber-400 w-3.5 h-3.5"
+                    />
+                    <span>{form.web_search_enabled === 'true' ? '全局允许' : '默认关闭'}</span>
+                  </label>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+                  <label className="space-y-1 text-[11px] text-slate-400">
+                    <span>搜索提供商模式</span>
+                    <select
+                      value={form.web_search_provider || 'auto'}
+                      onChange={(e) => patchForm({ web_search_provider: e.target.value as WebSearchProvider })}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-amber-400"
+                    >
+                      <option value="auto">自动识别（按当前 Endpoint）</option>
+                      <option value="dashscope">阿里百炼 / Qwen 原生（enable_search）</option>
+                      <option value="deepseek">DeepSeek Search API（/v1/tools/search）</option>
+                      <option value="off">彻底关闭（忽略单次勾选）</option>
+                    </select>
+                  </label>
+                  <label className="space-y-1 text-[11px] text-slate-400">
+                    <span>最大检索结果数（1–20）</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={20}
+                      value={form.web_search_max_results ?? 5}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value);
+                        const clamped = Number.isFinite(raw) ? Math.max(1, Math.min(20, Math.round(raw))) : 5;
+                        patchForm({ web_search_max_results: clamped });
+                      }}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-amber-400"
+                    />
+                  </label>
+                </div>
+                <div className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-[11px] text-slate-400 leading-relaxed">
+                  计费说明：DeepSeek Search API 按次计费（复用当前 API Key，结果注入动态 user 上下文不破坏前缀缓存）；Qwen / 阿里百炼兼容模式走原生 <code className="text-slate-200">enable_search</code> 参数（不支持时自动降级）；其他暂不支持的提供商将平滑跳过联网并记录日志。
+                </div>
               </div>
             </>
           )}

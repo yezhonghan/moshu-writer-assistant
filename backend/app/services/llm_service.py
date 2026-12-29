@@ -8,12 +8,14 @@ import hashlib
 import inspect
 import io
 import json
+import logging
 from pathlib import Path
 import random
 import threading
 import time
 from typing import Any, AsyncGenerator, Dict, List, Literal, Optional, Tuple
 from weakref import WeakKeyDictionary
+import httpx
 import numpy as np
 from openai import (
     APIConnectionError,
@@ -324,11 +326,14 @@ def is_reviews_in_ai_enabled() -> bool:
 ModelTier = Literal["architect", "writer", "fast"]
 
 
-def _get_llm_client(
+_logger = logging.getLogger(__name__)
+
+
+def _resolve_tier_endpoint(
     settings: Dict[str, str],
     tier: ModelTier = "writer",
     use_fast: bool = False,
-) -> tuple[AsyncOpenAI, str]:
+) -> Tuple[str, str, str]:
     effective_tier: ModelTier = "fast" if use_fast else tier
     default_url = settings.get("llm_base_url", "https://api.deepseek.com/v1").strip()
     default_key = settings.get("llm_api_key", "").strip()
@@ -346,7 +351,15 @@ def _get_llm_client(
         api_key = default_key
         base_url = default_url
         model = default_model
+    return api_key, base_url, model
 
+
+def _get_llm_client(
+    settings: Dict[str, str],
+    tier: ModelTier = "writer",
+    use_fast: bool = False,
+) -> tuple[AsyncOpenAI, str]:
+    api_key, base_url, model = _resolve_tier_endpoint(settings, tier=tier, use_fast=use_fast)
     if not api_key:
         raise ValueError("尚未配置 LLM API Key，请先在「模型设置」中填写。")
     return _get_pooled_client(api_key=api_key, base_url=base_url), model
@@ -1292,6 +1305,261 @@ def clear_llm_metrics(keep_days: Optional[int] = None) -> int:
         return cur.rowcount
 
 
+
+
+# ==================== Web Search Adapter Layer ====================
+
+def _is_dashscope_endpoint(base_url: str, model: str = "") -> bool:
+    u = (base_url or "").strip().lower()
+    if any(tok in u for tok in ("dashscope", "aliyuncs.com", "bailian")):
+        return True
+    return False
+
+
+def _is_deepseek_endpoint(base_url: str, model: str = "") -> bool:
+    u = (base_url or "").strip().lower()
+    return "deepseek" in u
+
+
+def _normalize_api_root(base_url: str) -> str:
+    root = (base_url or "").strip().rstrip("/")
+    if root.lower().endswith("/v1"):
+        root = root[:-3].rstrip("/")
+    return root
+
+
+def _parse_bool_setting(val: Any, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    low = str(val).strip().lower()
+    if low in ("true", "1", "yes", "on"):
+        return True
+    if low in ("false", "0", "no", "off", ""):
+        return False
+    return default
+
+
+def _parse_web_search_max_results(settings: Dict[str, str], default: int = 5) -> int:
+    try:
+        n = int(settings.get("web_search_max_results", str(default)))
+    except Exception:
+        return default
+    return max(1, min(20, n))
+
+
+def _resolve_web_search_provider(base_url: str, settings: Dict[str, str], model: str = "") -> str:
+    mode = str(settings.get("web_search_provider", "auto") or "auto").strip().lower()
+    if mode == "off":
+        return "off"
+    if mode in ("dashscope", "deepseek"):
+        return mode
+    if _is_dashscope_endpoint(base_url, model):
+        return "dashscope"
+    if _is_deepseek_endpoint(base_url, model):
+        return "deepseek"
+    return "unsupported"
+
+
+def _extract_web_search_query(messages: List[Dict[str, str]], max_len: int = 160) -> str:
+    for msg in reversed(messages or []):
+        if str(msg.get("role") or "").lower() == "user":
+            content = str(msg.get("content") or "").strip()
+            if content:
+                compact = " ".join(content.split())
+                return compact[:max_len]
+    return ""
+
+
+def _format_web_search_context(results: List[Dict[str, Any]]) -> str:
+    if not results:
+        return ""
+    lines = ["【联网检索参考资料（仅供参考，请结合作品设定甄别，不要照搬无关信息）】"]
+    for idx, item in enumerate(results, 1):
+        title = str(item.get("title") or "未命名来源").strip()
+        url = str(item.get("url") or "").strip()
+        snippet = str(item.get("snippet") or item.get("summary") or "").strip()
+        date = str(item.get("date") or item.get("published_at") or "").strip()
+        header = f"{idx}. {title}" + (f"（{date}）" if date else "")
+        lines.append(header)
+        if url:
+            lines.append(f"   链接：{url}")
+        if snippet:
+            lines.append(f"   摘要：{snippet[:320]}")
+    return "\n".join(lines)
+
+
+def _inject_web_search_context_into_messages(
+    messages: List[Dict[str, str]],
+    context_block: str,
+) -> List[Dict[str, str]]:
+    """Append search context to the last user message without mutating static system prefix."""
+    if not context_block or not context_block.strip():
+        return list(messages)
+    new_msgs = [dict(m) for m in messages]
+    for i in range(len(new_msgs) - 1, -1, -1):
+        if str(new_msgs[i].get("role") or "").lower() == "user":
+            prev = str(new_msgs[i].get("content") or "")
+            sep = "\n\n" if prev.strip() else ""
+            new_msgs[i]["content"] = f"{prev}{sep}{context_block}"
+            return new_msgs
+    new_msgs.append({"role": "user", "content": context_block})
+    return new_msgs
+
+
+async def _fetch_deepseek_web_search(
+    query: str,
+    api_key: str,
+    base_url: str,
+    count: int = 5,
+    timeout: float = 12.0,
+) -> List[Dict[str, Any]]:
+    q = (query or "").strip()
+    if not q or not (api_key or "").strip():
+        return []
+    root = _normalize_api_root(base_url)
+    if not root:
+        return []
+    url = f"{root}/v1/tools/search"
+    clamped_count = max(1, min(20, int(count or 5)))
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    payload = {"query": q, "count": clamped_count}
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as http_client:
+            resp = await http_client.post(url, headers=headers, json=payload)
+            if resp.status_code >= 400:
+                _logger.warning("DeepSeek web search failed with status %s for query=%r", resp.status_code, q[:60])
+                return []
+            data = resp.json()
+    except Exception as exc:
+        _logger.warning("DeepSeek web search error: %s", exc)
+        return []
+
+    raw_items = None
+    if isinstance(data, dict):
+        for key in ("results", "data", "items", "web_pages"):
+            if isinstance(data.get(key), list):
+                raw_items = data[key]
+                break
+        if raw_items is None and isinstance(data.get("data"), dict):
+            for key in ("results", "items", "web_pages"):
+                if isinstance(data["data"].get(key), list):
+                    raw_items = data["data"][key]
+                    break
+    elif isinstance(data, list):
+        raw_items = data
+
+    if not raw_items:
+        return []
+
+    normalized: List[Dict[str, Any]] = []
+    for it in raw_items[:clamped_count]:
+        if not isinstance(it, dict):
+            continue
+        title = str(it.get("title") or it.get("name") or "").strip()
+        item_url = str(it.get("url") or it.get("link") or "").strip()
+        snippet = str(it.get("snippet") or it.get("summary") or it.get("content") or it.get("description") or "").strip()
+        date = str(it.get("date") or it.get("published_at") or it.get("publish_time") or "").strip()
+        if title or item_url or snippet:
+            normalized.append({
+                "title": title,
+                "url": item_url,
+                "snippet": snippet,
+                "date": date,
+            })
+    return normalized
+
+
+async def _prepare_web_search(
+    messages: List[Dict[str, str]],
+    *,
+    base_url: str,
+    api_key: str,
+    model: str,
+    settings: Dict[str, str],
+    enable_web_search: Optional[bool] = None,
+) -> Tuple[List[Dict[str, str]], Dict[str, Any], Dict[str, Any]]:
+    if enable_web_search is None:
+        effective_enabled = _parse_bool_setting(settings.get("web_search_enabled"), default=False)
+    else:
+        effective_enabled = bool(enable_web_search)
+
+    if not effective_enabled:
+        return messages, {}, {"enabled": False, "provider": "none", "hits": 0, "sources": []}
+
+    provider = _resolve_web_search_provider(base_url, settings, model)
+    if provider == "off":
+        _logger.info("Web search disabled by web_search_provider='off'")
+        return messages, {}, {"enabled": False, "provider": "off", "hits": 0, "sources": []}
+
+    if provider == "dashscope":
+        extra_search = {
+            "enable_search": True,
+            "search_options": {
+                "search_strategy": "standard",
+                "enable_source": True,
+            },
+        }
+        return messages, extra_search, {"enabled": True, "provider": "dashscope", "hits": 0, "sources": []}
+
+    if provider == "deepseek":
+        query = _extract_web_search_query(messages)
+        max_results = _parse_web_search_max_results(settings, default=5)
+        results = await _fetch_deepseek_web_search(
+            query=query,
+            api_key=api_key,
+            base_url=base_url,
+            count=max_results,
+        )
+        if results:
+            ctx_block = _format_web_search_context(results)
+            eff_msgs = _inject_web_search_context_into_messages(messages, ctx_block)
+            return eff_msgs, {}, {"enabled": True, "provider": "deepseek", "hits": len(results), "sources": results}
+        return messages, {}, {"enabled": True, "provider": "deepseek", "hits": 0, "sources": []}
+
+    _logger.info("Web search skipped: unsupported provider/endpoint base_url=%s model=%s", base_url, model)
+    return messages, {}, {"enabled": False, "provider": "unsupported", "hits": 0, "sources": []}
+
+
+def _downgrade_extra_body_on_error(call_kwargs: Dict[str, Any], err_low: str) -> bool:
+    extra = call_kwargs.get("extra_body")
+    if not isinstance(extra, dict) or not extra:
+        return False
+    has_search = ("enable_search" in extra) or ("search_options" in extra)
+    if has_search and (
+        "enable_search" in err_low
+        or "search_options" in err_low
+        or "search" in err_low
+        or "unknown parameter" in err_low
+        or "unrecognized" in err_low
+        or "extra_body" in err_low
+        or "400" in err_low
+    ):
+        updated = dict(extra)
+        updated.pop("enable_search", None)
+        updated.pop("search_options", None)
+        if updated:
+            call_kwargs["extra_body"] = updated
+        else:
+            call_kwargs.pop("extra_body", None)
+        return True
+    if (
+        "thinking" in err_low
+        or "enable_thinking" in err_low
+        or "extra_body" in err_low
+        or "unknown parameter" in err_low
+        or "unrecognized" in err_low
+        or "400" in err_low
+    ):
+        call_kwargs.pop("extra_body", None)
+        return True
+    return False
+
+
 async def chat_completion(
     messages: List[Dict[str, str]],
     temperature: float = 0.75,
@@ -1303,15 +1571,28 @@ async def chat_completion(
     presence_penalty: Optional[float] = None,
     scene: str = "",
     scene_detail: str = "",
+    enable_web_search: Optional[bool] = None,
 ) -> str:
     settings = load_settings()
     effective_tier: ModelTier = "fast" if use_fast else tier
+    api_key, base_url, _ = _resolve_tier_endpoint(settings, tier=tier, use_fast=use_fast)
     client, model = _get_llm_client(settings, tier=tier, use_fast=use_fast)
+    eff_messages, search_extra, search_meta = await _prepare_web_search(
+        messages,
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        settings=settings,
+        enable_web_search=enable_web_search,
+    )
     eff_scene = (scene or "").strip() or (_CURRENT_LLM_SCENE.get() or "").strip() or _infer_caller_scene()
     eff_detail = (scene_detail or _CURRENT_LLM_SCENE_DETAIL.get() or "").strip()
+    if search_meta.get("enabled"):
+        s_tag = f"[联网:{search_meta['provider']}/{search_meta.get('hits', 0)}]" if search_meta.get("provider") == "deepseek" else f"[联网:{search_meta['provider']}]"
+        eff_detail = f"{eff_detail} {s_tag}".strip()
     kwargs: Dict[str, Any] = {
         "model": model,
-        "messages": messages,
+        "messages": eff_messages,
         "temperature": temperature,
     }
     if max_tokens:
@@ -1323,8 +1604,13 @@ async def chat_completion(
     if presence_penalty is not None:
         kwargs["presence_penalty"] = presence_penalty
     thinking_extra, _ = _resolve_thinking_control(model, effective_tier, settings)
+    merged_extra: Dict[str, Any] = {}
     if thinking_extra:
-        kwargs["extra_body"] = dict(thinking_extra)
+        merged_extra.update(thinking_extra)
+    if search_extra:
+        merged_extra.update(search_extra)
+    if merged_extra:
+        kwargs["extra_body"] = merged_extra
 
     sem = _get_tier_semaphore(effective_tier)
     async with sem:
@@ -1404,15 +1690,7 @@ async def chat_completion(
                     kwargs.pop("presence_penalty", None)
                     continue
                 # Gracefully downgrade if upstream proxy/reasoning model does not support thinking / extra_body
-                if kwargs.get("extra_body") and (
-                    "thinking" in err_low
-                    or "enable_thinking" in err_low
-                    or "extra_body" in err_low
-                    or "unknown parameter" in err_low
-                    or "unrecognized" in err_low
-                    or "400" in err_low
-                ):
-                    kwargs.pop("extra_body", None)
+                if _downgrade_extra_body_on_error(kwargs, err_low):
                     continue
                 # Gracefully downgrade if upstream proxy/reasoning model does not support response_format
                 if kwargs.get("response_format") and (
@@ -1459,6 +1737,7 @@ async def chat_completion_json(
     expect_array: bool = False,
     scene: str = "",
     scene_detail: str = "",
+    enable_web_search: Optional[bool] = None,
 ) -> Optional[Any]:
     """Structured JSON completion with native json_mode (auto-fallback), T1->T2 retry, and unified parser."""
     eff_scene = (scene or "").strip() or (_CURRENT_LLM_SCENE.get() or "").strip() or _infer_caller_scene()
@@ -1471,6 +1750,7 @@ async def chat_completion_json(
         json_mode=not expect_array,
         scene=eff_scene,
         scene_detail=eff_detail,
+        enable_web_search=enable_web_search,
     )
     if not raw or not raw.strip():
         if tier == "architect":
@@ -1481,6 +1761,7 @@ async def chat_completion_json(
                 json_mode=not expect_array,
                 scene=eff_scene,
                 scene_detail=eff_detail,
+                enable_web_search=enable_web_search,
             )
     parsed = parse_json_robust(raw, expect_array=expect_array)
     if parsed is not None:
@@ -1493,6 +1774,7 @@ async def chat_completion_json(
             json_mode=False,
             scene=eff_scene,
             scene_detail=eff_detail,
+            enable_web_search=enable_web_search,
         )
         return parse_json_robust(raw2, expect_array=expect_array)
     return None
@@ -2075,15 +2357,28 @@ async def stream_chat_completion(
     presence_penalty: Optional[float] = None,
     scene: str = "",
     scene_detail: str = "",
+    enable_web_search: Optional[bool] = None,
 ) -> AsyncGenerator[str, None]:
     settings = load_settings()
     effective_tier: ModelTier = "fast" if use_fast else tier
+    api_key, base_url, _ = _resolve_tier_endpoint(settings, tier=tier, use_fast=use_fast)
     client, model = _get_llm_client(settings, tier=tier, use_fast=use_fast)
+    eff_messages, search_extra, search_meta = await _prepare_web_search(
+        messages,
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        settings=settings,
+        enable_web_search=enable_web_search,
+    )
     eff_scene = (scene or "").strip() or (_CURRENT_LLM_SCENE.get() or "").strip() or _infer_caller_scene()
     eff_detail = (scene_detail or _CURRENT_LLM_SCENE_DETAIL.get() or "").strip()
+    if search_meta.get("enabled"):
+        s_tag = f"[联网:{search_meta['provider']}/{search_meta.get('hits', 0)}]" if search_meta.get("provider") == "deepseek" else f"[联网:{search_meta['provider']}]"
+        eff_detail = f"{eff_detail} {s_tag}".strip()
     kwargs: Dict[str, Any] = {
         "model": model,
-        "messages": messages,
+        "messages": eff_messages,
         "temperature": temperature,
         "stream": True,
         "stream_options": {"include_usage": True},
@@ -2099,8 +2394,13 @@ async def stream_chat_completion(
         kwargs["frequency_penalty"] = frequency_penalty
     if presence_penalty is not None:
         kwargs["presence_penalty"] = presence_penalty
+    merged_extra: Dict[str, Any] = {}
     if thinking_extra:
-        kwargs["extra_body"] = dict(thinking_extra)
+        merged_extra.update(thinking_extra)
+    if search_extra:
+        merged_extra.update(search_extra)
+    if merged_extra:
+        kwargs["extra_body"] = merged_extra
 
     async def _open_stream(call_kwargs: Dict[str, Any]) -> Any:
         for attempt in range(5):
@@ -2115,14 +2415,7 @@ async def stream_chat_completion(
                     call_kwargs.pop("frequency_penalty", None)
                     call_kwargs.pop("presence_penalty", None)
                     continue
-                if call_kwargs.get("extra_body") and (
-                    "thinking" in err_low
-                    or "enable_thinking" in err_low
-                    or "unknown parameter" in err_low
-                    or "unrecognized" in err_low
-                    or "400" in err_low
-                ):
-                    call_kwargs.pop("extra_body", None)
+                if _downgrade_extra_body_on_error(call_kwargs, err_low):
                     continue
                 if call_kwargs.get("stream_options") and (
                     "stream_options" in err_low

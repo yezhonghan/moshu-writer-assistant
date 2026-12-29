@@ -2504,6 +2504,10 @@ void main() {
     await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 250)));
     await tester.pumpAndSettle();
 
+    await tester.tap(find.text('编辑').first);
+    await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 120)));
+    await tester.pumpAndSettle();
+
     final assetField = find.byWidgetPredicate(
       (w) => w is TextField && w.controller?.text == '初始世界观设定',
     );
@@ -2519,8 +2523,10 @@ void main() {
         created!.copyWith(worldBible: '云端拉回的另一份设定', updatedAt: '2026-12-24T12:00:00'),
       );
     });
-    ObjectStorageService.instance.syncRevision.value++;
-    await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 200)));
+    await tester.runAsync(() async {
+      ObjectStorageService.instance.syncRevision.value++;
+      await Future.delayed(const Duration(milliseconds: 250));
+    });
     await tester.pumpAndSettle();
 
     // Unsaved edits in editor MUST NOT be overwritten
@@ -2637,8 +2643,8 @@ void main() {
     expect(slFar.length, inInclusiveRange(960, 2000));
 
     // 4. Story-first & pacing rules enforced in mobile system prompt (kept compact < 900 chars)
-    expect(m1[0]['content'], contains('故事推进与行文流畅第一'));
-    expect(m1[0]['content'], contains('详略得当'));
+    expect(m1[0]['content'], contains('故事推进与六项写作底线'));
+    expect(m1[0]['content'], contains('详略分寸'));
     expect(m1[0]['content']!.length, lessThan(900));
   });
 
@@ -3185,5 +3191,163 @@ void main() {
     final bare = FusionProposal.fromJson({'title': '极简'});
     expect(bare.viabilityScore, isNull);
     expect(bare.riskAudit, '');
+  });
+
+  test('DashScope web search is opt-in and degrades gracefully on HTTP 400', () async {
+    expect(LlmClientService.isDashScopeWebSearchSupported('https://dashscope.aliyuncs.com/compatible-mode/v1', 'qwen-plus'), isTrue);
+    expect(LlmClientService.isDashScopeWebSearchSupported('https://example.com/v1', 'qwen3-max'), isTrue);
+    expect(LlmClientService.isDashScopeWebSearchSupported('https://api.deepseek.com/v1', 'deepseek-chat'), isFalse);
+
+    await HttpOverrides.runWithHttpOverrides(() async {
+      LlmClientService.instance.resetSharedClientForTest();
+      final seenPayloads = <Map<String, dynamic>>[];
+      var failFirstWithSearch = false;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((HttpRequest req) async {
+        final body = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
+        seenPayloads.add(body);
+        if (failFirstWithSearch && body.containsKey('enable_search')) {
+          req.response.statusCode = 400;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(jsonEncode({'error': {'message': "unknown parameter 'enable_search'"}}));
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = 200;
+        if (body['stream'] == true) {
+          req.response.headers.contentType = ContentType('text', 'event-stream', charset: 'utf-8');
+          req.response.write('data: {"choices":[{"delta":{"content":"ok"}}]}\n\n');
+          req.response.write('data: [DONE]\n\n');
+        } else {
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(jsonEncode({'choices': [{'message': {'content': 'ok'}}]}));
+        }
+        await req.response.close();
+      });
+      try {
+        final dsSettings = AppSettings(
+          llmBaseUrl: 'http://127.0.0.1:${server.port}/v1',
+          llmApiKey: 'sk-test-search',
+          llmModel: 'qwen-plus',
+          writerThinkingMode: 'enabled',
+        );
+        final r1 = await LlmClientService.instance.chatCompletion(dsSettings, [{'role': 'user', 'content': 'hi'}]);
+        expect(r1, 'ok');
+        expect(seenPayloads.last.containsKey('enable_search'), isFalse);
+        expect(seenPayloads.last.containsKey('search_options'), isFalse);
+
+        failFirstWithSearch = true;
+        final before = seenPayloads.length;
+        final r2 = await LlmClientService.instance.chatCompletion(dsSettings, [{'role': 'user', 'content': 'search'}], temperature: 0.4, enableWebSearch: true);
+        expect(r2, 'ok');
+        expect(seenPayloads[before]['enable_search'], isTrue);
+        expect(seenPayloads[before]['search_options'], {'search_strategy': 'standard', 'enable_source': true});
+        expect(seenPayloads[before]['enable_thinking'], isTrue);
+        expect(seenPayloads[before + 1].containsKey('enable_search'), isFalse);
+        expect(seenPayloads[before + 1].containsKey('search_options'), isFalse);
+        expect(seenPayloads[before + 1]['enable_thinking'], isTrue);
+        expect(seenPayloads[before + 1]['temperature'], 0.4);
+
+        final sBefore = seenPayloads.length;
+        final streamed = await LlmClientService.instance.streamChatCompletion(dsSettings, [{'role': 'user', 'content': 'stream'}], enableWebSearch: true).join();
+        expect(streamed, 'ok');
+        expect(seenPayloads[sBefore]['enable_search'], isTrue);
+        expect(seenPayloads[sBefore + 1].containsKey('enable_search'), isFalse);
+      } finally {
+        await server.close(force: true);
+      }
+    }, _DirectHttpOverrides());
+  });
+
+  test('Fanqie anti-stiff prose & formatting hygiene parity in WebnovelEngine', () {
+    final rulesRaw = File('assets/engine_rules.json').readAsStringSync();
+    expect(WebnovelEngine.loadRulesFromJsonString(rulesRaw), isTrue);
+
+    const badDraft = '''她的声音稚嫩，像冰层下的流水，像亘古吹拂的风。
+他嘴角上扬，露出一个弧度为2mm的微笑。
+他心中无边的疑惑、极致的震惊、深入骨髓的不可思议，瞬间淹没了他所有思绪。
+这件事不是巧合，而是陷阱；他不是外人，而是内鬼；这回不是试探，而是杀招。
+炉径：五寸三分
+炉壁：一寸一分
+炉高：七寸五分
+炉底：内凹三分
+导气阵：十二道
+有创造三重的，被他斩杀。
+有创造五重的，被他斩杀。
+有创造七重的，被他斩杀。
+“你来了。”
+“我来了。”
+“你确定？”
+“我确定。”
+“那就走吧。”
+“好。”
+他站在门外——心里一紧——缓缓推开门——忽然停住——转身看向窗外——神色一僵。
+她低着头小声说我来了，★甚至还留了空格 夹在句中,用英文逗号。
+苏婉。
+很慌。
+想说。
+她刚走到门口，
+直接劈了下去。''';
+
+    final badRep = WebnovelEngine.runDeAiCheck(badDraft);
+    expect(badRep.score, lessThan(60));
+    final hitMatches = badRep.hits.map((h) => h.match).toSet();
+    expect(hitMatches.contains('比喻叠用'), isTrue);
+    expect(hitMatches.contains('★'), isTrue);
+    final warnBlob = badRep.structuralWarnings.join('\n');
+    expect(warnBlob, contains('固定关联词句式偏密'));
+    expect(warnBlob, contains('大段非面板参数/清单罗列'));
+    expect(warnBlob, contains('短句结构高度重复'));
+    expect(warnBlob, contains('纯短对白缺动作/神态/场景穿插'));
+    expect(warnBlob, contains('破折号使用偏多'));
+    expect(warnBlob, contains('对话标点或换段异常'));
+    expect(warnBlob, contains('排版标点不统一'));
+    expect(warnBlob, contains('碎片断行'));
+    expect(warnBlob, contains('乱分行'));
+
+    const goodDraft = '''【系统提示】
+任务目标：守住茶馆
+当前进度：第一阶段
+奖励发放：银两一百
+剩余时间：三柱香
+状态判定：激活中
+弹幕刷屏：
+“前方高能！”
+“快看右边！”
+“这都能躲？”
+“主播稳住！”
+“太离谱了！”
+“牛啊！”
+此人衣着华丽，完全不像普通杂役，倒像是一名来往交易的客商。
+外乡人湿透的衣裳贴在身上，到了茶馆门口，朝柜台勉强挤出个笑。
+“劳烦问个事。”
+桌后之人慢悠悠记著名册，眼皮也没抬：“镇里不接待外乡人。”''';
+
+    final goodRep = WebnovelEngine.runDeAiCheck(goodDraft);
+    expect(goodRep.score, 100);
+    expect(goodRep.hits, isEmpty);
+    expect(goodRep.structuralWarnings, isEmpty);
+
+    final formatted = WebnovelEngine.formatWebnovelProse('★这里有空格 夹在中间...\n她刚走到门口，\n直接推开了木门。');
+    expect(formatted.contains('★'), isFalse);
+    expect(formatted.contains('...'), isFalse);
+    expect(formatted, contains('这里有空格夹在中间……'));
+    expect(formatted, contains('她刚走到门口，直接推开了木门。'));
+
+    final sysMsgs = WebnovelEngine.buildWriterMessages(
+      project: null,
+      mode: 'expand_outline',
+      platformStyle: PlatformStyle.fanqieFast,
+      instruction: '',
+      draftText: '',
+      chapterOutline: '第1章 测试',
+      referenceChunks: const [],
+      targetWords: 2200,
+      includeWorldBible: false,
+      includeCharacters: false,
+    );
+    expect(sysMsgs.first['content']!.length, lessThan(900));
+    expect(sysMsgs.last['content'], contains('去文风呆板与排版底线'));
+    expect(sysMsgs.last['content'], contains('比喻同句只留最贴切的一个'));
   });
 }

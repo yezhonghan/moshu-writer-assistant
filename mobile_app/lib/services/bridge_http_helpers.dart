@@ -11,7 +11,7 @@ class BridgeHttp {
     await res.close();
   }
 
-  static Future<void> sendError(HttpResponse res, int statusCode, String detail) async {
+  static Future<void> sendError(HttpResponse res, int statusCode, Object? detail) async {
     await sendJson(res, {'detail': detail}, statusCode: statusCode);
   }
 

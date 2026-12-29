@@ -34,15 +34,22 @@ class LocalDbService {
       },
       onCreate: _onCreate,
       onOpen: (database) async {
-        for (final ddl in const [
-          "ALTER TABLE chapters ADD COLUMN story_day TEXT DEFAULT ''",
-          "ALTER TABLE chapters ADD COLUMN story_location TEXT DEFAULT ''",
-          "ALTER TABLE chapters ADD COLUMN content_hash TEXT DEFAULT ''",
-        ]) {
-          try {
-            await database.execute(ddl);
-          } catch (_) {}
-        }
+        await ensureColumns(database, 'projects', const [
+          ['locked_fields_json', "ALTER TABLE projects ADD COLUMN locked_fields_json TEXT DEFAULT '[]'"],
+          ['dirty_fields_json', "ALTER TABLE projects ADD COLUMN dirty_fields_json TEXT DEFAULT '{}'"],
+        ]);
+        await ensureColumns(database, 'chapters', const [
+          ['story_day', "ALTER TABLE chapters ADD COLUMN story_day TEXT DEFAULT ''"],
+          ['story_location', "ALTER TABLE chapters ADD COLUMN story_location TEXT DEFAULT ''"],
+          ['content_hash', "ALTER TABLE chapters ADD COLUMN content_hash TEXT DEFAULT ''"],
+          ['is_locked', 'ALTER TABLE chapters ADD COLUMN is_locked INTEGER DEFAULT 0'],
+          ['outline_locked', 'ALTER TABLE chapters ADD COLUMN outline_locked INTEGER DEFAULT 0'],
+          ['content_locked', 'ALTER TABLE chapters ADD COLUMN content_locked INTEGER DEFAULT 0'],
+          ['dirty_flag', 'ALTER TABLE chapters ADD COLUMN dirty_flag INTEGER DEFAULT 0'],
+          ['dirty_reason', "ALTER TABLE chapters ADD COLUMN dirty_reason TEXT DEFAULT ''"],
+          ['dirty_source', "ALTER TABLE chapters ADD COLUMN dirty_source TEXT DEFAULT ''"],
+          ['dirty_updated_at', "ALTER TABLE chapters ADD COLUMN dirty_updated_at TEXT DEFAULT ''"],
+        ]);
         await database.execute(
           'CREATE INDEX IF NOT EXISTS idx_chapters_proj_num ON chapters(project_id, chapter_num)',
         );
@@ -110,6 +117,18 @@ class LocalDbService {
     _discoveryEnsureFuture = null;
   }
 
+  static Future<void> ensureColumns(Database database, String table, List<List<String>> defs) async {
+    final cols = await database.rawQuery('PRAGMA table_info($table)');
+    final colNames = {for (final c in cols) (c['name'] ?? '').toString()};
+    for (final entry in defs) {
+      if (!colNames.contains(entry[0])) {
+        try {
+          await database.execute(entry[1]);
+        } catch (_) {}
+      }
+    }
+  }
+
   static Future<void> createSchema(Database database) => _onCreate(database, 1);
 
   static Future<void> _onCreate(Database database, int version) async {
@@ -132,6 +151,8 @@ class LocalDbService {
         volume_outlines TEXT DEFAULT '',
         style_fingerprint TEXT DEFAULT '',
         benchmark_report_id INTEGER DEFAULT 0,
+        locked_fields_json TEXT DEFAULT '[]',
+        dirty_fields_json TEXT DEFAULT '{}',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       )
@@ -162,6 +183,13 @@ class LocalDbService {
         story_location TEXT DEFAULT '',
         content_hash TEXT DEFAULT '',
         word_count INTEGER DEFAULT 0,
+        is_locked INTEGER DEFAULT 0,
+        outline_locked INTEGER DEFAULT 0,
+        content_locked INTEGER DEFAULT 0,
+        dirty_flag INTEGER DEFAULT 0,
+        dirty_reason TEXT DEFAULT '',
+        dirty_source TEXT DEFAULT '',
+        dirty_updated_at TEXT DEFAULT '',
         updated_at TEXT NOT NULL,
         FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
       )
@@ -1214,6 +1242,8 @@ class LocalDbService {
             volumeOutlines: (pMap['volume_outlines'] ?? '').toString(),
             styleFingerprint: (pMap['style_fingerprint'] ?? '').toString(),
             benchmarkReportId: (pMap['benchmark_report_id'] as num?)?.toInt() ?? 0,
+            lockedFieldsJson: (pMap['locked_fields_json'] ?? '[]').toString(),
+            dirtyFieldsJson: (pMap['dirty_fields_json'] ?? '{}').toString(),
             createdAt: (pMap['created_at'] ?? now).toString(),
             updatedAt: (pMap['updated_at'] ?? now).toString(),
           ),
@@ -1231,6 +1261,8 @@ class LocalDbService {
             volumeOutlines: (pMap['volume_outlines'] ?? existing.volumeOutlines).toString(),
             styleFingerprint: (pMap['style_fingerprint'] ?? existing.styleFingerprint).toString(),
             benchmarkReportId: (pMap['benchmark_report_id'] as num?)?.toInt() ?? existing.benchmarkReportId,
+            lockedFieldsJson: (pMap['locked_fields_json'] ?? existing.lockedFieldsJson).toString(),
+            dirtyFieldsJson: (pMap['dirty_fields_json'] ?? existing.dirtyFieldsJson).toString(),
             updatedAt: now,
           ),
         );
@@ -1259,6 +1291,13 @@ class LocalDbService {
               storyDay: (rc['story_day'] ?? '').toString(),
               storyLocation: (rc['story_location'] ?? '').toString(),
               contentHash: rawHash.isNotEmpty ? rawHash : Chapter.computeContentHash(contentStr),
+              isLocked: (rc['is_locked'] as num?)?.toInt() ?? 0,
+              outlineLocked: (rc['outline_locked'] as num?)?.toInt() ?? 0,
+              contentLocked: (rc['content_locked'] as num?)?.toInt() ?? 0,
+              dirtyFlag: (rc['dirty_flag'] as num?)?.toInt() ?? 0,
+              dirtyReason: (rc['dirty_reason'] ?? '').toString(),
+              dirtySource: (rc['dirty_source'] ?? '').toString(),
+              dirtyUpdatedAt: (rc['dirty_updated_at'] ?? '').toString(),
               updatedAt: now,
             ),
           );
@@ -1274,6 +1313,13 @@ class LocalDbService {
               storyDay: (rc['story_day'] ?? exCh.storyDay).toString(),
               storyLocation: (rc['story_location'] ?? exCh.storyLocation).toString(),
               contentHash: rawHash.isNotEmpty ? rawHash : Chapter.computeContentHash(contentStr),
+              isLocked: (rc['is_locked'] as num?)?.toInt() ?? exCh.isLocked,
+              outlineLocked: (rc['outline_locked'] as num?)?.toInt() ?? exCh.outlineLocked,
+              contentLocked: (rc['content_locked'] as num?)?.toInt() ?? exCh.contentLocked,
+              dirtyFlag: (rc['dirty_flag'] as num?)?.toInt() ?? exCh.dirtyFlag,
+              dirtyReason: (rc['dirty_reason'] ?? exCh.dirtyReason).toString(),
+              dirtySource: (rc['dirty_source'] ?? exCh.dirtySource).toString(),
+              dirtyUpdatedAt: (rc['dirty_updated_at'] ?? exCh.dirtyUpdatedAt).toString(),
               updatedAt: now,
             ),
           );
@@ -2100,5 +2146,247 @@ class LocalDbService {
       }
     }
     return count;
+  }
+
+  // ---------------- Asset Snapshots (zero-token, capped at 28) ----------------
+  Future<Map<String, dynamic>> saveAssetSnapshot({
+    required int projectId,
+    required String assetType,
+    required String content,
+    String title = '',
+    String reason = 'manual',
+    int maxPerItem = 28,
+  }) async {
+    if (content.trim().isEmpty) return const {};
+    final cleanType = assetType.trim();
+    final kind = 'asset_snapshot:$cleanType';
+    final label = title.trim().isNotEmpty ? title.trim() : (reason == 'pre_restore' ? '恢复前备份' : (reason == 'pre_ai' ? 'AI 覆盖前快照' : '手动快照'));
+    return saveAiHistory(
+      kind: kind,
+      content: content,
+      title: label,
+      projectId: projectId,
+      chapterId: 0,
+      meta: {'asset_type': cleanType, 'reason': reason, 'chars': content.length},
+      maxPerScope: maxPerItem,
+    );
+  }
+
+  static List<String> _snapshotKindAliases(String assetType) {
+    final clean = assetType.trim();
+    if (clean == 'world' || clean == 'world_bible') {
+      return const ['asset_snapshot:world', 'asset_snapshot:world_bible'];
+    }
+    if (clean == 'characters' || clean == 'character_matrix') {
+      return const ['asset_snapshot:characters', 'asset_snapshot:character_matrix'];
+    }
+    return ['asset_snapshot:$clean'];
+  }
+
+  Future<List<Map<String, dynamic>>> listAssetSnapshots({
+    required int projectId,
+    required String assetType,
+    int limit = 28,
+  }) async {
+    final database = await db;
+    await _ensureDiscoveryTablesOnce(database);
+    final kinds = _snapshotKindAliases(assetType);
+    final ph = List.filled(kinds.length, '?').join(',');
+    final rows = await database.query(
+      'ai_generation_history',
+      where: 'project_id = ? AND chapter_id = 0 AND kind IN ($ph)',
+      whereArgs: [projectId, ...kinds],
+      orderBy: 'created_at DESC, id DESC',
+      limit: limit.clamp(1, 200),
+    );
+    return rows.map((r) {
+      final m = Map<String, dynamic>.from(r);
+      try {
+        m['meta'] = jsonDecode((m['meta_json'] ?? '{}').toString());
+      } catch (_) {
+        m['meta'] = const <String, dynamic>{};
+      }
+      return m;
+    }).toList();
+  }
+
+  Future<String?> restoreAssetSnapshotWithBackup({
+    required int projectId,
+    required String assetType,
+    required int snapshotId,
+    required String currentContent,
+    int maxPerItem = 28,
+  }) async {
+    final database = await db;
+    await _ensureDiscoveryTablesOnce(database);
+    final rows = await database.query(
+      'ai_generation_history',
+      where: 'id = ? AND project_id = ?',
+      whereArgs: [snapshotId, projectId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    final targetContent = (rows.first['content'] ?? '').toString();
+    if (currentContent.trim().isNotEmpty && currentContent != targetContent) {
+      await saveAssetSnapshot(
+        projectId: projectId,
+        assetType: assetType,
+        content: currentContent,
+        title: '恢复前备份',
+        reason: 'pre_restore',
+        maxPerItem: maxPerItem,
+      );
+    }
+    return targetContent;
+  }
+
+  // ---------------- View Mode & Relation Graph Overrides ----------------
+  Future<String> getAssetViewMode(String assetType, {String fallback = 'structure'}) async {
+    final v = await getSettingValue('asset_view_mode_${assetType.trim()}');
+    if (v == 'structure' || v == 'doc' || v == 'edit') return v!;
+    return fallback;
+  }
+
+  Future<void> setAssetViewMode(String assetType, String mode) {
+    final clean = (mode == 'doc' || mode == 'edit') ? mode : 'structure';
+    return setSettingValue('asset_view_mode_${assetType.trim()}', clean);
+  }
+
+  Future<List<Map<String, dynamic>>> getRelationOverrides(int projectId) async {
+    final raw = await getSettingValue('project_rel_overrides_$projectId');
+    if (raw == null || raw.trim().isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        return decoded.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+      }
+    } catch (_) {}
+    return const [];
+  }
+
+  Future<void> saveRelationOverrides(int projectId, List<Map<String, dynamic>> overrides) {
+    return setSettingValue('project_rel_overrides_$projectId', jsonEncode(overrides));
+  }
+
+  // ---------------- Zero-Token Cross-Project Search ----------------
+  static String _buildSnippet(String text, String needle) {
+    final flat = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (flat.isEmpty) return '';
+    final lower = flat.toLowerCase();
+    final pos = lower.indexOf(needle.toLowerCase());
+    if (pos < 0) return flat.length > 72 ? '${flat.substring(0, 72)}…' : flat;
+    final start = (pos - 22).clamp(0, flat.length);
+    final end = (pos + needle.length + 38).clamp(0, flat.length);
+    final prefix = start > 0 ? '…' : '';
+    final suffix = end < flat.length ? '…' : '';
+    return '$prefix${flat.substring(start, end)}$suffix';
+  }
+
+  Future<List<Map<String, dynamic>>> searchAcrossProject({
+    required String query,
+    int? projectId,
+    int limit = 50,
+  }) async {
+    final needle = query.trim();
+    if (needle.isEmpty) return const [];
+    final database = await db;
+    await _ensureDiscoveryTablesOnce(database);
+    final likeArg = String.fromCharCode(37) + needle + String.fromCharCode(37);
+    final results = <Map<String, dynamic>>[];
+
+    final projRows = projectId != null
+        ? await database.query('projects', where: 'id = ?', whereArgs: [projectId])
+        : await database.query('projects', orderBy: 'updated_at DESC');
+    final pTitleById = <int, String>{};
+    for (final p in projRows) {
+      final pid = (p['id'] as num?)?.toInt() ?? 0;
+      final pTitle = (p['title'] ?? '').toString();
+      pTitleById[pid] = pTitle;
+      const fields = [
+        ('world_bible', '世界观', 0),
+        ('character_matrix', '人物卡', 1),
+        ('total_outline', '总纲', 2),
+        ('volume_outlines', '分卷细纲', 3),
+        ('style_fingerprint', '文风指纹', 4),
+      ];
+      for (final f in fields) {
+        final val = (p[f.$1] ?? '').toString();
+        if (val.toLowerCase().contains(needle.toLowerCase())) {
+          results.add({
+            'scope': 'asset',
+            'projectId': pid,
+            'projectTitle': pTitle,
+            'targetTab': f.$3,
+            'title': '${f.$2} · $pTitle',
+            'snippet': _buildSnippet(val, needle),
+          });
+        }
+      }
+    }
+
+    final chWhere = projectId != null
+        ? 'project_id = ? AND (title LIKE ? OR outline LIKE ? OR content LIKE ?)'
+        : '(title LIKE ? OR outline LIKE ? OR content LIKE ?)';
+    final chArgs = projectId != null ? [projectId, likeArg, likeArg, likeArg] : [likeArg, likeArg, likeArg];
+    final chRows = await database.query(
+      'chapters',
+      where: chWhere,
+      whereArgs: chArgs,
+      orderBy: 'updated_at DESC, chapter_num DESC',
+      limit: limit,
+    );
+    for (final c in chRows) {
+      final pid = (c['project_id'] as num?)?.toInt() ?? 0;
+      final cTitle = (c['title'] ?? '').toString();
+      final outline = (c['outline'] ?? '').toString();
+      final draft = (c['content'] ?? '').toString();
+      final src = draft.toLowerCase().contains(needle.toLowerCase())
+          ? draft
+          : (outline.toLowerCase().contains(needle.toLowerCase()) ? outline : cTitle);
+      results.add({
+        'scope': 'chapter',
+        'projectId': pid,
+        'projectTitle': pTitleById[pid] ?? '',
+        'chapterId': (c['id'] as num?)?.toInt() ?? 0,
+        'chapterNum': (c['chapter_num'] as num?)?.toInt() ?? 0,
+        'title': '第${c['chapter_num']}章 $cTitle',
+        'snippet': _buildSnippet(src, needle),
+      });
+    }
+
+    final snapWhere = projectId != null
+        ? 'project_id = ? AND (title LIKE ? OR content LIKE ?)'
+        : '(title LIKE ? OR content LIKE ?)';
+    final snapArgs = projectId != null ? [projectId, likeArg, likeArg] : [likeArg, likeArg];
+    final snapRows = await database.query(
+      'ai_generation_history',
+      where: snapWhere,
+      whereArgs: snapArgs,
+      orderBy: 'created_at DESC, id DESC',
+      limit: limit,
+    );
+    for (final s in snapRows) {
+      final kind = (s['kind'] ?? '').toString();
+      if (!kind.startsWith('asset_snapshot:')) continue;
+      final pid = (s['project_id'] as num?)?.toInt() ?? 0;
+      final at = kind.replaceFirst('asset_snapshot:', '');
+      final tab = switch (at) {
+        'world' || 'world_bible' => 0,
+        'characters' || 'character_matrix' => 1,
+        'total_outline' => 2,
+        'volume_outlines' => 3,
+        _ => 4,
+      };
+      results.add({
+        'scope': 'snapshot',
+        'projectId': pid,
+        'projectTitle': (s['project_title'] ?? pTitleById[pid] ?? '').toString(),
+        'targetTab': tab,
+        'snapshotId': (s['id'] as num?)?.toInt() ?? 0,
+        'title': '快照 · ${(s['title'] ?? '').toString()} (${(s['created_at'] ?? '').toString()})',
+        'snippet': _buildSnippet((s['content'] ?? '').toString(), needle),
+      });
+    }
+    return results.take(limit).toList();
   }
 }

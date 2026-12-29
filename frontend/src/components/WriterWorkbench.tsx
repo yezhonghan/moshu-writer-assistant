@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   AlignLeft,
+  Bookmark,
   Bot,
   Check,
   CheckCircle2,
@@ -31,13 +32,15 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { aiHistoryApi, api, proApi, sceneApi, streamSSE, v4Api } from '../api';
+import { aiHistoryApi, api, chapterToolsApi, proApi, sceneApi, streamSSE, v4Api } from '../api';
 import { DialogueTheaterModal } from './DialogueTheaterModal';
 import { DirectorBeatPlannerPanel } from './DirectorBeatPlannerPanel';
+import { ChapterElementsPanel } from './ChapterElementsPanel';
 import { DirectorReportModal } from './DirectorReportModal';
 import { NovelIdeEditor } from './NovelIdeEditor';
 import { ResizableThreeColumns } from './ResizableColumns';
 import { AiHistoryBar } from './ui/AiHistoryBar';
+import { HistoryDiffModal } from './ui/HistoryDiffModal';
 import { ModalShell } from './ui/ModalShell';
 import { buildOutlineVolumeGroups, findStageForChapter, flattenStages } from '../utils/outlineStages';
 import { computeCharDiff, formatWebnovelProse } from '../utils/diff';
@@ -46,6 +49,7 @@ import type {
   AiGenerationHistoryItem,
   BeatVariant,
   Chapter,
+  ChapterElementsResponse,
   ChapterScene,
   ChapterVersion,
   AuditRepairResponse,
@@ -57,6 +61,7 @@ import type {
   LorebookEntity,
   NovelProject,
   PlatformStyle,
+  ProjectSearchHit,
   RagBook,
   RagChunk,
   SceneStateLedger,
@@ -88,6 +93,8 @@ export function WriterWorkbench({
   const [chapters, setChapters] = useState<Chapter[]>([]);
   const [chapterTitle, setChapterTitle] = useState('');
   const [chapterOutline, setChapterOutline] = useState('');
+  const [loadingProject, setLoadingProject] = useState(false);
+  const hydratedChapterIdRef = useRef<number | null>(null);
   const [draftText, setDraftText] = useState('');
   const [storyDay, setStoryDay] = useState('');
   const [storyLocation, setStoryLocation] = useState('');
@@ -196,6 +203,200 @@ export function WriterWorkbench({
 
   // Atomic Scenes & Slash Beat
   const [showScenes, setShowScenes] = useState(false);
+
+  // Zero-token 本章要素面板
+  const [showElementsPanel, setShowElementsPanel] = useState(false);
+  const [chapterElements, setChapterElements] = useState<ChapterElementsResponse | null>(null);
+  const [elementsLoading, setElementsLoading] = useState(false);
+
+  // Unified History & Diff Modal (正文 / 细纲)
+  const [historyModalKind, setHistoryModalKind] = useState<'content' | 'outline' | null>(null);
+  const [historyModalItems, setHistoryModalItems] = useState<AiGenerationHistoryItem[]>([]);
+  const [historyModalLoading, setHistoryModalLoading] = useState(false);
+  const [historyModalSaving, setHistoryModalSaving] = useState(false);
+  const [historyModalRestoring, setHistoryModalRestoring] = useState(false);
+
+  // In-view search & Cross-project SQLite keyword search (zero-token)
+  const [quickSearchOpen, setQuickSearchOpen] = useState(false);
+  const [quickSearchTab, setQuickSearchTab] = useState<'chapter' | 'project'>('chapter');
+  const [quickSearchQuery, setQuickSearchQuery] = useState('');
+  const [quickSearchMatchIdx, setQuickSearchMatchIdx] = useState(0);
+  const [projectSearchHits, setProjectSearchHits] = useState<ProjectSearchHit[]>([]);
+  const [projectSearchLoading, setProjectSearchLoading] = useState(false);
+
+  const chapterSearchMatches = useMemo(() => {
+    const q = quickSearchQuery.trim();
+    if (!q) return [] as Array<{ field: 'content' | 'outline'; start: number; end: number; snippet: string }>;
+    const lowerQ = q.toLowerCase();
+    const out: Array<{ field: 'content' | 'outline'; start: number; end: number; snippet: string }> = [];
+    const scan = (field: 'content' | 'outline', text: string) => {
+      if (!text) return;
+      const lowerText = text.toLowerCase();
+      let pos = 0;
+      while (out.length < 300) {
+        const idx = lowerText.indexOf(lowerQ, pos);
+        if (idx === -1) break;
+        const s0 = Math.max(0, idx - 14);
+        const e0 = Math.min(text.length, idx + q.length + 14);
+        out.push({ field, start: idx, end: idx + q.length, snippet: text.slice(s0, e0).replace(/\s+/g, ' ') });
+        pos = idx + Math.max(1, q.length);
+      }
+    };
+    scan('content', draftText);
+    scan('outline', chapterOutline);
+    return out;
+  }, [quickSearchQuery, draftText, chapterOutline]);
+
+  const jumpToSearchMatch = (idx: number, matchesOverride?: Array<{ field: 'content' | 'outline'; start: number; end: number; snippet: string }>) => {
+    const list = matchesOverride ?? chapterSearchMatches;
+    if (list.length === 0) return;
+    const norm = ((idx % list.length) + list.length) % list.length;
+    setQuickSearchMatchIdx(norm);
+    const m = list[norm];
+    if (m.field === 'content' && editorRef.current) {
+      const el = editorRef.current;
+      el.focus();
+      el.setSelectionRange(m.start, m.end);
+      const before = draftText.slice(0, m.start);
+      const lineNum = before.split('\n').length;
+      el.scrollTop = Math.max(0, (lineNum - 4) * 26);
+    } else if (m.field === 'outline') {
+      showToast(`命中细纲 (${norm + 1}/${list.length})：${m.snippet}`);
+    }
+  };
+
+  const jumpToTermInEditor = (term: string) => {
+    const q = term.trim();
+    if (!q) return;
+    setQuickSearchOpen(true);
+    setQuickSearchTab('chapter');
+    setQuickSearchQuery(q);
+    const lowerQ = q.toLowerCase();
+    const contentIdx = draftText.toLowerCase().indexOf(lowerQ);
+    if (contentIdx >= 0 && editorRef.current) {
+      setQuickSearchMatchIdx(0);
+      const el = editorRef.current;
+      el.focus();
+      el.setSelectionRange(contentIdx, contentIdx + q.length);
+      const lineNum = draftText.slice(0, contentIdx).split('\n').length;
+      el.scrollTop = Math.max(0, (lineNum - 4) * 26);
+    } else {
+      const outlineIdx = chapterOutline.toLowerCase().indexOf(lowerQ);
+      if (outlineIdx >= 0) {
+        showToast(`细纲中包含「${q}」，正文暂未出现`);
+      } else {
+        showToast(`当前章节未定位到「${q}」`);
+      }
+    }
+  };
+
+  const loadChapterElements = async () => {
+    if (!project?.id || !activeChapterId) return;
+    setElementsLoading(true);
+    try {
+      const res = await chapterToolsApi.getChapterElements(project.id, activeChapterId);
+      setChapterElements(res);
+    } catch {
+      showToast('读取本章要素失败');
+    } finally {
+      setElementsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!showElementsPanel || !project?.id || !activeChapterId) return;
+    void loadChapterElements();
+  }, [showElementsPanel, project?.id, activeChapterId]);
+
+  const runProjectSearch = async () => {
+    if (!project?.id) return;
+    const q = quickSearchQuery.trim();
+    if (!q) {
+      setProjectSearchHits([]);
+      return;
+    }
+    setProjectSearchLoading(true);
+    try {
+      const res = await chapterToolsApi.searchProject(project.id, q, 40);
+      setProjectSearchHits(res.items || []);
+    } catch {
+      showToast('跨项目检索失败');
+    } finally {
+      setProjectSearchLoading(false);
+    }
+  };
+
+  const openHistoryDiff = async (kind: 'content' | 'outline') => {
+    if (!project?.id || !activeChapterId) return;
+    setHistoryModalKind(kind);
+    setHistoryModalLoading(true);
+    try {
+      const histKind = kind === 'content' ? 'chapter_snapshot:content' : 'chapter_outline_snapshot';
+      const res = await aiHistoryApi.list({ kind: histKind, project_id: project.id, chapter_id: activeChapterId, limit: 30 });
+      setHistoryModalItems(res.items || []);
+    } catch {
+      setHistoryModalItems([]);
+      showToast('加载快照历史失败');
+    } finally {
+      setHistoryModalLoading(false);
+    }
+  };
+
+  const handleSaveManualSnapshot = async () => {
+    if (!project?.id || !activeChapterId || !historyModalKind) return;
+    setHistoryModalSaving(true);
+    try {
+      const histKind = historyModalKind === 'content' ? 'chapter_snapshot:content' : 'chapter_outline_snapshot';
+      const text = historyModalKind === 'content' ? draftText : chapterOutline;
+      const chNum = activeChapterObj?.chapter_num ?? 0;
+      await aiHistoryApi.saveSnapshot(project.id, {
+        kind: histKind,
+        content: text,
+        chapter_id: activeChapterId,
+        title: historyModalKind === 'content' ? `第${chNum}章 正文快照` : `第${chNum}章 细纲快照`,
+        trigger: '手存',
+      });
+      await openHistoryDiff(historyModalKind);
+      showToast('已保存当前版本快照');
+    } catch {
+      showToast('保存快照失败');
+    } finally {
+      setHistoryModalSaving(false);
+    }
+  };
+
+  const handleRestoreSnapshotItem = async (item: AiGenerationHistoryItem) => {
+    if (!historyModalKind) return;
+    setHistoryModalRestoring(true);
+    try {
+      const res = await aiHistoryApi.restore(item.id);
+      const nextText = res.content || '';
+      if (historyModalKind === 'content') {
+        setDraftText(nextText);
+        setSavedSnapshot((prev) => ({ ...prev, content: nextText }));
+      } else {
+        setChapterOutline(nextText);
+        setSavedSnapshot((prev) => ({ ...prev, outline: nextText }));
+      }
+      await openHistoryDiff(historyModalKind);
+      showToast('已恢复所选版本（原版本已自动备份）');
+    } catch (err) {
+      showToast(err instanceof Error && err.message ? err.message : '恢复快照失败');
+    } finally {
+      setHistoryModalRestoring(false);
+    }
+  };
+
+  const handleDeleteSnapshotItem = async (item: AiGenerationHistoryItem) => {
+    if (!historyModalKind) return;
+    try {
+      await aiHistoryApi.remove(item.id);
+      setHistoryModalItems((prev) => prev.filter((x) => x.id !== item.id));
+      showToast('已删除该条快照');
+    } catch {
+      showToast('删除快照失败');
+    }
+  };
   const [scenes, setScenes] = useState<ChapterScene[]>([]);
   const [splittingScenes, setSplittingScenes] = useState(false);
   const [generatingSceneId, setGeneratingSceneId] = useState<number | null>(null);
@@ -347,22 +548,37 @@ export function WriterWorkbench({
       setChapters([]);
       setProjectEntities([]);
       setSelfResults([]);
+      hydratedChapterIdRef.current = null;
+      setLoadingProject(false);
       return;
     }
-    api.listEntities(activeProjectId).then(setProjectEntities).catch(() => setProjectEntities([]));
+    let cancelled = false;
+    setLoadingProject(true);
+    hydratedChapterIdRef.current = null;
+    api.listEntities(activeProjectId).then((ents) => {
+      if (!cancelled) setProjectEntities(ents);
+    }).catch(() => {
+      if (!cancelled) setProjectEntities([]);
+    });
     api.getProject(activeProjectId).then((detail) => {
+      if (cancelled) return;
       setProject(detail);
       const chs = detail.chapters || [];
       setChapters(chs);
       const targetCh = chs.find((c) => c.id === activeChapterId) || chs[0] || null;
       if (targetCh) {
         onSelectChapter(targetCh.id);
-        setChapterTitle(targetCh.title);
-        setChapterOutline(targetCh.outline);
-        setDraftText(targetCh.content);
+        setChapterTitle(targetCh.title || '');
+        setChapterOutline(targetCh.outline || '');
+        setDraftText(targetCh.content || '');
         setStoryDay(targetCh.story_day || '');
         setStoryLocation(targetCh.story_location || '');
-        setSavedSnapshot({ title: targetCh.title, outline: targetCh.outline, content: targetCh.content });
+        setSavedSnapshot({
+          title: targetCh.title || '',
+          outline: targetCh.outline || '',
+          content: targetCh.content || '',
+        });
+        hydratedChapterIdRef.current = targetCh.id;
         try {
           const cached = localStorage.getItem(`moshu_draft_${targetCh.id}`);
           setRecoverableDraft(cached && cached.trim() && cached !== targetCh.content ? cached : null);
@@ -378,9 +594,39 @@ export function WriterWorkbench({
         setStoryLocation('');
         setSavedSnapshot({ title: '', outline: '', content: '' });
         setRecoverableDraft(null);
+        hydratedChapterIdRef.current = null;
       }
+    }).catch(() => {}).finally(() => {
+      if (!cancelled) setLoadingProject(false);
     });
+    return () => {
+      cancelled = true;
+    };
   }, [activeProjectId]);
+
+  // Sync editor state whenever activeChapterId changes externally while project is already loaded
+  useEffect(() => {
+    if (loadingProject || !activeChapterId || hydratedChapterIdRef.current === activeChapterId) return;
+    const targetCh = chapters.find((c) => c.id === activeChapterId);
+    if (!targetCh) return;
+    setChapterTitle(targetCh.title || '');
+    setChapterOutline(targetCh.outline || '');
+    setDraftText(targetCh.content || '');
+    setStoryDay(targetCh.story_day || '');
+    setStoryLocation(targetCh.story_location || '');
+    setSavedSnapshot({
+      title: targetCh.title || '',
+      outline: targetCh.outline || '',
+      content: targetCh.content || '',
+    });
+    hydratedChapterIdRef.current = targetCh.id;
+    try {
+      const cached = localStorage.getItem(`moshu_draft_${targetCh.id}`);
+      setRecoverableDraft(cached && cached.trim() && cached !== targetCh.content ? cached : null);
+    } catch {
+      setRecoverableDraft(null);
+    }
+  }, [activeChapterId, chapters, loadingProject]);
 
   // Listen for Zen Mode toggle from Command Palette / Alt+Z and Escape key
   useEffect(() => {
@@ -449,6 +695,7 @@ export function WriterWorkbench({
       setStoryDay(found.story_day || '');
       setStoryLocation(found.story_location || '');
       setSavedSnapshot({ title: found.title, outline: found.outline, content: found.content });
+      hydratedChapterIdRef.current = found.id;
       try {
         const cached = localStorage.getItem(`moshu_draft_${chId}`);
         setRecoverableDraft(cached && cached.trim() && cached !== found.content ? cached : null);
@@ -1112,8 +1359,8 @@ export function WriterWorkbench({
   };
 
   const activeChapterObj = useMemo(
-    () => (project?.chapters || []).find((c) => c.id === activeChapterId) || null,
-    [project?.chapters, activeChapterId]
+    () => chapters.find((c) => c.id === activeChapterId) || (project?.chapters || []).find((c) => c.id === activeChapterId) || null,
+    [chapters, project?.chapters, activeChapterId]
   );
   const outlineStages = useMemo(
     () => flattenStages(buildOutlineVolumeGroups(project?.volume_outlines || '', project?.chapters || [])),
@@ -1128,7 +1375,7 @@ export function WriterWorkbench({
     const idx = outlineStages.findIndex((st) => st.id === currentOutlineStage.id);
     return idx >= 0 && idx + 1 < outlineStages.length ? outlineStages[idx + 1] : null;
   }, [outlineStages, currentOutlineStage]);
-  const isOutlineMissing = Boolean(activeChapterObj && !chapterOutline.trim());
+  const isOutlineMissing = Boolean(!loadingProject && activeChapterObj && !chapterOutline.trim() && !(activeChapterObj.outline || '').trim());
   const isStageCompletePrompt = Boolean(
     currentOutlineStage &&
       nextOutlineStage &&
@@ -1461,7 +1708,7 @@ export function WriterWorkbench({
 
   // Silent debounced auto-save (4s after typing stops)
   useEffect(() => {
-    if (!autoSaveEnabled || !isDirty || generating || saving || !project || !activeChapterId) return;
+    if (!autoSaveEnabled || !isDirty || loadingProject || hydratedChapterIdRef.current !== activeChapterId || generating || saving || !project || !activeChapterId) return;
     const timer = setTimeout(() => {
       saveChapterInternal()
         .then(() => {
@@ -2190,6 +2437,36 @@ export function WriterWorkbench({
               <span>闭环审计</span>
             </button>
 
+            <button
+              type="button"
+              onClick={() => {
+                setQuickSearchOpen((v) => !v);
+              }}
+              data-tip="检索（0 Token）：支持本章正文/细纲跳转与跨项目 SQLite 检索"
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-xs transition cursor-pointer ${
+                quickSearchOpen
+                  ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                  : 'border-slate-800 bg-slate-950 text-slate-300 hover:border-slate-700 hover:text-slate-100'
+              }`}
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">检索</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowElementsPanel((v) => !v)}
+              data-tip="本章要素（0 Token）：人物/地点/物品/事件匹配、冲突预警与衔接条"
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-xs transition cursor-pointer ${
+                showElementsPanel
+                  ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                  : 'border-slate-800 bg-slate-950 text-slate-300 hover:border-slate-700 hover:text-slate-100'
+              }`}
+            >
+              <Bookmark className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">要素</span>
+            </button>
+
             <div className="relative">
               <button
                 type="button"
@@ -2237,10 +2514,10 @@ export function WriterWorkbench({
                     type="button"
                     onClick={() => {
                       setDraftText((prev) => formatWebnovelProse(prev));
-                      showToast('已完成网文标准排版（段首缩进 + 空行清理）');
+                      showToast('已完成网文标准排版（段首缩进 + 空行/空格/符号/断行清理）');
                       setMoreToolsOpen(false);
                     }}
-                    data-tip={"一键网文标准排版\n统一清洗多余空行并整理段落结构，支持 Ctrl+Z 撤销。"}
+                    data-tip={"一键网文标准排版\n统一清洗多余空行、句中误插空格、装饰符号与半句误断行，并整理段落缩进，支持 Ctrl+Z 撤销。"}
                     className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800 cursor-pointer"
                   >
                     <AlignLeft className="w-3.5 h-3.5 text-slate-400" />
@@ -2294,6 +2571,34 @@ export function WriterWorkbench({
                       <History className="w-3.5 h-3.5 text-slate-400" />
                       历史版本快照
                     </button>
+                  )}
+                  {project && activeChapterId && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMoreToolsOpen(false);
+                          void openHistoryDiff('content');
+                        }}
+                        data-tip="打开正文快照对比弹窗（统一/并排 Diff、手动存快照、一键恢复并自动备份）"
+                        className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800 cursor-pointer"
+                      >
+                        <History className="w-3.5 h-3.5 text-amber-400" />
+                        正文历史对比
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMoreToolsOpen(false);
+                          void openHistoryDiff('outline');
+                        }}
+                        data-tip="打开细纲快照对比弹窗（统一/并排 Diff、手动存快照、一键恢复并自动备份）"
+                        className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800 cursor-pointer"
+                      >
+                        <History className="w-3.5 h-3.5 text-sky-400" />
+                        细纲历史对比
+                      </button>
+                    </>
                   )}
                   {directorReportHistory.length > 0 && (
                     <button
@@ -2568,6 +2873,121 @@ export function WriterWorkbench({
           </div>
         )}
 
+        {quickSearchOpen && (
+          <div className="border-b border-slate-800 bg-slate-900/90 px-3 py-2 space-y-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-lg border border-slate-700 overflow-hidden text-[11px] shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setQuickSearchTab('chapter')}
+                  className={`px-2 py-1 cursor-pointer transition ${
+                    quickSearchTab === 'chapter' ? 'bg-slate-700 text-slate-100' : 'bg-slate-950 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  本章定位
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQuickSearchTab('project')}
+                  className={`px-2 py-1 cursor-pointer transition ${
+                    quickSearchTab === 'project' ? 'bg-slate-700 text-slate-100' : 'bg-slate-950 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  跨项目检索
+                </button>
+              </div>
+              <div className="relative flex-1 min-w-[180px]">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={quickSearchQuery}
+                  onChange={(e) => {
+                    setQuickSearchQuery(e.target.value);
+                    setQuickSearchMatchIdx(0);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      if (quickSearchTab === 'project') {
+                        void runProjectSearch();
+                      } else {
+                        jumpToSearchMatch(e.shiftKey ? quickSearchMatchIdx - 1 : quickSearchMatchIdx + 1);
+                      }
+                    } else if (e.key === 'Escape') {
+                      setQuickSearchOpen(false);
+                    }
+                  }}
+                  placeholder={quickSearchTab === 'chapter' ? '在本章正文/细纲中查找关键词...' : '跨章节、设定资产与快照检索（0 Token）...'}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 pl-8 pr-2.5 py-1 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-amber-500/60"
+                />
+              </div>
+              {quickSearchTab === 'chapter' ? (
+                <div className="flex items-center gap-1 text-[11px] text-slate-400 shrink-0">
+                  <span className="tabular-nums min-w-[42px] text-center">
+                    {chapterSearchMatches.length > 0 ? `${Math.min(quickSearchMatchIdx + 1, chapterSearchMatches.length)}/${chapterSearchMatches.length}` : '0/0'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={chapterSearchMatches.length === 0}
+                    onClick={() => jumpToSearchMatch(quickSearchMatchIdx - 1)}
+                    className="p-1 rounded border border-slate-700 hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={chapterSearchMatches.length === 0}
+                    onClick={() => jumpToSearchMatch(quickSearchMatchIdx + 1)}
+                    className="p-1 rounded border border-slate-700 hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronRight className="w-3 h-3" />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={projectSearchLoading}
+                  onClick={() => void runProjectSearch()}
+                  className="px-2.5 py-1 rounded-lg bg-amber-500/20 border border-amber-500/40 text-amber-200 text-[11px] hover:bg-amber-500/30 disabled:opacity-50 cursor-pointer shrink-0"
+                >
+                  {projectSearchLoading ? '检索中...' : '检索'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setQuickSearchOpen(false)}
+                className="p-1 rounded text-slate-500 hover:text-slate-200 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            {quickSearchTab === 'project' && projectSearchHits.length > 0 && (
+              <div className="max-h-40 overflow-y-auto space-y-1 pt-1 border-t border-slate-800/80">
+                {projectSearchHits.map((hit, idx) => (
+                  <button
+                    key={`${hit.source_type}-${hit.id}-${idx}`}
+                    type="button"
+                    onClick={() => {
+                      if (hit.chapter_id && hit.chapter_id !== activeChapterId) {
+                        handleSelectChapterId(hit.chapter_id);
+                      }
+                      setQuickSearchTab('chapter');
+                    }}
+                    className="w-full text-left px-2 py-1 rounded border border-slate-800 bg-slate-950/70 hover:border-amber-500/40 transition cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between text-[10px] text-slate-400">
+                      <span className="truncate font-medium text-amber-300">{hit.title}</span>
+                      <span className="shrink-0 ml-2">{hit.source_type}</span>
+                    </div>
+                    <div className="text-[11px] text-slate-300 truncate">{hit.snippet}</div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="flex flex-1 min-h-0 overflow-hidden">
+          <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
         {/* V4.0 Novel IDE Editor (60-step Undo/Redo, Inline Highlights, Entity Inspector, Find/Replace, Ghost Text, Style Pin) */}
         <NovelIdeEditor
           editorRef={editorRef}
@@ -2602,6 +3022,19 @@ export function WriterWorkbench({
           }}
           onShowToast={showToast}
         />
+          </div>
+          {showElementsPanel && (
+            <div className="w-72 shrink-0 min-h-0 overflow-hidden">
+              <ChapterElementsPanel
+                data={chapterElements}
+                loading={elementsLoading}
+                onRefresh={() => void loadChapterElements()}
+                onJumpToTerm={jumpToTermInEditor}
+                onClose={() => setShowElementsPanel(false)}
+              />
+            </div>
+          )}
+        </div>
 
         {/* Calm Bottom Writing Status Bar */}
         <div className="h-8 border-t border-slate-800/80 bg-slate-900/60 px-4 flex items-center justify-between text-[11px] text-slate-500 shrink-0 select-none">
@@ -3244,9 +3677,9 @@ export function WriterWorkbench({
                   toggle: () => setIncludeWorldBible((v) => !v),
                 },
                 {
-                  label: '人物卡口癖',
+                  label: '人物卡语气定位',
                   checked: includeCharacters,
-                  tip: '人物卡与声纹口癖\n注入核心人物设定、称呼规则与标志性口癖，防止群像对话千人一面或人物 OOC。',
+                  tip: '人物卡与语气定位\n注入核心人物设定、称呼规则与说话语气/句式定位，防止群像对话千人一面或人物 OOC。',
                   toggle: () => setIncludeCharacters((v) => !v),
                 },
                 {
@@ -3618,6 +4051,22 @@ export function WriterWorkbench({
           </div>
         </ModalShell>
       )}
+
+      {/* Unified Snapshot & Diff Modal (正文 / 细纲) */}
+      <HistoryDiffModal
+        open={historyModalKind !== null}
+        onClose={() => setHistoryModalKind(null)}
+        title={historyModalKind === 'outline' ? '细纲历史快照对比' : '正文历史快照对比'}
+        subtitle={activeChapterObj ? `第 ${activeChapterObj.chapter_num} 章 · ${chapterTitle || activeChapterObj.title}` : undefined}
+        currentText={historyModalKind === 'outline' ? chapterOutline : draftText}
+        items={historyModalItems}
+        loading={historyModalLoading}
+        saving={historyModalSaving}
+        restoring={historyModalRestoring}
+        onSaveSnapshot={() => void handleSaveManualSnapshot()}
+        onRestore={(item) => void handleRestoreSnapshotItem(item)}
+        onDelete={(item) => void handleDeleteSnapshotItem(item)}
+      />
 
       {/* Version History Modal */}
       {versions && (

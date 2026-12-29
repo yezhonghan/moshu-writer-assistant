@@ -998,6 +998,8 @@ class ObjectStorageService {
             volumeOutlines: (pMap['volume_outlines'] ?? '').toString(),
             styleFingerprint: (pMap['style_fingerprint'] ?? '').toString(),
             benchmarkReportId: (pMap['benchmark_report_id'] as num?)?.toInt() ?? 0,
+            lockedFieldsJson: (pMap['locked_fields_json'] ?? '[]').toString(),
+            dirtyFieldsJson: (pMap['dirty_fields_json'] ?? '{}').toString(),
             createdAt: (pMap['created_at'] ?? now).toString(),
             updatedAt: inProjUpd,
           ),
@@ -1017,6 +1019,8 @@ class ObjectStorageService {
               volumeOutlines: (pMap['volume_outlines'] ?? existing.volumeOutlines).toString(),
               styleFingerprint: (pMap['style_fingerprint'] ?? existing.styleFingerprint).toString(),
               benchmarkReportId: (pMap['benchmark_report_id'] as num?)?.toInt() ?? existing.benchmarkReportId,
+              lockedFieldsJson: (pMap['locked_fields_json'] ?? existing.lockedFieldsJson).toString(),
+              dirtyFieldsJson: (pMap['dirty_fields_json'] ?? existing.dirtyFieldsJson).toString(),
               updatedAt: inProjUpd,
             ),
           );
@@ -1083,6 +1087,13 @@ class ObjectStorageService {
               storyDay: inDay,
               storyLocation: inLoc,
               contentHash: inHash,
+              isLocked: (rc['is_locked'] as num?)?.toInt() ?? 0,
+              outlineLocked: (rc['outline_locked'] as num?)?.toInt() ?? 0,
+              contentLocked: (rc['content_locked'] as num?)?.toInt() ?? 0,
+              dirtyFlag: (rc['dirty_flag'] as num?)?.toInt() ?? 0,
+              dirtyReason: (rc['dirty_reason'] ?? '').toString(),
+              dirtySource: (rc['dirty_source'] ?? '').toString(),
+              dirtyUpdatedAt: (rc['dirty_updated_at'] ?? '').toString(),
               updatedAt: inUpd,
             ),
           );
@@ -1095,7 +1106,11 @@ class ObjectStorageService {
               exCh.outline == inOutline &&
               exCh.summary == inSummary &&
               exCh.storyDay == inDay &&
-              exCh.storyLocation == inLoc;
+              exCh.storyLocation == inLoc &&
+              exCh.isLocked == ((rc['is_locked'] as num?)?.toInt() ?? exCh.isLocked) &&
+              exCh.outlineLocked == ((rc['outline_locked'] as num?)?.toInt() ?? exCh.outlineLocked) &&
+              exCh.contentLocked == ((rc['content_locked'] as num?)?.toInt() ?? exCh.contentLocked) &&
+              exCh.dirtyFlag == ((rc['dirty_flag'] as num?)?.toInt() ?? exCh.dirtyFlag);
           if (localHash == inHash && sameMeta) {
             skippedChapters++;
           } else if (exCh.content.trim().isNotEmpty && inContent.trim().isNotEmpty && localHash != inHash) {
@@ -1113,6 +1128,13 @@ class ObjectStorageService {
                   storyDay: inDay,
                   storyLocation: inLoc,
                   contentHash: inHash,
+                  isLocked: (rc['is_locked'] as num?)?.toInt() ?? exCh.isLocked,
+                  outlineLocked: (rc['outline_locked'] as num?)?.toInt() ?? exCh.outlineLocked,
+                  contentLocked: (rc['content_locked'] as num?)?.toInt() ?? exCh.contentLocked,
+                  dirtyFlag: (rc['dirty_flag'] as num?)?.toInt() ?? exCh.dirtyFlag,
+                  dirtyReason: (rc['dirty_reason'] ?? exCh.dirtyReason).toString(),
+                  dirtySource: (rc['dirty_source'] ?? exCh.dirtySource).toString(),
+                  dirtyUpdatedAt: (rc['dirty_updated_at'] ?? exCh.dirtyUpdatedAt).toString(),
                   updatedAt: inUpd,
                 ),
               );
@@ -1135,6 +1157,13 @@ class ObjectStorageService {
                 storyDay: inDay.isNotEmpty ? inDay : exCh.storyDay,
                 storyLocation: inLoc.isNotEmpty ? inLoc : exCh.storyLocation,
                 contentHash: inContent.isNotEmpty ? inHash : localHash,
+                isLocked: (rc['is_locked'] as num?)?.toInt() ?? exCh.isLocked,
+                outlineLocked: (rc['outline_locked'] as num?)?.toInt() ?? exCh.outlineLocked,
+                contentLocked: (rc['content_locked'] as num?)?.toInt() ?? exCh.contentLocked,
+                dirtyFlag: (rc['dirty_flag'] as num?)?.toInt() ?? exCh.dirtyFlag,
+                dirtyReason: (rc['dirty_reason'] ?? exCh.dirtyReason).toString(),
+                dirtySource: (rc['dirty_source'] ?? exCh.dirtySource).toString(),
+                dirtyUpdatedAt: (rc['dirty_updated_at'] ?? exCh.dirtyUpdatedAt).toString(),
                 updatedAt: inUpd,
               ),
             );

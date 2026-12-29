@@ -71,6 +71,7 @@ class _MainWorkspacePageState extends State<MainWorkspacePage> with WidgetsBindi
   int _navIndex = 0; // Default Home: 项目库 (0) -> 写作台 (1) -> 拆书库 (2) -> 设置 (3)
   int _discoveryInitialTab = 4; // Default to 榜单 for high-frequency rank scanning
   int? _activeProjectId;
+  int? _targetChapterNum;
   bool _zenMode = false;
   bool _inProjectDetail = false;
 
@@ -125,6 +126,13 @@ class _MainWorkspacePageState extends State<MainWorkspacePage> with WidgetsBindi
               onDetailOpenChanged: (open) => setState(() => _inProjectDetail = open),
               onJumpToWriter: (pid) => setState(() {
                 _activeProjectId = pid;
+                _targetChapterNum = null;
+                _inProjectDetail = false;
+                _navIndex = 1;
+              }),
+              onJumpToWriterChapter: (pid, chNum) => setState(() {
+                _activeProjectId = pid;
+                _targetChapterNum = chNum;
                 _inProjectDetail = false;
                 _navIndex = 1;
               }),
@@ -136,6 +144,7 @@ class _MainWorkspacePageState extends State<MainWorkspacePage> with WidgetsBindi
             ),
           1 => WriterWorkbenchScreen(
               activeProjectId: _activeProjectId,
+              targetChapterNum: _targetChapterNum,
               onSelectProject: (id) => setState(() => _activeProjectId = id),
               onZenModeChanged: (z) => setState(() => _zenMode = z),
             ),

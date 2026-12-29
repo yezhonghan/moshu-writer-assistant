@@ -6,20 +6,24 @@ import '../../services/local_db_service.dart';
 import '../../services/object_storage_service.dart';
 import '../../services/remote_db_service.dart';
 import '../../services/storage_export_service.dart';
+import '../../services/asset_structure_parser.dart';
 import '../../services/webnovel_engine.dart';
 import '../theme/app_theme.dart';
 import '../widgets/adaptive_shell.dart';
 import '../widgets/discovery_detail_views.dart';
+import '../widgets/asset_structure_views.dart';
 import '../widgets/editorial_ui_kit.dart';
 
 class WriterWorkbenchScreen extends StatefulWidget {
   final int? activeProjectId;
+  final int? targetChapterNum;
   final ValueChanged<int?> onSelectProject;
   final ValueChanged<bool> onZenModeChanged;
 
   const WriterWorkbenchScreen({
     super.key,
     required this.activeProjectId,
+    this.targetChapterNum,
     required this.onSelectProject,
     required this.onZenModeChanged,
   });
@@ -284,7 +288,16 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
   Future<void> _loadChapters(int projectId) async {
     final chs = await _db.listChapters(projectId);
     if (!mounted) return;
-    final current = chs.isNotEmpty ? chs.last : null;
+    Chapter? current;
+    if (widget.targetChapterNum != null) {
+      for (final c in chs) {
+        if (c.chapterNum == widget.targetChapterNum) {
+          current = c;
+          break;
+        }
+      }
+    }
+    current ??= chs.isNotEmpty ? chs.last : null;
     setState(() {
       _chapters = chs;
       _selectChapter(current);
@@ -1840,6 +1853,41 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
                                   _basket.isEmpty ? '参考篮' : '参考(${_basket.length})',
                                   style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500, color: paperTitleInk),
                                 ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        InkWell(
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: () {
+                            String prevDraft = '';
+                            if (_activeChapter != null) {
+                              final idx = _chapters.indexWhere((c) => c.id == _activeChapter!.id);
+                              if (idx > 0) prevDraft = _chapters[idx - 1].content;
+                            }
+                            final knownNames = _project == null
+                                ? const <String>[]
+                                : parseCharacterCards(_project!.characterMatrix).map((c) => c.name).toList();
+                            final report = extractChapterElements(
+                              draft: _draftCtrl.text,
+                              outline: _outlineCtrl.text,
+                              prevDraft: prevDraft,
+                              knownCharacters: knownNames,
+                            );
+                            showChapterElementsSheet(
+                              context: context,
+                              chapterTitle: _titleCtrl.text.trim().isEmpty ? '当前章' : _titleCtrl.text.trim(),
+                              report: report,
+                            );
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 6),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.fact_check_outlined, size: 15, color: paperTitleInk),
+                                const SizedBox(width: 3),
+                                Text('要素', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500, color: paperTitleInk)),
                               ],
                             ),
                           ),

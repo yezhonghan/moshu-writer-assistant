@@ -1,5 +1,6 @@
 """Offline regression tests for P1/P2 hardening, crawlers, drought square, and system logs."""
 
+from datetime import datetime
 import json
 import unittest
 from pathlib import Path
@@ -1320,7 +1321,7 @@ class TestP1P2HardeningAndIntegrations(IsolatedDbTestCase):
                     "旧简介",
                     "https://p1.douyinstatic.com/obj/reading-fe/cover_default.webp",
                     "{}",
-                    "2026-12-20T18:00:00",
+                    datetime.now().isoformat(timespec="seconds"),
                 ),
             )
         # Dirty cache must NOT be returned by loader
@@ -1374,7 +1375,7 @@ class TestP1P2HardeningAndIntegrations(IsolatedDbTestCase):
                         },
                         ensure_ascii=False,
                     ),
-                    "2026-12-20T18:00:00",
+                    datetime.now().isoformat(timespec="seconds"),
                 ),
             )
         live_search_row = [

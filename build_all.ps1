@@ -416,12 +416,26 @@ if ($PruneLegacy) {
 # Optional: Unified Multi-Platform Quality Gate (Backend + Eval + Frontend + Mobile)
 # ----------------------------------------------------------------------
 if ($Test) {
-    Write-Step "[Test 1/4] Running offline backend unit tests"
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $PyBin = Join-Path $BackendDir ".venv\Scripts\python.exe"
     if (-not (Test-Path $PyBin)) {
         throw "Python venv not found at: $PyBin"
     }
+    $verifySeamsScript = Join-Path $RootDir "scripts\verify_seams.py"
+    if (Test-Path $verifySeamsScript) {
+        Write-Step "[Test 1/5] Running Seam Verification Gate (verify_seams.py --mode full)"
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        Invoke-Native $PyBin @($verifySeamsScript, "--mode", "full") $RootDir
+        $sw.Stop()
+        $Results.Add([PSCustomObject]@{
+            Target   = "VerifySeams"
+            Status   = "PASS"
+            Duration = "{0:N1}s" -f $sw.Elapsed.TotalSeconds
+            Output   = $verifySeamsScript
+        })
+    }
+
+    Write-Step "[Test 2/5] Running offline backend unit tests"
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
     Invoke-Native $PyBin @("-m", "unittest", "discover", "-s", "tests", "-v") $BackendDir
     $sw.Stop()
     $Results.Add([PSCustomObject]@{
@@ -433,7 +447,7 @@ if ($Test) {
 
     $evalScript = Join-Path $BackendDir "tests\eval_benchmark.py"
     if (Test-Path $evalScript) {
-        Write-Step "[Test 2/4] Running Evolution Quality Benchmark (eval_benchmark.py)"
+        Write-Step "[Test 3/5] Running Evolution Quality Benchmark (eval_benchmark.py)"
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         Invoke-Native $PyBin @("tests\eval_benchmark.py") $BackendDir
         $sw.Stop()
@@ -446,7 +460,7 @@ if ($Test) {
     }
 
     if (Get-Command npm -ErrorAction SilentlyContinue) {
-        Write-Step "[Test 3/4] Running Frontend TypeScript Check (npx tsc -b --noEmit)"
+        Write-Step "[Test 4/5] Running Frontend TypeScript Check (npx tsc -b --noEmit)"
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         Invoke-Native "npx" @("tsc", "-b", "--noEmit") $FrontendDir
         $sw.Stop()
@@ -479,7 +493,7 @@ if ($Test) {
             New-Item -ItemType Directory -Path (Split-Path -Parent $mobileRulesDst) -Force | Out-Null
             Copy-Item -Force $sharedRulesSrc $mobileRulesDst
         }
-        Write-Step "[Test 4/4] Running Flutter Analyze & Unit Tests (mobile_app)"
+        Write-Step "[Test 5/5] Running Flutter Analyze & Unit Tests (mobile_app)"
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $analyzeArgs = if (Test-Path (Join-Path $MobileDir ".dart_tool\package_config.json")) { @("analyze", "--no-pub") } else { @("analyze") }
         Invoke-Native "flutter" $analyzeArgs $MobileDir
@@ -490,6 +504,24 @@ if ($Test) {
             Status   = "PASS"
             Duration = "{0:N1}s" -f $sw.Elapsed.TotalSeconds
             Output   = $MobileDir
+        })
+    }
+}
+
+# Pre-packaging mandatory offline seam verification gate (when packaging without -Test)
+if ((-not $Test) -and ($DoDesktop -or $DoAndroid)) {
+    $PyBin = Join-Path $BackendDir ".venv\Scripts\python.exe"
+    $verifySeamsScript = Join-Path $RootDir "scripts\verify_seams.py"
+    if ((Test-Path $PyBin) -and (Test-Path $verifySeamsScript)) {
+        Write-Step "[Pre-Package Gate] Running Seam Verification (verify_seams.py --mode fast)"
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        Invoke-Native $PyBin @($verifySeamsScript, "--mode", "fast") $RootDir
+        $sw.Stop()
+        $Results.Add([PSCustomObject]@{
+            Target   = "PrePackageGate"
+            Status   = "PASS"
+            Duration = "{0:N1}s" -f $sw.Elapsed.TotalSeconds
+            Output   = $verifySeamsScript
         })
     }
 }
@@ -641,9 +673,31 @@ coll = COLLECT(
     }
     $pyArgs += "$exeBaseName.spec"
 
-    Invoke-Native $PyInstaller $pyArgs $BackendDir
-
     $distAppDir = Join-Path $BackendDir "dist\$exeBaseName"
+    $distDataDir = Join-Path $distAppDir "data"
+    $dataBackupDir = $null
+    if (Test-Path $distDataDir) {
+        $stamp = (Get-Date -Format "yyyyMMdd_HHmmss")
+        $dataBackupDir = Join-Path $env:TEMP ("moshu_dist_data_backup_" + $stamp)
+        Write-Host "Backing up existing desktop data/ -> $dataBackupDir" -ForegroundColor Yellow
+        Move-Item -Path $distDataDir -Destination $dataBackupDir -Force
+    }
+    try {
+        Invoke-Native $PyInstaller $pyArgs $BackendDir
+    } finally {
+        if ($dataBackupDir -and (Test-Path $dataBackupDir)) {
+            if (-not (Test-Path $distAppDir)) {
+                New-Item -ItemType Directory -Path $distAppDir -Force | Out-Null
+            }
+            if (Test-Path $distDataDir) {
+                Get-ChildItem -Path $dataBackupDir -Force | Move-Item -Destination $distDataDir -Force
+                Remove-Item -Path $dataBackupDir -Recurse -Force -ErrorAction SilentlyContinue
+            } else {
+                Move-Item -Path $dataBackupDir -Destination $distDataDir -Force
+            }
+            Write-Host "Restored desktop data/ -> $distDataDir" -ForegroundColor Green
+        }
+    }
     $exeFullPath = Join-Path $distAppDir "$exeBaseName.exe"
     $desktopStatus = "Check dist folder"
     $desktopOutput = $distAppDir

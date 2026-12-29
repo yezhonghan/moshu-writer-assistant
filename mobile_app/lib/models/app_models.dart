@@ -188,6 +188,8 @@ class NovelProject {
   final String volumeOutlines;
   final String styleFingerprint;
   final int benchmarkReportId;
+  final String lockedFieldsJson;
+  final String dirtyFieldsJson;
   final String createdAt;
   final String updatedAt;
 
@@ -203,6 +205,8 @@ class NovelProject {
     this.volumeOutlines = '',
     this.styleFingerprint = '',
     this.benchmarkReportId = 0,
+    this.lockedFieldsJson = '[]',
+    this.dirtyFieldsJson = '{}',
     required this.createdAt,
     required this.updatedAt,
   });
@@ -219,6 +223,8 @@ class NovelProject {
     String? volumeOutlines,
     String? styleFingerprint,
     int? benchmarkReportId,
+    String? lockedFieldsJson,
+    String? dirtyFieldsJson,
     String? createdAt,
     String? updatedAt,
   }) {
@@ -234,6 +240,8 @@ class NovelProject {
       volumeOutlines: volumeOutlines ?? this.volumeOutlines,
       styleFingerprint: styleFingerprint ?? this.styleFingerprint,
       benchmarkReportId: benchmarkReportId ?? this.benchmarkReportId,
+      lockedFieldsJson: lockedFieldsJson ?? this.lockedFieldsJson,
+      dirtyFieldsJson: dirtyFieldsJson ?? this.dirtyFieldsJson,
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
     );
@@ -251,6 +259,8 @@ class NovelProject {
         'volume_outlines': volumeOutlines,
         'style_fingerprint': styleFingerprint,
         'benchmark_report_id': benchmarkReportId,
+        'locked_fields_json': lockedFieldsJson,
+        'dirty_fields_json': dirtyFieldsJson,
         'created_at': createdAt,
         'updated_at': updatedAt,
       };
@@ -267,6 +277,8 @@ class NovelProject {
         volumeOutlines: (m['volume_outlines'] as String?) ?? '',
         styleFingerprint: (m['style_fingerprint'] as String?) ?? '',
         benchmarkReportId: (m['benchmark_report_id'] as num?)?.toInt() ?? 0,
+        lockedFieldsJson: (m['locked_fields_json'] as String?)?.isNotEmpty == true ? m['locked_fields_json'] as String : '[]',
+        dirtyFieldsJson: (m['dirty_fields_json'] as String?)?.isNotEmpty == true ? m['dirty_fields_json'] as String : '{}',
         createdAt: (m['created_at'] as String?) ?? '',
         updatedAt: (m['updated_at'] as String?) ?? '',
       );
@@ -328,6 +340,13 @@ class Chapter {
   final String storyLocation;
   final String contentHash;
   final int wordCount;
+  final int isLocked;
+  final int outlineLocked;
+  final int contentLocked;
+  final int dirtyFlag;
+  final String dirtyReason;
+  final String dirtySource;
+  final String dirtyUpdatedAt;
   final String updatedAt;
 
   Chapter({
@@ -342,6 +361,13 @@ class Chapter {
     this.storyLocation = '',
     this.contentHash = '',
     this.wordCount = 0,
+    this.isLocked = 0,
+    this.outlineLocked = 0,
+    this.contentLocked = 0,
+    this.dirtyFlag = 0,
+    this.dirtyReason = '',
+    this.dirtySource = '',
+    this.dirtyUpdatedAt = '',
     required this.updatedAt,
   });
 
@@ -363,6 +389,13 @@ class Chapter {
     String? storyLocation,
     String? contentHash,
     int? wordCount,
+    int? isLocked,
+    int? outlineLocked,
+    int? contentLocked,
+    int? dirtyFlag,
+    String? dirtyReason,
+    String? dirtySource,
+    String? dirtyUpdatedAt,
     String? updatedAt,
   }) {
     return Chapter(
@@ -377,6 +410,13 @@ class Chapter {
       storyLocation: storyLocation ?? this.storyLocation,
       contentHash: contentHash ?? this.contentHash,
       wordCount: wordCount ?? this.wordCount,
+      isLocked: isLocked ?? this.isLocked,
+      outlineLocked: outlineLocked ?? this.outlineLocked,
+      contentLocked: contentLocked ?? this.contentLocked,
+      dirtyFlag: dirtyFlag ?? this.dirtyFlag,
+      dirtyReason: dirtyReason ?? this.dirtyReason,
+      dirtySource: dirtySource ?? this.dirtySource,
+      dirtyUpdatedAt: dirtyUpdatedAt ?? this.dirtyUpdatedAt,
       updatedAt: updatedAt ?? this.updatedAt,
     );
   }
@@ -395,6 +435,13 @@ class Chapter {
       'story_location': storyLocation,
       'content_hash': effHash,
       'word_count': wordCount,
+      'is_locked': isLocked,
+      'outline_locked': outlineLocked,
+      'content_locked': contentLocked,
+      'dirty_flag': dirtyFlag,
+      'dirty_reason': dirtyReason,
+      'dirty_source': dirtySource,
+      'dirty_updated_at': dirtyUpdatedAt,
       'updated_at': updatedAt,
     };
   }
@@ -414,6 +461,13 @@ class Chapter {
       storyLocation: (m['story_location'] as String?) ?? '',
       contentHash: rawHash.trim().isNotEmpty ? rawHash.trim() : computeContentHash(contentStr),
       wordCount: (m['word_count'] as int?) ?? 0,
+      isLocked: (m['is_locked'] as num?)?.toInt() ?? 0,
+      outlineLocked: (m['outline_locked'] as num?)?.toInt() ?? 0,
+      contentLocked: (m['content_locked'] as num?)?.toInt() ?? 0,
+      dirtyFlag: (m['dirty_flag'] as num?)?.toInt() ?? 0,
+      dirtyReason: (m['dirty_reason'] as String?) ?? '',
+      dirtySource: (m['dirty_source'] as String?) ?? '',
+      dirtyUpdatedAt: (m['dirty_updated_at'] as String?) ?? '',
       updatedAt: (m['updated_at'] as String?) ?? '',
     );
   }

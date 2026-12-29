@@ -80,7 +80,7 @@ def get_chapter_subgraph(
             """
             SELECT id, name, aliases, category, status, trigger_keywords, description, effective_chapter
             FROM entities
-            WHERE project_id = ? AND effective_chapter <= ?
+            WHERE project_id = ? AND COALESCE(is_archived, 0) = 0 AND effective_chapter <= ?
             """,
             (project_id, chapter_num),
         ).fetchall()
@@ -92,7 +92,7 @@ def get_chapter_subgraph(
             FROM entity_relations r
             JOIN entities s ON r.source_id = s.id
             JOIN entities t ON r.target_id = t.id
-            WHERE r.project_id = ? AND r.effective_chapter <= ?
+            WHERE r.project_id = ? AND r.effective_chapter <= ? AND COALESCE(s.is_archived, 0) = 0 AND COALESCE(t.is_archived, 0) = 0
             """,
             (project_id, chapter_num),
         ).fetchall()

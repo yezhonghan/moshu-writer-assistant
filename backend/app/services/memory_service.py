@@ -511,7 +511,7 @@ def collect_permanent_foreshadows(
             """
             SELECT name, status, description, last_updated_chapter
             FROM entities
-            WHERE project_id = ? AND category = '伏笔' AND status != '已回收' AND effective_chapter <= ?
+            WHERE project_id = ? AND COALESCE(is_archived, 0) = 0 AND category = '伏笔' AND status != '已回收' AND effective_chapter <= ?
             ORDER BY last_updated_chapter ASC, id ASC
             LIMIT 24
             """,
@@ -522,7 +522,7 @@ def collect_permanent_foreshadows(
             """
             SELECT name, status, description, last_updated_chapter
             FROM entities
-            WHERE project_id = ? AND category = '伏笔' AND status != '已回收'
+            WHERE project_id = ? AND COALESCE(is_archived, 0) = 0 AND category = '伏笔' AND status != '已回收'
             ORDER BY last_updated_chapter ASC, id ASC
             LIMIT 24
             """,

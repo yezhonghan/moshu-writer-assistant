@@ -44,7 +44,7 @@ html[data-theme="light"] {
   /* Readable semantic tones on paper surface (explicit hex for older WebViews without oklch) */
   --color-emerald-600: #047857;
   --color-emerald-500: #059669;
-  --color-emerald-400: #059669;
+  --color-emerald-400: #047857;
   --color-emerald-300: #047857;
   --color-emerald-200: #065f46;
   --color-sky-600: #1d4ed8;
@@ -71,7 +71,7 @@ html[data-theme="light"] {
   --color-purple-200: #581c87;
   --color-rose-600: #be123c;
   --color-rose-500: #e11d48;
-  --color-rose-400: #e11d48;
+  --color-rose-400: #be123c;
   --color-rose-300: #be123c;
   --color-rose-200: #9f1239;
   --color-red-400: #dc2626;

@@ -600,6 +600,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             onLocalChange: () => setPageState(() {}),
                           ),
                           const SizedBox(height: 12),
+                          _buildWebSearchInfoCard(ctx),
+                          const SizedBox(height: 12),
                           OutlinedButton.icon(
                             onPressed: _testing
                                 ? null
@@ -1321,6 +1323,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   modelCtrl: _t3Model,
                   keyCtrl: _t3Key,
                 ),
+                const SizedBox(height: 10),
+                _buildWebSearchInfoCard(context),
                 if (_testStatus.isNotEmpty) ...[
                   const SizedBox(height: 10),
                   Container(
@@ -2535,6 +2539,34 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildWebSearchInfoCard(BuildContext ctx) {
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppTheme.surfaceOf(ctx),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: AppTheme.borderOf(ctx), width: 0.8),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(Icons.travel_explore_outlined, size: 17, color: AppTheme.accentOf(ctx)),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('联网检索模式（DashScope enable_search · 默认关闭）', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: AppTheme.inkOf(ctx))),
+                const SizedBox(height: 3),
+                Text('设置页不自动强制开启设定联网。仅在「01 设定」生成或「AI 对话立项」时手动勾选「联网检索」才触发（勾选后持续保持，直到手动取消）；目前移动端支持 DashScope / Qwen 原生 enable_search，接口返回不支持时会自动平滑降级。', style: TextStyle(fontSize: 11.5, height: 1.45, color: AppTheme.mutedOf(ctx))),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }

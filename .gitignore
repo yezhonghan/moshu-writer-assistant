@@ -5,6 +5,7 @@
 *.sqlite3
 *.sqlitedb
 backend/data/
+/moshu_writer_config.json
 
 # ===== 环境变量 / 密钥文件 =====
 .env
@@ -49,6 +50,7 @@ pubspec.lock.bak
 
 # ===== 本地小说样本（版权内容/数据，非源码） =====
 /*.txt
+小说/
 
 # ===== 系统文件 =====
 .DS_Store

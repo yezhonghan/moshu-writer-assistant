@@ -43,6 +43,12 @@ class DesktopBridgeStore {
         description TEXT DEFAULT '',
         last_updated_chapter INTEGER DEFAULT 1,
         effective_chapter INTEGER DEFAULT 1,
+        is_archived INTEGER DEFAULT 0,
+        is_locked INTEGER DEFAULT 0,
+        dirty_flag INTEGER DEFAULT 0,
+        dirty_reason TEXT DEFAULT '',
+        dirty_source TEXT DEFAULT '',
+        dirty_updated_at TEXT DEFAULT '',
         updated_at TEXT NOT NULL,
         FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
       )
@@ -248,6 +254,14 @@ class DesktopBridgeStore {
       )
     ''');
     await batch.commit(noResult: true);
+    await LocalDbService.ensureColumns(db, 'entities', const [
+      ['is_archived', 'ALTER TABLE entities ADD COLUMN is_archived INTEGER DEFAULT 0'],
+      ['is_locked', 'ALTER TABLE entities ADD COLUMN is_locked INTEGER DEFAULT 0'],
+      ['dirty_flag', 'ALTER TABLE entities ADD COLUMN dirty_flag INTEGER DEFAULT 0'],
+      ['dirty_reason', "ALTER TABLE entities ADD COLUMN dirty_reason TEXT DEFAULT ''"],
+      ['dirty_source', "ALTER TABLE entities ADD COLUMN dirty_source TEXT DEFAULT ''"],
+      ['dirty_updated_at', "ALTER TABLE entities ADD COLUMN dirty_updated_at TEXT DEFAULT ''"],
+    ]);
   }
 
   String nowIso() => DateTime.now().toIso8601String().substring(0, 19);

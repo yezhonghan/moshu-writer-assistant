@@ -1,5 +1,5 @@
 from typing import Any, Dict, List, Optional, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class SettingsUpdate(BaseModel):
@@ -21,6 +21,26 @@ class SettingsUpdate(BaseModel):
     embedding_model: str = Field(default="text-embedding-3-small")
     compliance_enabled: str = Field(default="true")
     reviews_in_ai_enabled: str = Field(default="true")
+    web_search_enabled: str = Field(default="false")
+    web_search_provider: Literal["auto", "dashscope", "deepseek", "off"] = Field(default="auto")
+    web_search_max_results: int = Field(default=5, ge=1, le=20)
+
+    @field_validator("web_search_enabled", mode="before")
+    @classmethod
+    def _normalize_web_search_enabled(cls, v):
+        if isinstance(v, bool):
+            return "true" if v else "false"
+        low = str(v if v is not None else "false").strip().lower()
+        return "true" if low in ("true", "1", "yes", "on") else "false"
+
+    @field_validator("web_search_max_results", mode="before")
+    @classmethod
+    def _normalize_web_search_max_results(cls, v):
+        try:
+            n = int(v)
+        except Exception:
+            return 5
+        return max(1, min(20, n))
 
 
 class ProjectCreate(BaseModel):
@@ -41,15 +61,20 @@ class ProjectUpdate(BaseModel):
     volume_outlines: Optional[str] = None
     style_fingerprint: Optional[str] = None
     benchmark_report_id: Optional[int] = None
+    skip_post_check: Optional[bool] = None
 
 
 class AssetGenerateRequest(BaseModel):
     asset_type: Literal["world_bible", "character_matrix", "total_outline", "volume_outlines"]
     extra_instruction: str = Field(default="")
+    char_mode: Optional[Literal["lock_existing", "expand_new", "full_replace"]] = Field(default=None)
+    append_mode: bool = Field(default=False)
+    enable_web_search: Optional[bool] = Field(default=None)
 
 
 class WorldAuditRequest(BaseModel):
     extra_focus: str = Field(default="")
+    enable_web_search: Optional[bool] = Field(default=None)
 
 
 class StyleExtractRequest(BaseModel):
@@ -75,6 +100,7 @@ class ChapterUpdate(BaseModel):
     summary: Optional[str] = None
     story_day: Optional[str] = None
     story_location: Optional[str] = None
+    skip_post_check: Optional[bool] = None
 
 
 class ChapterOutlineGenerateRequest(BaseModel):
@@ -88,6 +114,7 @@ class BatchChapterOutlineRequest(BaseModel):
     count: int = Field(default=5, ge=2, le=10)
     extra_instruction: str = Field(default="")
     auto_create_chapters: bool = Field(default=True)
+    overwrite_existing: bool = Field(default=False)
 
 
 class RagSearchRequest(BaseModel):
@@ -370,3 +397,42 @@ class LedgerTransactionCreate(BaseModel):
     text_value: str = Field(default="")
     reason: str = Field(default="")
 
+
+
+class GuardLockRequest(BaseModel):
+    target_type: Literal["asset", "chapter", "entity"]
+    target_id: int = Field(default=0)
+    field: str = Field(default="")
+    locked: bool = Field(...)
+    scope: Literal["all", "outline", "content"] = Field(default="all")
+
+
+class GuardImpactPreviewRequest(BaseModel):
+    target_type: Literal["asset", "entity", "chapter_outline"]
+    target_key: str = Field(default="")
+    new_text: str = Field(default="")
+    keywords: List[str] = Field(default_factory=list)
+
+
+class GuardPostCheckRequest(BaseModel):
+    target_type: Literal["asset", "chapter_outline", "chapter_content", "entity"]
+    target_key: str = Field(default="")
+    old_text: str = Field(default="")
+    new_text: str = Field(default="")
+
+
+class GuardDirtyClearRequest(BaseModel):
+    target_type: Literal["all", "asset", "chapter", "entity"] = Field(default="all")
+    target_id: int = Field(default=0)
+    field: str = Field(default="")
+
+
+class GuardBatchSnapshotRequest(BaseModel):
+    label: str = Field(default="")
+    trigger: str = Field(default="手存")
+    chapter_ids: Optional[List[int]] = None
+
+class ClearUnlockedOutlinesRequest(BaseModel):
+    chapter_numbers: Optional[List[int]] = None
+    chapter_ids: Optional[List[int]] = None
+    delete_empty_chapters: bool = False

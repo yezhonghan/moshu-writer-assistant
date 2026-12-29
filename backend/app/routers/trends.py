@@ -840,13 +840,16 @@ async def apply_report_to_project(report_id: int, payload: ApplyReportToProjectR
             rep = {}
 
     now = datetime.now().isoformat(timespec="seconds")
+    from ..services.safety_guard_service import is_field_locked
     with db_session() as conn:
         proj = conn.execute(
-            "SELECT id, title, style_fingerprint FROM projects WHERE id = ?",
+            "SELECT id, title, style_fingerprint, locked_fields_json FROM projects WHERE id = ?",
             (payload.project_id,),
         ).fetchone()
         if not proj:
             raise HTTPException(status_code=404, detail="目标小说项目不存在")
+        if payload.mode in ("style_dna", "both") and is_field_locked(proj["locked_fields_json"] if "locked_fields_json" in proj.keys() else "[]", "style_fingerprint"):
+            raise HTTPException(status_code=423, detail="「文风指纹」已定稿锁定，禁止写入对标 DNA（请先解锁）")
 
         applied_actions: List[str] = []
         if payload.mode in ("benchmark", "both"):
@@ -914,6 +917,19 @@ async def apply_report_to_project(report_id: int, payload: ApplyReportToProjectR
                 t_note = f"【对标《{rec['title']}》爆发与反应链】{pacing['reaction_chain']}"
                 scenes["thrill"] = _replace_or_append_benchmark_slot(scenes.get("thrill", ""), t_note)
             serialized = serialize_style_fingerprint(scenes)
+            if (proj["style_fingerprint"] or "").strip() and (proj["style_fingerprint"] or "").strip() != serialized.strip():
+                try:
+                    from ..services.ai_history_service import save_snapshot
+                    save_snapshot(
+                        kind="asset_snapshot:style_fingerprint",
+                        content=str(proj["style_fingerprint"]),
+                        title=f"对标覆盖前备份 · 《{rec['title']}》",
+                        trigger="重生成",
+                        project_id=payload.project_id,
+                        new_content=serialized,
+                    )
+                except Exception:
+                    pass
             conn.execute(
                 "UPDATE projects SET style_fingerprint = ?, updated_at = ? WHERE id = ?",
                 (serialized, now, payload.project_id),

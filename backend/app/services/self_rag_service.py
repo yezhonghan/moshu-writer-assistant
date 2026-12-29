@@ -489,9 +489,13 @@ def find_and_replace_across_project(
         return {"chapters_updated": 0, "occurrences_replaced": 0, "entities_updated": 0}
 
     now = datetime.now().isoformat(timespec="seconds")
+    from .safety_guard_service import check_chapter_lock_reason, parse_locked_fields
     chapters_updated = 0
     occurrences_replaced = 0
     entities_updated = 0
+    skipped_locked_assets: List[str] = []
+    skipped_locked_chapters: List[int] = []
+    skipped_locked_entities: List[str] = []
     reindexed_chapters: List[Tuple[int, int, str, str]] = []
 
     with db_session() as conn:
@@ -499,11 +503,15 @@ def find_and_replace_across_project(
         if not proj:
             raise ValueError("小说项目不存在")
 
+        locked_asset_fields = set(parse_locked_fields(proj["locked_fields_json"] if "locked_fields_json" in proj.keys() else "[]"))
         if include_assets:
             for col in ("logline", "world_bible", "character_matrix", "total_outline", "volume_outlines"):
                 val = str(proj[col] or "")
                 cnt = val.count(needle)
                 if cnt > 0:
+                    if col in locked_asset_fields:
+                        skipped_locked_assets.append(col)
+                        continue
                     occurrences_replaced += cnt
                     conn.execute(
                         f"UPDATE projects SET {col} = ?, updated_at = ? WHERE id = ?",
@@ -511,7 +519,7 @@ def find_and_replace_across_project(
                     )
 
         chs = conn.execute(
-            "SELECT id, chapter_num, title, outline, content, summary FROM chapters WHERE project_id = ?",
+            "SELECT id, chapter_num, title, outline, content, summary, is_locked, outline_locked, content_locked FROM chapters WHERE project_id = ?",
             (project_id,),
         ).fetchall()
         for ch in chs:
@@ -521,6 +529,13 @@ def find_and_replace_across_project(
             s_old = str(ch["summary"] or "")
             cnt = t_old.count(needle) + o_old.count(needle) + c_old.count(needle) + s_old.count(needle)
             if cnt == 0:
+                continue
+            _ch_fields = []
+            if t_old.count(needle) > 0: _ch_fields.append("title")
+            if o_old.count(needle) > 0: _ch_fields.append("outline")
+            if c_old.count(needle) > 0: _ch_fields.append("content")
+            if check_chapter_lock_reason(ch, _ch_fields):
+                skipped_locked_chapters.append(int(ch["chapter_num"]))
                 continue
             # Preserve safety version snapshot before modifying chapter content
             if c_old.count(needle) > 0 and c_old.strip():
@@ -548,13 +563,16 @@ def find_and_replace_across_project(
 
         if sync_entities:
             ents = conn.execute(
-                "SELECT id, name, aliases, trigger_keywords, description FROM entities WHERE project_id = ?",
+                "SELECT id, name, aliases, trigger_keywords, description, is_locked FROM entities WHERE project_id = ? AND COALESCE(is_archived, 0) = 0",
                 (project_id,),
             ).fetchall()
             for e in ents:
                 fields = {k: str(e[k] or "") for k in ("name", "aliases", "trigger_keywords", "description")}
                 cnt = sum(v.count(needle) for v in fields.values())
                 if cnt > 0:
+                    if int(e["is_locked"] or 0):
+                        skipped_locked_entities.append(str(e["name"] or ""))
+                        continue
                     conn.execute(
                         """
                         UPDATE entities
@@ -580,17 +598,40 @@ def find_and_replace_across_project(
         "chapters_updated": chapters_updated,
         "occurrences_replaced": occurrences_replaced,
         "entities_updated": entities_updated,
+        "skipped_locked_assets": skipped_locked_assets,
+        "skipped_locked_chapters": skipped_locked_chapters,
+        "skipped_locked_entities": skipped_locked_entities,
     }
 
 
 def format_for_platform(text: str, platform: str = "qidian") -> Dict[str, Any]:
     """Clean & format manuscript for direct paste into Qidian / Fanqie / Feilu author backend."""
     raw = (text or "").replace("\r\n", "\n")
-    # Strip stray markdown markers (**bold**, ## headings, code fences)
+    # Strip stray markdown markers (**bold**, ## headings, code fences) and decorative symbols
     cleaned = re.sub(r"^#{1,6}\s*", "", raw, flags=re.MULTILINE)
     cleaned = cleaned.replace("**", "").replace("__", "").replace("```", "")
-    # Normalize quotes to Chinese typographic quotes
-    paras = [p.strip() for p in re.split(r"\n+", cleaned) if p.strip()]
+    cleaned = re.sub(r"[△▲▼▽★☆♥♡♛♕√✔✕✖✦✧※]", "", cleaned)
+    # Normalize ellipsis & lone em-dash, and strip unintended spaces inside Chinese prose
+    cleaned = re.sub(r"\.{3,}", "……", cleaned)
+    cleaned = re.sub(r"(?<!—)—(?!—)", "——", cleaned)
+    cleaned = re.sub(
+        r"(?<=[\u4e00-\u9fff，。！？；：、“”‘’（）])[^\S\r\n]+(?=[\u4e00-\u9fff，。！？；：、“”‘’（）])",
+        "",
+        cleaned,
+    )
+    # Stitch obvious mid-sentence broken line wraps ending with Chinese comma/enumeration comma
+    raw_lines = [p.strip() for p in re.split(r"\n+", cleaned) if p.strip()]
+    paras: List[str] = []
+    for ln in raw_lines:
+        if (
+            paras
+            and re.search(r"[，、]$", paras[-1])
+            and not re.match(r"^(?:【|\[|[-*•・]|第[零一二三四五六七八九十百千万两0-9]+[章节回卷集篇]\b)", paras[-1])
+            and not re.match(r"^(?:[“「『【\[]|[-*•・]|第[零一二三四五六七八九十百千万两0-9]+[章节回卷集篇]\b)", ln)
+        ):
+            paras[-1] = paras[-1] + ln
+        else:
+            paras.append(ln)
 
     if platform == "fanqie":
         # Fanqie favors crisp short paragraphs (auto-split >135 chars on sentence boundary)

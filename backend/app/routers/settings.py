@@ -29,6 +29,7 @@ class TestConnectionRequest(BaseModel):
 
 @router.get("/llm-metrics")
 def get_llm_observability_metrics(
+    response: Response,
     limit: int = 100,
     offset: int = 0,
     days: Optional[int] = None,
@@ -42,6 +43,7 @@ def get_llm_observability_metrics(
     q: str = "",
 ):
     """Return LLM latency, token usage, cache hit rate, model/scene/day breakdowns & paginated records."""
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     return get_llm_metrics_summary(
         limit=limit,
         offset=offset,

@@ -9,6 +9,7 @@ import '../../services/storage_export_service.dart';
 import '../../services/webnovel_engine.dart';
 import '../theme/app_theme.dart';
 import '../widgets/adaptive_shell.dart';
+import '../widgets/asset_structure_views.dart';
 import '../widgets/editorial_ui_kit.dart';
 
 class ProjectAssetsScreen extends StatefulWidget {
@@ -16,6 +17,7 @@ class ProjectAssetsScreen extends StatefulWidget {
   final bool initialDetailOpen;
   final ValueChanged<int?> onSelectProject;
   final ValueChanged<int> onJumpToWriter;
+  final void Function(int projectId, int? chapterNum)? onJumpToWriterChapter;
   final VoidCallback onOpenFusion;
   final ValueChanged<bool>? onDetailOpenChanged;
 
@@ -25,6 +27,7 @@ class ProjectAssetsScreen extends StatefulWidget {
     this.initialDetailOpen = false,
     required this.onSelectProject,
     required this.onJumpToWriter,
+    this.onJumpToWriterChapter,
     required this.onOpenFusion,
     this.onDetailOpenChanged,
   });
@@ -50,7 +53,115 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
   String _activeStyleScene = 'global';
   String _styleExtractTarget = 'all';
   bool _generatingAsset = false;
+  static const _kAssetWebSearchKey = 'ui_web_search_assets';
+  bool _assetWebSearch = false;
+  bool _assetWebSearchLoaded = false;
   bool _assetPreviewMode = false;
+  String _assetViewMode = 'structure'; // 'structure' | 'doc' | 'edit'
+  final _assetSearchCtrl = TextEditingController();
+  bool _assetSearchOpen = false;
+  List<Map<String, dynamic>> _relationOverrides = const [];
+
+  String get _currentAssetTypeKey => switch (_assetTab) {
+        0 => 'world',
+        1 => 'characters',
+        2 => 'total_outline',
+        3 => 'volume_outlines',
+        _ => 'style_$_activeStyleScene',
+      };
+
+  String get _currentAssetLabel => switch (_assetTab) {
+        0 => '世界观',
+        1 => '人物卡',
+        2 => '总纲',
+        3 => '分卷细纲',
+        _ => '文风指纹',
+      };
+
+  Future<void> _setAssetWebSearch(bool value) async {
+    if (mounted) setState(() { _assetWebSearch = value; _assetWebSearchLoaded = true; });
+    await _db.setSettingValue(_kAssetWebSearchKey, value ? 'true' : 'false');
+  }
+
+  Future<void> _loadViewModeAndOverrides() async {
+    final mode = await _db.getAssetViewMode(_currentAssetTypeKey, fallback: _assetTab == 4 ? 'edit' : 'structure');
+    final ov = _project?.id != null ? await _db.getRelationOverrides(_project!.id!) : const <Map<String, dynamic>>[];
+    final ws = _assetWebSearchLoaded ? null : await _db.getSettingValue(_kAssetWebSearchKey);
+    if (!mounted) return;
+    setState(() {
+      _assetViewMode = mode;
+      _assetPreviewMode = mode == 'doc';
+      _relationOverrides = ov;
+      if (!_assetWebSearchLoaded) {
+        _assetWebSearch = ws == 'true';
+        _assetWebSearchLoaded = true;
+      }
+    });
+  }
+
+  Future<void> _setAssetViewMode(String mode) async {
+    setState(() {
+      _assetViewMode = mode;
+      _assetPreviewMode = mode == 'doc';
+    });
+    await _db.setAssetViewMode(_currentAssetTypeKey, mode);
+  }
+
+  Future<void> _openSnapshotSheet() async {
+    final p = _project;
+    if (p?.id == null) return;
+    await showSnapshotDiffSheet(
+      context: context,
+      projectId: p!.id!,
+      assetType: _currentAssetTypeKey,
+      assetLabel: _currentAssetLabel,
+      currentContent: _assetCtrl.text,
+      onRestore: (restored) async {
+        _assetCtrl.text = restored;
+        await _saveCurrentAsset();
+        _showSnack('已恢复快照并自动创建「恢复前备份」');
+      },
+    );
+  }
+
+  Future<void> _openCrossSearchSheet() async {
+    await showCrossProjectSearchSheet(
+      context: context,
+      activeProjectId: _project?.id,
+      onSelectHit: (hit) async {
+        final pid = (hit['projectId'] as num?)?.toInt() ?? 0;
+        final scope = (hit['scope'] ?? '').toString();
+        if (scope == 'chapter') {
+          final chNum = (hit['chapterNum'] as num?)?.toInt();
+          if (widget.onJumpToWriterChapter != null) {
+            widget.onJumpToWriterChapter!(pid, chNum);
+          } else {
+            widget.onJumpToWriter(pid);
+          }
+          return;
+        }
+        final tab = (hit['targetTab'] as num?)?.toInt() ?? 0;
+        NovelProject? found;
+        for (final pr in _projects) {
+          if (pr.id == pid) found = pr;
+        }
+        if (found != null) {
+          setState(() {
+            _project = found;
+            _phoneDetailOpen = true;
+            _assetTab = tab.clamp(0, 4);
+            _syncAssetText();
+          });
+          widget.onSelectProject(pid);
+          widget.onDetailOpenChanged?.call(true);
+          await _loadViewModeAndOverrides();
+          if (scope == 'snapshot' && mounted) {
+            await _openSnapshotSheet();
+          }
+        }
+      },
+    );
+  }
 
   // 5-Step Wizard state (persists across close/reopen + supports background streaming)
   int _wizStep = 1;
@@ -108,6 +219,7 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
     _assetCtrl.dispose();
     _styleSampleCtrl.dispose();
     _phoneSearchCtrl.dispose();
+    _assetSearchCtrl.dispose();
     super.dispose();
   }
 
@@ -141,11 +253,13 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
     }
     if (!keepEditor) {
       _syncAssetText();
+      await _loadViewModeAndOverrides();
+      if (!mounted) return;
     }
     if (target?.id != null) {
       final chs = await _db.listChapters(target!.id!);
       if (mounted) setState(() => _chapters = chs);
-    } else if (!_generatingAsset) {
+    } else if (!_generatingAsset && mounted) {
       setState(() => _chapters = []);
     }
   }
@@ -256,7 +370,10 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
       _ => 'project.generate_volume_outlines',
     };
 
-    setState(() => _generatingAsset = true);
+    final useWebSearch = _assetWebSearch;
+    setState(() {
+      _generatingAsset = true;
+    });
     try {
       final result = await _llm.chatCompletion(
         settings,
@@ -275,8 +392,18 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
         temperature: 0.7,
         scene: assetScene,
         sceneDetail: '《${p.title}》',
+        enableWebSearch: useWebSearch,
       );
       if (!mounted) return;
+      if (p.id != null && _assetCtrl.text.trim().isNotEmpty && _assetCtrl.text != result) {
+        await _db.saveAssetSnapshot(
+          projectId: p.id!,
+          assetType: _currentAssetTypeKey,
+          content: _assetCtrl.text,
+          title: 'AI 覆盖前快照',
+          reason: 'pre_ai',
+        );
+      }
       _assetCtrl.text = result;
       await _saveCurrentAsset();
     } catch (e) {
@@ -2083,6 +2210,22 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
               ],
             ),
             actions: [
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+                tooltip: '跨项目检索',
+                onPressed: _openCrossSearchSheet,
+                icon: Icon(Icons.search_rounded, size: 19, color: ink),
+              ),
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+                tooltip: '历史快照与对比',
+                onPressed: _openSnapshotSheet,
+                icon: Icon(Icons.history_rounded, size: 19, color: ink),
+              ),
               EditorialPillButton(
                 label: '去码字',
                 primary: true,
@@ -2121,6 +2264,7 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
                   _assetTab = idx;
                   _syncAssetText();
                 });
+                _loadViewModeAndOverrides();
               },
             ),
           ),
@@ -2183,8 +2327,95 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
                 ],
               ),
             ),
+          Container(
+            padding: const EdgeInsets.fromLTRB(14, 7, 14, 7),
+            decoration: BoxDecoration(
+              color: AppTheme.canvasOf(context),
+              border: Border(bottom: BorderSide(color: border, width: 0.7)),
+            ),
+            child: Column(
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: EditorialSegmentedControl<String>(
+                        items: const [
+                          ('structure', '结构'),
+                          ('doc', '文档'),
+                          ('edit', '编辑'),
+                        ],
+                        selected: _assetTab == 4 && _assetViewMode == 'structure' ? 'edit' : _assetViewMode,
+                        onChanged: (m) => _setAssetViewMode(m),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    InkWell(
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: () => setState(() {
+                        _assetSearchOpen = !_assetSearchOpen;
+                        if (!_assetSearchOpen) _assetSearchCtrl.clear();
+                      }),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: _assetSearchOpen ? AppTheme.accentSoftOf(context) : surface,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: border, width: 0.7),
+                        ),
+                        child: Icon(Icons.filter_list_rounded, size: 17, color: _assetSearchOpen ? AppTheme.accentOf(context) : muted),
+                      ),
+                    ),
+                  ],
+                ),
+                if (_assetSearchOpen) ...[
+                  const SizedBox(height: 7),
+                  TextField(
+                    controller: _assetSearchCtrl,
+                    onChanged: (_) => setState(() {}),
+                    style: TextStyle(fontSize: 12.5, color: ink),
+                    decoration: InputDecoration(
+                      hintText: '在当前设定内检索 / 过滤…',
+                      isDense: true,
+                      filled: true,
+                      fillColor: surface,
+                      prefixIcon: const Icon(Icons.search_rounded, size: 16),
+                      suffixIcon: _assetSearchCtrl.text.isNotEmpty
+                          ? IconButton(icon: const Icon(Icons.close, size: 15), onPressed: () => setState(() => _assetSearchCtrl.clear()))
+                          : null,
+                      contentPadding: const EdgeInsets.symmetric(vertical: 8),
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: BorderSide(color: border)),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
           Expanded(
-            child: _assetPreviewMode && !_generatingAsset
+            child: (_assetViewMode == 'structure' && _assetTab != 4 && !_generatingAsset)
+                ? switch (_assetTab) {
+                    0 => WorldOutlineView(markdown: _assetCtrl.text, searchQuery: _assetSearchCtrl.text),
+                    1 => CharacterCardsView(
+                        projectId: p.id!,
+                        markdown: _assetCtrl.text,
+                        searchQuery: _assetSearchCtrl.text,
+                        relationOverrides: _relationOverrides,
+                        onOverridesChanged: _loadViewModeAndOverrides,
+                      ),
+                    2 => DualTimelineView(markdown: _assetCtrl.text, searchQuery: _assetSearchCtrl.text),
+                    _ => VolumeStoryCardsView(
+                        markdown: _assetCtrl.text,
+                        searchQuery: _assetSearchCtrl.text,
+                        chapters: _chapters,
+                        onJumpToChapter: (chNum) {
+                          if (widget.onJumpToWriterChapter != null) {
+                            widget.onJumpToWriterChapter!(p.id!, chNum);
+                          } else {
+                            widget.onJumpToWriter(p.id!);
+                          }
+                        },
+                      ),
+                  }
+                : _assetPreviewMode && !_generatingAsset
                 ? (_assetCtrl.text.trim().isEmpty
                     ? Center(
                         child: Text(
@@ -2226,14 +2457,34 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
             ),
             child: SafeArea(
               top: false,
-              child: SizedBox(
-                height: 48,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 14),
-                  child: Row(
-                    children: [
-                      if (_assetTab != 4) ...[
-                        EditorialPillButton(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (_assetTab != 4)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 6, 14, 0),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(6),
+                        onTap: _generatingAsset ? null : () => _setAssetWebSearch(!_assetWebSearch),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            SizedBox(width: 18, height: 18, child: Checkbox(value: _assetWebSearch, materialTapTargetSize: MaterialTapTargetSize.shrinkWrap, visualDensity: VisualDensity.compact, onChanged: _generatingAsset ? null : (v) => _setAssetWebSearch(v == true))),
+                            const SizedBox(width: 4),
+                            Flexible(child: Text('联网检索（仅 DashScope/Qwen）', overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: AppTheme.mutedOf(context)))),
+                          ],
+                        ),
+                      ),
+                    ),
+                  SizedBox(
+                    height: 48,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      child: Row(
+                        children: [
+                          if (_assetTab != 4) ...[
+                            EditorialPillButton(
                           label: _generatingAsset ? '生成中…' : 'AI 补全设定',
                           icon: Icons.auto_awesome,
                           loading: _generatingAsset,
@@ -2247,9 +2498,9 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
                         const SizedBox(width: 8),
                       ],
                       EditorialPillButton(
-                        label: _assetPreviewMode ? '编辑' : '预览',
-                        icon: _assetPreviewMode ? Icons.edit_outlined : Icons.visibility_outlined,
-                        onTap: _generatingAsset ? null : () => setState(() => _assetPreviewMode = !_assetPreviewMode),
+                        label: '快照',
+                        icon: Icons.history_rounded,
+                        onTap: _openSnapshotSheet,
                       ),
                       const Spacer(),
                       EditorialPillButton(
@@ -2261,6 +2512,8 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
                     ],
                   ),
                 ),
+              ),
+                ],
               ),
             ),
           ),
@@ -2621,7 +2874,21 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
             spacing: 8,
             runSpacing: 8,
             alignment: WrapAlignment.end,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
+              if (_assetTab != 4)
+                InkWell(
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: _generatingAsset ? null : () => _setAssetWebSearch(!_assetWebSearch),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(width: 18, height: 18, child: Checkbox(value: _assetWebSearch, materialTapTargetSize: MaterialTapTargetSize.shrinkWrap, visualDensity: VisualDensity.compact, onChanged: _generatingAsset ? null : (v) => _setAssetWebSearch(v == true))),
+                      const SizedBox(width: 4),
+                      Text('联网检索', style: TextStyle(fontSize: 12, color: AppTheme.mutedOf(context))),
+                    ],
+                  ),
+                ),
               OutlinedButton.icon(
                 onPressed: _generatingAsset ? null : () => setState(() => _assetPreviewMode = !_assetPreviewMode),
                 icon: Icon(_assetPreviewMode ? Icons.edit_outlined : Icons.visibility_outlined, size: 16),
@@ -3225,7 +3492,26 @@ class _ArchitectChatDialogState extends State<_ArchitectChatDialog> {
   ];
   bool _sending = false;
   bool _committing = false;
+  static const _kArchWebSearchKey = 'ui_web_search_arch_chat';
+  bool _webSearch = false;
   String _error = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _loadWebSearchPref();
+  }
+
+  Future<void> _loadWebSearchPref() async {
+    final ws = await _db.getSettingValue(_kArchWebSearchKey);
+    if (!mounted) return;
+    setState(() => _webSearch = ws == 'true');
+  }
+
+  Future<void> _setWebSearch(bool value) async {
+    if (mounted) setState(() => _webSearch = value);
+    await _db.setSettingValue(_kArchWebSearchKey, value ? 'true' : 'false');
+  }
 
   @override
   void dispose() {
@@ -3236,6 +3522,7 @@ class _ArchitectChatDialogState extends State<_ArchitectChatDialog> {
   Future<void> _send() async {
     final text = _inputCtrl.text.trim();
     if (text.isEmpty || _sending) return;
+    final useWebSearch = _webSearch;
     setState(() {
       _messages.add({'role': 'user', 'content': text});
       _inputCtrl.clear();
@@ -3256,6 +3543,7 @@ class _ArchitectChatDialogState extends State<_ArchitectChatDialog> {
         temperature: 0.75,
         scene: 'project.gacha_consultant',
         sceneDetail: '立项对话',
+        enableWebSearch: useWebSearch,
       );
       if (!mounted) return;
       setState(() => _messages.add({'role': 'assistant', 'content': reply}));
@@ -3361,11 +3649,30 @@ class _ArchitectChatDialogState extends State<_ArchitectChatDialog> {
                   border: Border(top: BorderSide(color: border, width: 0.7)),
                 )
               : null,
-          padding: widget.fullScreen ? const EdgeInsets.fromLTRB(12, 8, 12, 10) : const EdgeInsets.only(top: 8),
-          child: Row(
+          padding: widget.fullScreen ? const EdgeInsets.fromLTRB(12, 6, 12, 10) : const EdgeInsets.only(top: 6),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Expanded(
-                child: TextField(
+              InkWell(
+                borderRadius: BorderRadius.circular(6),
+                onTap: _sending ? null : () => _setWebSearch(!_webSearch),
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(width: 18, height: 18, child: Checkbox(value: _webSearch, materialTapTargetSize: MaterialTapTargetSize.shrinkWrap, visualDensity: VisualDensity.compact, onChanged: _sending ? null : (v) => _setWebSearch(v == true))),
+                      const SizedBox(width: 4),
+                      Flexible(child: Text('联网检索（仅 DashScope/Qwen 生效，取消勾选后关闭）', overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: AppTheme.mutedOf(context)))),
+                    ],
+                  ),
+                ),
+              ),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
                   controller: _inputCtrl,
                   style: TextStyle(fontSize: 13, color: ink),
                   decoration: const InputDecoration(hintText: '输入你的脑洞、修改意见或追问…'),
@@ -3383,6 +3690,8 @@ class _ArchitectChatDialogState extends State<_ArchitectChatDialog> {
                     ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
                     : const Icon(Icons.send_rounded, size: 17),
               ),
+            ],
+          ),
             ],
           ),
         ),

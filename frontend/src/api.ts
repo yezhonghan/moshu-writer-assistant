@@ -1,6 +1,7 @@
 import type {
   AppSettings,
   BatchChapterOutlineResult,
+  ClearUnlockedOutlinesResult,
   BenchmarkScoreResult,
   BookDeconstructReportRecord,
   BookDeconstructionReport,
@@ -55,6 +56,18 @@ import type {
   TropeFormula,
 } from './types';
 
+export class ApiError extends Error {
+  status: number;
+  detail: unknown;
+
+  constructor(status: number, message: string, detail: unknown) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     headers: { 'Content-Type': 'application/json', ...(options?.headers || {}) },
@@ -62,7 +75,14 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || res.statusText);
+    const rawDetail = err?.detail ?? res.statusText;
+    const msg =
+      typeof rawDetail === 'string'
+        ? rawDetail
+        : typeof rawDetail === 'object' && rawDetail !== null && 'message' in rawDetail
+          ? String((rawDetail as { message?: unknown }).message || res.statusText)
+          : res.statusText;
+    throw new ApiError(res.status, msg, rawDetail);
   }
   return res.json();
 }
@@ -172,7 +192,8 @@ export const api = {
     if (params.tier && params.tier !== 'all') qs.set('tier', params.tier);
     if (params.status && params.status !== 'all') qs.set('status', params.status);
     if (params.q?.trim()) qs.set('q', params.q.trim());
-    return request<LlmMetricsSummary>(`/api/settings/llm-metrics?${qs.toString()}`);
+    qs.set('_ts', String(Date.now()));
+    return request<LlmMetricsSummary>(`/api/settings/llm-metrics?${qs.toString()}`, { cache: 'no-store' });
   },
   getLlmMetricsExportUrl: (format: 'csv' | 'json' = 'csv', params?: LlmMetricsQueryParams) => {
     const qs = new URLSearchParams({ format });
@@ -283,7 +304,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
-  refineProjectAsset: (projectId: number, data: { field: string; current_content: string; instruction: string }) =>
+  refineProjectAsset: (projectId: number, data: { field: string; current_content: string; instruction: string; enable_web_search?: boolean }) =>
     request<{ ok: boolean; field: string; content: string; updated_at: string }>(
       `/api/projects/${projectId}/refine-asset`,
       {
@@ -292,7 +313,7 @@ export const api = {
       }
     ),
   getProject: (id: number) => request<NovelProject>(`/api/projects/${id}`),
-  updateProject: (id: number, data: Partial<NovelProject>) =>
+  updateProject: (id: number, data: Partial<NovelProject> & { skip_post_check?: boolean }) =>
     request<NovelProject>(`/api/projects/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   deleteProject: (id: number) => request<{ ok: boolean }>(`/api/projects/${id}`, { method: 'DELETE' }),
   exportProject: (id: number) => request<{ ok: boolean; path: string }>(`/api/projects/${id}/export`, { method: 'POST' }),
@@ -310,7 +331,7 @@ export const api = {
     }
   ) =>
     request<Chapter>(`/api/projects/${projectId}/chapters`, { method: 'POST', body: JSON.stringify(data) }),
-  updateChapter: (projectId: number, chapterId: number, data: Partial<Chapter>) =>
+  updateChapter: (projectId: number, chapterId: number, data: Partial<Chapter> & { skip_post_check?: boolean }) =>
     request<Chapter>(`/api/projects/${projectId}/chapters/${chapterId}`, {
       method: 'PUT',
       body: JSON.stringify(data),
@@ -321,11 +342,16 @@ export const api = {
     request<{ ok: boolean }>(`/api/projects/${projectId}/chapters/${chapterId}`, { method: 'DELETE' }),
   batchChapterOutlines: (
     projectId: number,
-    data: { start_chapter: number; count?: number; extra_instruction?: string; auto_create_chapters?: boolean }
+    data: { start_chapter: number; count?: number; extra_instruction?: string; auto_create_chapters?: boolean; overwrite_existing?: boolean }
   ) =>
     request<BatchChapterOutlineResult>(`/api/projects/${projectId}/chapters/batch-outlines`, {
       method: 'POST',
       body: JSON.stringify(data),
+    }),
+  clearUnlockedOutlines: (projectId: number, data?: { chapter_numbers?: number[]; chapter_ids?: number[]; delete_empty_chapters?: boolean }) =>
+    request<ClearUnlockedOutlinesResult>(`/api/projects/${projectId}/chapters/clear-unlocked-outlines`, {
+      method: 'POST',
+      body: JSON.stringify(data || {}),
     }),
 
   // RAG
@@ -423,10 +449,10 @@ export const api = {
     }),
   deleteEntity: (projectId: number, entityId: number) =>
     request<{ ok: boolean }>(`/api/projects/${projectId}/entities/${entityId}`, { method: 'DELETE' }),
-  refineEntity: (projectId: number, entityId: number, instruction: string) =>
+  refineEntity: (projectId: number, entityId: number, instruction: string, enableWebSearch?: boolean) =>
     request<LorebookEntity>(`/api/projects/${projectId}/entities/${entityId}/refine`, {
       method: 'POST',
-      body: JSON.stringify({ instruction }),
+      body: JSON.stringify(enableWebSearch ? { instruction, enable_web_search: true } : { instruction }),
     }),
   extractEntitiesFromAssets: (projectId: number) =>
     request<{ inserted: number; relations_inserted?: number }>(`/api/projects/${projectId}/entities/extract-from-assets`, { method: 'POST' }),
@@ -1094,16 +1120,29 @@ export const trendsApi = {
       method: 'POST',
       body: JSON.stringify({ settings }),
     }),
-  architectChat: (messages: ChatTurn[], genre = '') =>
-    request<{ reply: string }>('/api/projects/architect-chat', {
+  architectChat: (messages: ChatTurn[], genre = '', enableWebSearch?: boolean) =>
+    request<{ reply: string; web_search?: boolean }>('/api/projects/architect-chat', {
       method: 'POST',
-      body: JSON.stringify({ messages, genre }),
+      body: JSON.stringify(enableWebSearch ? { messages, genre, enable_web_search: true } : { messages, genre }),
     }),
-  architectCommit: (messages: ChatTurn[], genre = '') =>
-    request<{ project: NovelProject }>('/api/projects/architect-commit', {
-      method: 'POST',
-      body: JSON.stringify({ messages, genre }),
-    }),
+  architectCommit: (
+    messages: ChatTurn[],
+    genre = '',
+    options?: { mode?: 'minimal' | 'full'; outline_style?: string; enable_web_search?: boolean }
+  ) =>
+    request<{ project: NovelProject; mode?: 'minimal' | 'full'; web_search?: boolean; constraints_summary?: string }>(
+      '/api/projects/architect-commit',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          messages,
+          genre,
+          mode: options?.mode || 'minimal',
+          ...(options?.outline_style ? { outline_style: options.outline_style } : {}),
+          ...(options?.enable_web_search ? { enable_web_search: true } : {}),
+        }),
+      }
+    ),
   uploadProjectObjectStorage: (projectId: number) =>
     request<{ ok: boolean; epub: { url: string }; backup: { url: string } }>(
       `/api/projects/${projectId}/upload-object-storage`,
@@ -1283,6 +1322,160 @@ export const aiHistoryApi = {
     }),
   remove: (historyId: number) =>
     request<{ ok: boolean }>(`/api/projects/ai-history/${historyId}`, { method: 'DELETE' }),
+  saveSnapshot: (
+    projectId: number,
+    data: {
+      kind: string;
+      content: string;
+      title?: string;
+      trigger?: string;
+      chapter_id?: number | null;
+      model_name?: string;
+    }
+  ) =>
+    request<{ ok: boolean; item: import('./types').AiGenerationHistoryItem }>(
+      `/api/projects/${projectId}/snapshots`,
+      { method: 'POST', body: JSON.stringify(data) }
+    ),
+  restore: (historyId: number) =>
+    request<import('./types').SnapshotRestoreResponse>(
+      `/api/projects/ai-history/${historyId}/restore`,
+      { method: 'POST' }
+    ),
+};
+
+export const chapterToolsApi = {
+  searchProject: (projectId: number, q: string, limit = 40) => {
+    const qs = new URLSearchParams({ q, limit: String(limit) });
+    return request<import('./types').ProjectSearchResponse>(
+      `/api/projects/${projectId}/search?${qs.toString()}`
+    );
+  },
+  getChapterElements: (projectId: number, chapterId: number) =>
+    request<import('./types').ChapterElementsResponse>(
+      `/api/projects/${projectId}/chapters/${chapterId}/elements`
+    ),
 };
 
 
+
+
+export const characterGraphApi = {
+  getGraph: (projectId: number, chapterNum = 9999) =>
+    request<import('./types').CharacterGraphResponse>(
+      `/api/projects/${projectId}/character-graph?chapter_num=${chapterNum}`
+    ),
+  upsertEdge: (
+    projectId: number,
+    data: {
+      source_name: string;
+      target_name: string;
+      relation_type: string;
+      description?: string;
+      effective_chapter?: number;
+      relation_id?: number | null;
+    }
+  ) =>
+    request<Record<string, unknown>>(`/api/projects/${projectId}/character-graph/edges`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  deleteRelation: (projectId: number, relationId: number) =>
+    request<{ ok: boolean }>(`/api/projects/${projectId}/relations/${relationId}`, {
+      method: 'DELETE',
+    }),
+  hideParsedEdge: (projectId: number, edgeKey: string) =>
+    request<{ ok: boolean; hidden_count: number }>(
+      `/api/projects/${projectId}/character-graph/edges/hide`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ edge_key: edgeKey }),
+      }
+    ),
+};
+
+
+export const guardApi = {
+  getStatus: (projectId: number) =>
+    request<import('./types').GuardStatus>(`/api/projects/${projectId}/guard/status`),
+  setLock: (
+    projectId: number,
+    data: {
+      target_type: 'asset' | 'chapter' | 'entity';
+      target_id?: number;
+      field?: string;
+      locked: boolean;
+      scope?: 'all' | 'outline' | 'content';
+    }
+  ) =>
+    request<{ ok: boolean; locked_fields?: string[] }>(`/api/projects/${projectId}/guard/lock`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+  previewImpact: (
+    projectId: number,
+    data: {
+      target_type: 'asset' | 'chapter_outline' | 'entity';
+      target_key: string;
+      new_text?: string;
+      keywords?: string[];
+    }
+  ) =>
+    request<import('./types').GuardImpactPreviewResult>(
+      `/api/projects/${projectId}/guard/impact-preview`,
+      {
+        method: 'POST',
+        body: JSON.stringify(data),
+      }
+    ),
+  postCheck: (
+    projectId: number,
+    data: {
+      target_type: 'asset' | 'chapter_outline' | 'chapter_content';
+      target_key?: string;
+      old_text?: string;
+      new_text?: string;
+    }
+  ) =>
+    request<import('./types').GuardPostCheckResult>(
+      `/api/projects/${projectId}/guard/post-check`,
+      {
+        method: 'POST',
+        body: JSON.stringify(data),
+      }
+    ),
+  clearDirty: (
+    projectId: number,
+    data: {
+      target_type?: 'all' | 'asset' | 'chapter' | 'entity';
+      target_id?: number;
+      field?: string;
+    }
+  ) =>
+    request<{ ok: boolean }>(`/api/projects/${projectId}/guard/dirty/clear`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  listBatchSnapshots: (projectId: number, limit = 20) =>
+    request<{ items: import('./types').GuardBatchSnapshot[] }>(
+      `/api/projects/${projectId}/guard/batch-snapshots?limit=${limit}`
+    ),
+  createBatchSnapshot: (
+    projectId: number,
+    data: { label?: string; trigger?: string; chapter_ids?: number[] }
+  ) =>
+    request<{ ok: boolean; item: import('./types').GuardBatchSnapshot }>(
+      `/api/projects/${projectId}/guard/batch-snapshots`,
+      {
+        method: 'POST',
+        body: JSON.stringify(data),
+      }
+    ),
+  restoreBatchSnapshot: (historyId: number) =>
+    request<{ ok: boolean; project_id: number; restored_chapters: number }>(
+      `/api/projects/guard/batch-snapshots/${historyId}/restore`,
+      {
+        method: 'POST',
+      }
+    ),
+};

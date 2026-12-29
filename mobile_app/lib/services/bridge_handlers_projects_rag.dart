@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import '../models/app_models.dart';
 import 'bridge_http_helpers.dart';
+import 'bridge_safety_guard.dart';
 import 'desktop_bridge_store.dart';
 import 'llm_client_service.dart';
 import 'local_db_service.dart';
@@ -16,6 +17,7 @@ import 'webnovel_engine.dart';
 class BridgeProjectsRagHandler {
   final _db = LocalDbService.instance;
   final _store = DesktopBridgeStore.instance;
+  final _guard = BridgeSafetyGuard.instance;
   final _llm = LlmClientService.instance;
   final _obj = ObjectStorageService.instance;
   final _storage = StorageExportService.instance;
@@ -129,6 +131,8 @@ class BridgeProjectsRagHandler {
         'volume_outlines': p.volumeOutlines,
         'style_fingerprint': p.styleFingerprint,
         'benchmark_report_id': p.benchmarkReportId,
+        'locked_fields_json': p.lockedFieldsJson,
+        'dirty_fields_json': p.dirtyFieldsJson,
         'created_at': p.createdAt,
         'updated_at': p.updatedAt,
         if (chapters != null) 'chapters': chapters.map(_chToJson).toList(),
@@ -146,6 +150,13 @@ class BridgeProjectsRagHandler {
         'story_location': c.storyLocation,
         'content_hash': c.contentHash,
         'word_count': c.wordCount,
+        'is_locked': c.isLocked,
+        'outline_locked': c.outlineLocked,
+        'content_locked': c.contentLocked,
+        'dirty_flag': c.dirtyFlag,
+        'dirty_reason': c.dirtyReason,
+        'dirty_source': c.dirtySource,
+        'dirty_updated_at': c.dirtyUpdatedAt,
         'updated_at': c.updatedAt,
       };
 
@@ -229,6 +240,32 @@ class BridgeProjectsRagHandler {
         recordUid: (body['record_uid'] ?? '').toString(),
       );
       await BridgeHttp.sendJson(res, {'ok': true, 'item': saved});
+      return true;
+    }
+
+    if (segs.length == 5 && segs[2] == 'ai-history' && segs[4] == 'restore' && m == 'POST') {
+      final hid = int.tryParse(segs[3]) ?? 0;
+      try {
+        final restored = await _guard.restoreSingleSnapshot(hid);
+        await BridgeHttp.sendJson(res, restored);
+      } on BridgeLockedException catch (e) {
+        await BridgeHttp.sendError(res, 423, e.message);
+      } catch (e) {
+        await BridgeHttp.sendError(res, 400, e.toString().replaceFirst('Invalid argument(s): ', ''));
+      }
+      return true;
+    }
+
+    if (segs.length == 6 && segs[2] == 'guard' && segs[3] == 'batch-snapshots' && segs[5] == 'restore' && m == 'POST') {
+      final hid = int.tryParse(segs[4]) ?? 0;
+      try {
+        final restored = await _guard.restoreBatchSnapshot(hid);
+        await BridgeHttp.sendJson(res, restored);
+      } on BridgeNotFoundException catch (e) {
+        await BridgeHttp.sendError(res, 404, e.message);
+      } catch (e) {
+        await BridgeHttp.sendError(res, 400, e.toString());
+      }
       return true;
     }
 
@@ -333,6 +370,7 @@ class BridgeProjectsRagHandler {
     if (path == '/api/projects/architect-chat' && m == 'POST') {
       final body = await BridgeHttp.readJsonBody(req);
       final settings = await _db.getSettings();
+      final useWebSearch = body['enable_web_search'] == true;
       final msgs = <Map<String, String>>[
         {
           'role': 'system',
@@ -348,45 +386,67 @@ class BridgeProjectsRagHandler {
         temperature: 0.75,
         scene: 'project.gacha_consultant',
         sceneDetail: '立项对话',
+        enableWebSearch: useWebSearch,
       );
-      await BridgeHttp.sendJson(res, {'reply': reply});
+      await BridgeHttp.sendJson(res, {'reply': reply, 'web_search': useWebSearch});
       return true;
     }
     if (path == '/api/projects/architect-commit' && m == 'POST') {
       final body = await BridgeHttp.readJsonBody(req);
       final settings = await _db.getSettings();
+      final mode = (body['mode'] ?? 'minimal').toString().trim().toLowerCase() == 'full' ? 'full' : 'minimal';
+      final useWebSearch = body['enable_web_search'] == true;
+      final outlineStyle = (body['outline_style'] ?? 'chronicle').toString().trim();
       final transcript = ((body['messages'] as List?) ?? const [])
           .whereType<Map>()
           .map((t) => '${t['role'] == 'user' ? '作者' : '策划'}：${t['content']}')
           .join('\n\n');
+      final sysPrompt = mode == 'minimal'
+          ? '你是资深网文编辑。请把立项讨论提炼为轻量立项卡 JSON（不要提前生成世界观/人物卡/总纲）：{"title":"书名","genre":"流派","logline":"一句话卖点与金手指","constraints_summary":"核心约束、雷区禁忌与关键约定"}'
+          : '将立项对话整理为合法 JSON：{"title":"书名","genre":"流派","logline":"卖点","constraints_summary":"核心约束","world_bible":"世界观Markdown","character_matrix":"人物卡Markdown","total_outline":"总纲Markdown"}';
       final raw = await _llm.chatCompletion(
         settings,
         [
-          {
-            'role': 'system',
-            'content':
-                '将立项对话整理为合法 JSON：{"title":"书名","genre":"流派","logline":"卖点","world_bible":"世界观Markdown","character_matrix":"人物卡Markdown","total_outline":"总纲Markdown"}',
-          },
+          {'role': 'system', 'content': sysPrompt},
           {'role': 'user', 'content': transcript},
         ],
         tier: 'architect',
         temperature: 0.35,
         scene: 'project.gacha_crystallize',
         sceneDetail: '对话立项',
+        enableWebSearch: useWebSearch,
       );
       final data = BridgeHttp.extractJsonObject(raw);
       final now = _store.nowIso();
+      final logline = (data['logline'] ?? '').toString().trim();
+      final constraintsSummary = (data['constraints_summary'] ?? data['chat_notes'] ?? '').toString().trim();
+      final persistedLogline = constraintsSummary.isNotEmpty
+          ? (logline.isNotEmpty ? '$logline\n\n【对话约束纪要】\n$constraintsSummary' : '【对话约束纪要】\n$constraintsSummary')
+          : logline;
       final created = await _db.createProject(NovelProject(
         title: (data['title'] ?? 'AI对话立项新书').toString(),
         genre: (data['genre'] ?? body['genre'] ?? '玄幻').toString(),
-        logline: (data['logline'] ?? '').toString(),
-        worldBible: (data['world_bible'] ?? '').toString(),
-        characterMatrix: (data['character_matrix'] ?? '').toString(),
-        totalOutline: (data['total_outline'] ?? '').toString(),
+        logline: persistedLogline,
+        outlineStyle: outlineStyle.isNotEmpty ? outlineStyle : 'chronicle',
+        worldBible: mode == 'minimal' ? '' : (data['world_bible'] ?? '').toString(),
+        characterMatrix: mode == 'minimal' ? '' : (data['character_matrix'] ?? '').toString(),
+        totalOutline: mode == 'minimal' ? '' : (data['total_outline'] ?? '').toString(),
         createdAt: now,
         updatedAt: now,
       ));
-      await BridgeHttp.sendJson(res, {'project': _projToJson(created, chapters: const [])});
+      try {
+        await _guard.createBatchSnapshot(
+          created.id!,
+          label: mode == 'minimal' ? '对话立项初始建库（最小立项卡）' : '对话立项初始建库（全套）',
+          trigger: '立项',
+        );
+      } catch (_) {}
+      await BridgeHttp.sendJson(res, {
+        'project': _projToJson(created, chapters: const []),
+        'mode': mode,
+        'web_search': useWebSearch,
+        'constraints_summary': constraintsSummary,
+      });
       return true;
     }
 
@@ -443,6 +503,35 @@ class BridgeProjectsRagHandler {
         }
         if (m == 'PUT') {
           final body = await BridgeHttp.readJsonBody(req);
+          final skipPostCheck = body['skip_post_check'] == true;
+          final changedAssets = <String>[
+            for (final f in BridgeSafetyGuard.assetFields)
+              if (body.containsKey(f) && (body[f] ?? '').toString() != _guard.projectAssetValue(proj, f)) f,
+          ];
+          final blocked = changedAssets.where((f) => _guard.isFieldLocked(proj.lockedFieldsJson, f)).toList();
+          if (blocked.isNotEmpty) {
+            final names = blocked.map((f) => BridgeSafetyGuard.assetLabels[f] ?? f).join('、');
+            await BridgeHttp.sendError(res, 423, '以下资产已定稿锁定，禁止覆盖或修改：$names（请先解锁）');
+            return true;
+          }
+          if (!skipPostCheck) {
+            for (final f in changedAssets) {
+              final chk = await _guard.runPostCheck(
+                pid,
+                targetType: 'asset',
+                targetKey: f,
+                oldText: _guard.projectAssetValue(proj, f),
+                newText: (body[f] ?? '').toString(),
+              );
+              if (chk['ok'] != true) {
+                await BridgeHttp.sendError(res, 409, {
+                  'message': '「${BridgeSafetyGuard.assetLabels[f] ?? f}」落盘前 POST 自检未通过',
+                  'issues': chk['issues'],
+                });
+                return true;
+              }
+            }
+          }
           final updated = proj.copyWith(
             title: body.containsKey('title') ? (body['title'] ?? '').toString() : null,
             genre: body.containsKey('genre') ? (body['genre'] ?? '').toString() : null,
@@ -457,8 +546,22 @@ class BridgeProjectsRagHandler {
             updatedAt: _store.nowIso(),
           );
           await _db.updateProject(updated);
+          for (final f in changedAssets) {
+            final newVal = (body[f] ?? '').toString();
+            final oldVal = _guard.projectAssetValue(proj, f);
+            if (oldVal.trim().isNotEmpty || newVal.trim().isNotEmpty) {
+              await _guard.markDownstreamDirty(
+                pid,
+                sourceType: 'asset',
+                sourceKey: f,
+                sourceLabel: BridgeSafetyGuard.assetLabels[f] ?? f,
+                newText: newVal,
+              );
+            }
+          }
+          final latest = await _db.getProject(pid) ?? updated;
           final chs = await _db.listChapters(pid);
-          await BridgeHttp.sendJson(res, _projToJson(updated, chapters: chs));
+          await BridgeHttp.sendJson(res, _projToJson(latest, chapters: chs));
           return true;
         }
         if (m == 'DELETE') {
@@ -469,6 +572,182 @@ class BridgeProjectsRagHandler {
       }
 
       final sub = segs.length >= 4 ? segs[3] : '';
+
+      // POST /api/projects/:id/snapshots
+      if (sub == 'snapshots' && m == 'POST') {
+        final body = await BridgeHttp.readJsonBody(req);
+        final kind = (body['kind'] ?? '').toString().trim();
+        final content = (body['content'] ?? '').toString();
+        if (kind.isEmpty || content.trim().isEmpty) {
+          await BridgeHttp.sendError(res, 400, '快照类型或内容为空');
+          return true;
+        }
+        final item = await _db.saveAiHistory(
+          kind: kind,
+          content: content,
+          title: (body['title'] ?? '${body['trigger'] ?? '手存'}快照').toString(),
+          projectId: pid,
+          chapterId: _asInt(body['chapter_id']) ?? 0,
+          meta: {'trigger': (body['trigger'] ?? '手存').toString(), 'char_count': WebnovelEngine.countCleanChars(content)},
+          maxPerScope: 28,
+        );
+        await BridgeHttp.sendJson(res, {'ok': true, 'item': item});
+        return true;
+      }
+
+      // Guard routes (/api/projects/:id/guard/*)
+      if (sub == 'guard') {
+        final gsub = segs.length >= 5 ? segs[4] : '';
+        try {
+          if (gsub == 'status' && m == 'GET') {
+            await BridgeHttp.sendJson(res, await _guard.getGuardStatus(pid));
+            return true;
+          }
+          if (gsub == 'lock' && m == 'PUT') {
+            final body = await BridgeHttp.readJsonBody(req);
+            await BridgeHttp.sendJson(
+              res,
+              await _guard.setLock(
+                pid,
+                targetType: (body['target_type'] ?? '').toString(),
+                targetId: _asInt(body['target_id']) ?? 0,
+                field: (body['field'] ?? '').toString(),
+                locked: body['locked'] == true,
+                scope: (body['scope'] ?? 'all').toString(),
+              ),
+            );
+            return true;
+          }
+          if (gsub == 'impact-preview' && m == 'POST') {
+            final body = await BridgeHttp.readJsonBody(req);
+            await BridgeHttp.sendJson(
+              res,
+              await _guard.scanImpact(
+                pid,
+                targetType: (body['target_type'] ?? '').toString(),
+                targetKey: (body['target_key'] ?? '').toString(),
+                newText: (body['new_text'] ?? '').toString(),
+                keywords: ((body['keywords'] as List?) ?? const []).map((e) => e.toString()).toList(),
+              ),
+            );
+            return true;
+          }
+          if (gsub == 'post-check' && m == 'POST') {
+            final body = await BridgeHttp.readJsonBody(req);
+            await BridgeHttp.sendJson(
+              res,
+              await _guard.runPostCheck(
+                pid,
+                targetType: (body['target_type'] ?? '').toString(),
+                targetKey: (body['target_key'] ?? '').toString(),
+                oldText: (body['old_text'] ?? '').toString(),
+                newText: (body['new_text'] ?? '').toString(),
+              ),
+            );
+            return true;
+          }
+          if (gsub == 'dirty' && segs.length >= 6 && segs[5] == 'clear' && m == 'POST') {
+            final body = await BridgeHttp.readJsonBody(req);
+            await BridgeHttp.sendJson(
+              res,
+              await _guard.clearDirty(
+                pid,
+                targetType: (body['target_type'] ?? 'all').toString(),
+                targetId: _asInt(body['target_id']) ?? 0,
+                field: (body['field'] ?? '').toString(),
+              ),
+            );
+            return true;
+          }
+          if (gsub == 'batch-snapshots') {
+            if (m == 'GET') {
+              final lim = int.tryParse(req.uri.queryParameters['limit'] ?? '20') ?? 20;
+              await BridgeHttp.sendJson(res, {'items': await _guard.listBatchSnapshots(pid, limit: lim)});
+              return true;
+            }
+            if (m == 'POST') {
+              final body = await BridgeHttp.readJsonBody(req);
+              final cids = (body['chapter_ids'] as List?)?.map((e) => _asInt(e)).whereType<int>().toList();
+              final item = await _guard.createBatchSnapshot(
+                pid,
+                label: (body['label'] ?? '').toString(),
+                trigger: (body['trigger'] ?? '手存').toString(),
+                chapterIds: cids,
+              );
+              await BridgeHttp.sendJson(res, {'ok': true, 'item': item});
+              return true;
+            }
+          }
+        } on BridgeNotFoundException catch (e) {
+          await BridgeHttp.sendError(res, 404, e.message);
+          return true;
+        } catch (e) {
+          await BridgeHttp.sendError(res, 400, e.toString());
+          return true;
+        }
+      }
+
+      // GET /api/projects/:id/search (zero-token cross-project SQLite search)
+      if (sub == 'search' && m == 'GET') {
+        final q = (req.uri.queryParameters['q'] ?? '').trim();
+        final lim = (int.tryParse(req.uri.queryParameters['limit'] ?? '40') ?? 40).clamp(1, 100);
+        if (q.isEmpty) {
+          await BridgeHttp.sendJson(res, {'query': '', 'total': 0, 'items': const []});
+          return true;
+        }
+        final hits = await _db.searchAcrossProject(query: q, projectId: pid, limit: lim);
+        final items = hits.map((h) {
+          final scope = (h['scope'] ?? '').toString();
+          return {
+            'source_type': scope == 'chapter' ? 'chapter_content' : scope,
+            'source_key': (h['targetTab'] ?? '').toString(),
+            'id': (h['snapshotId'] ?? h['chapterId'] ?? h['projectId'] ?? 0),
+            'chapter_id': h['chapterId'],
+            'chapter_num': h['chapterNum'],
+            'title': (h['title'] ?? '').toString(),
+            'match_count': 1,
+            'snippet': (h['snippet'] ?? '').toString(),
+            'updated_at': '',
+          };
+        }).toList();
+        await BridgeHttp.sendJson(res, {'query': q, 'total': items.length, 'items': items});
+        return true;
+      }
+
+      // Character Graph API (/api/projects/:id/character-graph*)
+      if (sub == 'character-graph') {
+        try {
+          if (segs.length == 4 && m == 'GET') {
+            final chNum = int.tryParse(req.uri.queryParameters['chapter_num'] ?? '9999') ?? 9999;
+            await BridgeHttp.sendJson(res, await _guard.buildCharacterGraph(pid, chapterNum: chNum));
+            return true;
+          }
+          if (segs.length == 5 && segs[4] == 'edges' && m == 'POST') {
+            final body = await BridgeHttp.readJsonBody(req);
+            await BridgeHttp.sendJson(
+              res,
+              await _guard.upsertCharacterEdgeByName(
+                pid,
+                sourceName: (body['source_name'] ?? '').toString(),
+                targetName: (body['target_name'] ?? '').toString(),
+                relationType: (body['relation_type'] ?? '').toString(),
+                description: (body['description'] ?? '').toString(),
+                effectiveChapter: _asInt(body['effective_chapter']) ?? 0,
+                relationId: _asInt(body['relation_id']),
+              ),
+            );
+            return true;
+          }
+          if (segs.length == 6 && segs[4] == 'edges' && segs[5] == 'hide' && m == 'POST') {
+            final body = await BridgeHttp.readJsonBody(req);
+            await BridgeHttp.sendJson(res, await _guard.hideParsedEdge(pid, (body['edge_key'] ?? '').toString()));
+            return true;
+          }
+        } catch (e) {
+          await BridgeHttp.sendError(res, 400, e.toString());
+          return true;
+        }
+      }
 
       // POST /export
       if (sub == 'export' && m == 'POST') {
@@ -629,6 +908,26 @@ class BridgeProjectsRagHandler {
               sub == 'generate-chapter-outline') &&
           m == 'POST') {
         final body = await BridgeHttp.readJsonBody(req);
+        if (sub == 'extract-style' && _guard.isFieldLocked(proj.lockedFieldsJson, 'style_fingerprint')) {
+          await BridgeHttp.sendError(res, 423, '「文风指纹与禁忌」已定稿锁定，禁止 AI 覆盖重写（请先解锁）');
+          return true;
+        }
+        String? requestedAssetField;
+        if (sub == 'generate-asset' || sub == 'revise-asset') {
+          requestedAssetField = (body['asset_type'] ?? 'world_bible').toString();
+          if (_guard.isFieldLocked(proj.lockedFieldsJson, requestedAssetField)) {
+            final label = BridgeSafetyGuard.assetLabels[requestedAssetField] ?? requestedAssetField;
+            await BridgeHttp.sendError(res, 423, '「$label」已定稿锁定，禁止 AI 覆盖重写（请先解锁）');
+            return true;
+          }
+        }
+        final useWebSearch = body['enable_web_search'] == true;
+        final charMode = (sub == 'generate-asset' && requestedAssetField == 'character_matrix')
+            ? (body['char_mode'] ?? 'full_replace').toString().trim()
+            : '';
+        final appendMode = sub == 'generate-asset' &&
+            body['append_mode'] == true &&
+            const ['world_bible', 'total_outline', 'volume_outlines'].contains(requestedAssetField);
         final settings = await _db.getSettings();
         BridgeHttp.prepareSse(res);
         try {
@@ -654,16 +953,45 @@ class BridgeProjectsRagHandler {
               {'role': 'user', 'content': '书名：《${proj.title}》（${proj.genre}）\n总纲：${proj.totalOutline}$ledgerBlock\n请写第$cnum章「${body['title_hint'] ?? ''}」细纲。补充：${body['extra_instruction'] ?? ''}'},
             ];
           } else {
-            saveField = (body['asset_type'] ?? 'world_bible').toString();
+            saveField = requestedAssetField ?? 'world_bible';
             final cur = (body['current_content'] ?? '').toString();
             final inst = (body['instruction'] ?? body['extra_instruction'] ?? '').toString();
+            var modeGuide = '';
+            if (sub == 'generate-asset') {
+              if (saveField == 'character_matrix' && charMode == 'expand_new') {
+                final chs = await _db.listChapters(pid);
+                final chSum = chs
+                    .where((c) => c.outline.trim().isNotEmpty || c.content.trim().isNotEmpty)
+                    .take(30)
+                    .map((c) => '第${c.chapterNum}章《${c.title}》：${c.outline.trim().isNotEmpty ? c.outline.trim() : c.content.trim().substring(0, c.content.trim().length > 120 ? 120 : c.content.trim().length)}')
+                    .join('\n');
+                final existingBrief = proj.characterMatrix.length > 2600 ? proj.characterMatrix.substring(0, 2600) : proj.characterMatrix;
+                modeGuide = '\n【增量扩展新人物模式】以下为已有核心角色设定（禁止复述或改名推翻已有角色）：\n$existingBrief\n'
+                    '${chSum.isEmpty ? '' : '\n【近期章节进展参考】\n$chSum\n'}'
+                    '请仅补充本阶段新登场角色/势力人物，不要重写已有角色，文末可附「## 2.5 核心人物关系边清单」。';
+              } else if (saveField == 'character_matrix' && charMode == 'lock_existing' && proj.characterMatrix.trim().isNotEmpty) {
+                final existingBrief = proj.characterMatrix.length > 2600 ? proj.characterMatrix.substring(0, 2600) : proj.characterMatrix;
+                modeGuide = '\n【锁定现有主要人物姓名与核心设定模式】保留以下既有角色的姓名、身份、等级与核心性格不改：\n$existingBrief\n在其基础上补全细节、关系张力或补充次要配角。';
+              } else if (appendMode && _guard.projectAssetValue(proj, saveField).trim().isNotEmpty) {
+                final chs = await _db.listChapters(pid);
+                final chSum = chs
+                    .where((c) => c.outline.trim().isNotEmpty || c.content.trim().isNotEmpty)
+                    .take(30)
+                    .map((c) => '第${c.chapterNum}章《${c.title}》：${c.outline.trim().isNotEmpty ? c.outline.trim() : c.content.trim().substring(0, c.content.trim().length > 120 ? 120 : c.content.trim().length)}')
+                    .join('\n');
+                final prevRaw = _guard.projectAssetValue(proj, saveField).trim();
+                final prevTail = prevRaw.length > 2400 ? prevRaw.substring(prevRaw.length - 2400) : prevRaw;
+                modeGuide = '\n【增量续写模式】请紧接以下既有内容末尾继续扩写新内容/新分卷（禁止重复前文已有章节或推翻前序设定）：\n$prevTail\n'
+                    '${chSum.isEmpty ? '' : '\n【已写章节进展】\n$chSum\n'}';
+              }
+            }
             msgs = [
               {'role': 'system', 'content': '你是顶级商业网文架构师，请用结构化 Markdown 输出高质量设定文档。'},
               {
                 'role': 'user',
                 'content': sub == 'revise-asset'
                     ? '书名：《${proj.title}》\n请按意见修改 $saveField：\n修改意见：$inst\n\n当前内容：\n$cur'
-                    : '书名：《${proj.title}》（${proj.genre}）\n卖点：${proj.logline}\n请撰写「$saveField」。${saveField == 'character_matrix' ? '人物设定仅写性格、决策逻辑、核心动机与自然语气/说话节奏；一般人物与主角严禁设定习惯性小动作/手部动作或口头禅/口癖（仅极少数特点极鲜明的负面/怪癖角色可克制设置一个，忌每次复读）。' : ''}补充要求：$inst',
+                    : '书名：《${proj.title}》（${proj.genre}）\n卖点：${proj.logline}\n请撰写「$saveField」。${saveField == 'character_matrix' ? '人物设定仅写性格、决策逻辑、核心动机与自然语气/说话节奏；一般人物与主角严禁设定习惯性小动作/手部动作或口头禅/口癖（仅极少数特点极鲜明的负面/怪癖角色可克制设置一个，忌每次复读）。并在文末单列「## 2.5 核心人物关系边清单」，每行按「A → B｜关系类型（敌对/盟友/利益/暗线）｜简短说明」列出关键人物关系（说明2~8字）。' : ''}$modeGuide\n补充要求：$inst',
               },
             ];
           }
@@ -697,6 +1025,7 @@ class BridgeProjectsRagHandler {
                 temperature: 0.65,
                 scene: streamScene,
                 sceneDetail: '《${proj.title}》${saveField ?? styleTarget ?? sub}',
+                enableWebSearch: useWebSearch,
               )) {
                 buf.write(tok);
                 await BridgeHttp.sendSseEvent(res, {'type': 'token', 'content': tok});
@@ -704,6 +1033,7 @@ class BridgeProjectsRagHandler {
               return buf.toString();
             },
           );
+          var finalContent = full;
           if (sub == 'audit-world' && full.trim().isNotEmpty) {
             try {
               await _db.saveAiHistory(
@@ -714,14 +1044,26 @@ class BridgeProjectsRagHandler {
               );
             } catch (_) {}
           } else if (saveField != null) {
-            final prevFieldVal = switch (saveField) {
-              'world_bible' => proj.worldBible.trim(),
-              'character_matrix' => proj.characterMatrix.trim(),
-              'total_outline' => proj.totalOutline.trim(),
-              'volume_outlines' => proj.volumeOutlines.trim(),
-              _ => '',
-            };
-            if (prevFieldVal.isNotEmpty && prevFieldVal != full.trim()) {
+            final prevFieldVal = _guard.projectAssetValue(proj, saveField).trim();
+            final genTrim = full.trim();
+            final now = _store.nowIso();
+            final stamp = now.substring(0, 16).replaceFirst('T', ' ');
+            if (sub == 'generate-asset' &&
+                saveField == 'character_matrix' &&
+                charMode == 'expand_new' &&
+                prevFieldVal.isNotEmpty &&
+                genTrim.isNotEmpty) {
+              finalContent = '$prevFieldVal\n\n## 增量扩展新人物（$stamp）\n\n$genTrim';
+            } else if (appendMode && prevFieldVal.isNotEmpty && genTrim.isNotEmpty) {
+              final heading = switch (saveField) {
+                'world_bible' => '增量补充新设定',
+                'total_outline' => '续写后续卷',
+                'volume_outlines' => '续写下一卷故事卡',
+                _ => '增量续写',
+              };
+              finalContent = '$prevFieldVal\n\n## $heading（$stamp）\n\n$genTrim';
+            }
+            if (prevFieldVal.isNotEmpty && prevFieldVal != finalContent.trim()) {
               try {
                 await _db.saveAiHistory(
                   kind: 'asset_snapshot:$saveField',
@@ -731,17 +1073,22 @@ class BridgeProjectsRagHandler {
                 );
               } catch (_) {}
             }
-            final now = _store.nowIso();
-            final upd = switch (saveField) {
-              'world_bible' => proj.copyWith(worldBible: full, updatedAt: now),
-              'character_matrix' => proj.copyWith(characterMatrix: full, updatedAt: now),
-              'total_outline' => proj.copyWith(totalOutline: full, updatedAt: now),
-              'volume_outlines' => proj.copyWith(volumeOutlines: full, updatedAt: now),
-              _ => proj,
-            };
-            await _db.updateProject(upd);
+            await _db.updateProject(_guard.withProjectAssetValue(proj, saveField, finalContent, now));
+            if (prevFieldVal != finalContent.trim()) {
+              await _guard.markDownstreamDirty(
+                pid,
+                sourceType: 'asset',
+                sourceKey: saveField,
+                sourceLabel: BridgeSafetyGuard.assetLabels[saveField] ?? saveField,
+                newText: finalContent,
+              );
+            }
+            if (sub == 'generate-asset') {
+              await _guard.clearDirty(pid, targetType: 'asset', field: saveField);
+            }
           } else if (styleTarget != null) {
-            if (proj.styleFingerprint.trim().isNotEmpty) {
+            final prevStyle = proj.styleFingerprint.trim();
+            if (prevStyle.isNotEmpty) {
               try {
                 await _db.saveAiHistory(
                   kind: 'asset_snapshot:style_fingerprint',
@@ -757,12 +1104,24 @@ class BridgeProjectsRagHandler {
             } else {
               scenes[styleTarget] = full;
             }
+            final serialized = WebnovelEngine.serializeStyleFingerprint(scenes);
             await _db.updateProject(proj.copyWith(
-              styleFingerprint: WebnovelEngine.serializeStyleFingerprint(scenes),
+              styleFingerprint: serialized,
               updatedAt: _store.nowIso(),
             ));
+            if (prevStyle != serialized.trim()) {
+              await _guard.markDownstreamDirty(
+                pid,
+                sourceType: 'asset',
+                sourceKey: 'style_fingerprint',
+                sourceLabel: '文风指纹与禁忌',
+                newText: serialized,
+              );
+            }
+            await _guard.clearDirty(pid, targetType: 'asset', field: 'style_fingerprint');
+            finalContent = full;
           }
-          await BridgeHttp.sendSseEvent(res, {'type': 'done', 'content': full});
+          await BridgeHttp.sendSseEvent(res, {'type': 'done', 'content': finalContent});
         } catch (e) {
           await BridgeHttp.sendSseEvent(res, {'type': 'error', 'detail': e.toString().replaceFirst('Exception: ', '')});
         }
@@ -774,8 +1133,14 @@ class BridgeProjectsRagHandler {
       if (sub == 'refine-asset' && m == 'POST') {
         final body = await BridgeHttp.readJsonBody(req);
         final field = (body['field'] ?? 'world_bible').toString();
+        if (_guard.isFieldLocked(proj.lockedFieldsJson, field)) {
+          final label = BridgeSafetyGuard.assetLabels[field] ?? field;
+          await BridgeHttp.sendError(res, 423, '「$label」已定稿锁定，禁止微调覆盖（请先解锁）');
+          return true;
+        }
         final cur = (body['current_content'] ?? '').toString();
         final inst = (body['instruction'] ?? '').toString();
+        final useWebSearch = body['enable_web_search'] == true;
         final settings = await _db.getSettings();
         final out = await _runTrackedTask(
           taskType: 'refine_asset',
@@ -792,6 +1157,7 @@ class BridgeProjectsRagHandler {
             temperature: 0.5,
             scene: 'project.refine_asset',
             sceneDetail: '《${proj.title}》$field',
+            enableWebSearch: useWebSearch,
           ),
         );
         final cleaned = ThinkTagStreamFilter.stripAll(out).trim();
@@ -816,6 +1182,15 @@ class BridgeProjectsRagHandler {
         };
         if (updatedProj != null) {
           await _db.updateProject(updatedProj);
+          if (cur.trim() != cleaned && const ['world_bible', 'character_matrix', 'total_outline', 'volume_outlines'].contains(field)) {
+            await _guard.markDownstreamDirty(
+              pid,
+              sourceType: 'asset',
+              sourceKey: field,
+              sourceLabel: BridgeSafetyGuard.assetLabels[field] ?? field,
+              newText: cleaned,
+            );
+          }
         }
         await BridgeHttp.sendJson(res, {'ok': true, 'field': field, 'content': cleaned, 'updated_at': now});
         return true;
@@ -854,7 +1229,7 @@ class BridgeProjectsRagHandler {
               {
                 'role': 'system',
                 'content':
-                    '你是起点白金级连载总编剧。请为作者连续规划紧凑单元章纲序列，控制波峰波谷节奏（每 2~3 章必有实质收获、奇观兑现或交锋爆发），杜绝水文与章章硬套打脸模板。\n严格输出合法 JSON：{"arc_theme":"本单元核心看点与情绪曲线","chapters":[{"chapter_num":1,"title":"章名","pacing_role":"立危铺垫|脑洞发育|奇观探索|群像日常|冲突交锋|收获变现|大高潮爆发|悬念转折","tension_score":7,"outline":"完整单章章纲(含章节类型、核心目标、信息差边界、下幕变现物品与3~4个完整大场次节点)"}]}',
+                    '你是起点白金级连载总编剧。请为作者连续规划紧凑单元章纲序列，控制波峰波谷节奏（每 2~3 章必有实质收获、奇观兑现或交锋爆发；默认 2,000~3,000 字/章、每章 2~3 个核心场景/节拍；只写态度转折与信息意图，禁硬预设装酷口号短台词与口头禅，涉设局栽赃须标反常破绽/信息差线索），杜绝水文与章章硬套打脸模板。\n严格输出合法 JSON：{"arc_theme":"本单元核心看点与情绪曲线","chapters":[{"chapter_num":1,"title":"章名","pacing_role":"立危铺垫|脑洞发育|奇观探索|群像日常|冲突交锋|收获变现|大高潮爆发|悬念转折","tension_score":7,"outline":"完整单章章纲(含章节类型、核心目标、信息差边界、下幕变现物品与3~4个完整大场次节点)"}]}',
               },
               {
                 'role': 'user',
@@ -870,6 +1245,25 @@ class BridgeProjectsRagHandler {
           final obj = BridgeHttp.extractJsonObject(raw);
           final list = (obj['chapters'] as List?) ?? [];
           final autoCreate = body['auto_create_chapters'] == true;
+          final overwriteExisting = body['overwrite_existing'] == true;
+          final existingChs = await _db.listChapters(pid);
+          final byNum = <int, Chapter>{for (final c in existingChs) c.chapterNum: c};
+          final rawDb = await _store.readyDb();
+          final lockById = <int, bool>{};
+          try {
+            final rows = await rawDb.rawQuery('SELECT id, is_locked, outline_locked FROM chapters WHERE project_id = ?', [pid]);
+            for (final r in rows) {
+              final rid = (r['id'] as num?)?.toInt() ?? 0;
+              final locked = ((r['is_locked'] as num?)?.toInt() ?? 0) != 0 || ((r['outline_locked'] as num?)?.toInt() ?? 0) != 0;
+              lockById[rid] = locked;
+            }
+          } catch (_) {
+            // Mobile schema may not yet include lock columns; treat as unlocked.
+          }
+          final createdChapters = <int>[];
+          final updatedChapters = <int>[];
+          final skippedLocked = <int>[];
+          final skippedExisting = <int>[];
           final outChs = <Map<String, dynamic>>[];
           for (int i = 0; i < list.length; i++) {
             final item = list[i];
@@ -879,14 +1273,37 @@ class BridgeProjectsRagHandler {
             final cout = (item['outline'] ?? '').toString();
             int cid = 0;
             if (autoCreate) {
-              final created = await _db.createChapter(Chapter(
-                projectId: pid,
-                chapterNum: cnum,
-                title: ctitle,
-                outline: cout,
-                updatedAt: _store.nowIso(),
-              ));
-              cid = created.id ?? 0;
+              final existing = byNum[cnum];
+              if (existing != null && existing.id != null) {
+                cid = existing.id!;
+                final isLocked = lockById[cid] == true;
+                final hasOutline = existing.outline.trim().isNotEmpty;
+                if (isLocked) {
+                  skippedLocked.add(cnum);
+                } else if (hasOutline && !overwriteExisting) {
+                  skippedExisting.add(cnum);
+                } else {
+                  final updated = existing.copyWith(
+                    title: existing.title.trim().isEmpty ? ctitle : existing.title,
+                    outline: cout,
+                    updatedAt: _store.nowIso(),
+                  );
+                  await _db.updateChapter(updated);
+                  byNum[cnum] = updated;
+                  updatedChapters.add(cnum);
+                }
+              } else {
+                final created = await _db.createChapter(Chapter(
+                  projectId: pid,
+                  chapterNum: cnum,
+                  title: ctitle,
+                  outline: cout,
+                  updatedAt: _store.nowIso(),
+                ));
+                cid = created.id ?? 0;
+                byNum[cnum] = created;
+                createdChapters.add(cnum);
+              }
             }
             outChs.add({
               'id': cid,
@@ -901,6 +1318,64 @@ class BridgeProjectsRagHandler {
             'arc_theme': (obj['arc_theme'] ?? '阶段剧情').toString(),
             'count': outChs.length,
             'chapters': outChs,
+            'created_chapters': createdChapters,
+            'updated_chapters': updatedChapters,
+            'skipped_locked': skippedLocked,
+            'skipped_existing': skippedExisting,
+          });
+          return true;
+        }
+        if (segs.length == 5 && segs[4] == 'clear-unlocked-outlines' && m == 'POST') {
+          final body = await BridgeHttp.readJsonBody(req);
+          final deleteEmpty = body['delete_empty_chapters'] == true;
+          final rawIds = (body['chapter_ids'] as List?) ?? const [];
+          final targetIds = rawIds.map((e) => int.tryParse('$e') ?? 0).where((e) => e > 0).toSet();
+          final rawNums = (body['chapter_numbers'] as List?) ?? const [];
+          final targetNums = rawNums.map((e) => int.tryParse('$e') ?? 0).where((e) => e > 0).toSet();
+          final chs = await _db.listChapters(pid);
+          final lockById = <int, bool>{};
+          try {
+            final rawDb = await _store.readyDb();
+            final lr = await rawDb.rawQuery('SELECT id, is_locked, outline_locked, content_locked FROM chapters WHERE project_id = ?', [pid]);
+            for (final r in lr) {
+              final id = (r['id'] as num?)?.toInt() ?? 0;
+              lockById[id] = ((r['is_locked'] as num?)?.toInt() ?? 0) != 0 || ((r['outline_locked'] as num?)?.toInt() ?? 0) != 0 || ((r['content_locked'] as num?)?.toInt() ?? 0) != 0;
+            }
+          } catch (_) {
+            // Mobile schema may not yet include lock columns.
+          }
+          final clearedChapters = <int>[];
+          final deletedChapters = <int>[];
+          final skippedLocked = <int>[];
+          final skippedHasContent = <int>[];
+          for (final ch in chs) {
+            final inScope = (targetIds.isEmpty && targetNums.isEmpty) || targetIds.contains(ch.id) || targetNums.contains(ch.chapterNum);
+            if (!inScope) continue;
+            if (lockById[ch.id] == true) {
+              skippedLocked.add(ch.chapterNum);
+              continue;
+            }
+            if (ch.content.trim().isNotEmpty) {
+              skippedHasContent.add(ch.chapterNum);
+              continue;
+            }
+            if (deleteEmpty) {
+              if (ch.id != null) await _db.deleteChapter(ch.id!);
+              deletedChapters.add(ch.chapterNum);
+            } else if (ch.outline.trim().isNotEmpty) {
+              await _db.updateChapter(ch.copyWith(outline: '', updatedAt: _store.nowIso()));
+              clearedChapters.add(ch.chapterNum);
+            }
+          }
+          await BridgeHttp.sendJson(res, {
+            'ok': true,
+            'mode': deleteEmpty ? 'delete_empty_chapters' : 'clear_outlines',
+            'cleared_count': clearedChapters.length,
+            'cleared_chapters': clearedChapters,
+            'deleted_count': deletedChapters.length,
+            'deleted_chapters': deletedChapters,
+            'skipped_locked': skippedLocked,
+            'skipped_has_content': skippedHasContent,
           });
           return true;
         }
@@ -912,9 +1387,55 @@ class BridgeProjectsRagHandler {
             await BridgeHttp.sendError(res, 404, '章节不存在');
             return true;
           }
+          if (segs.length == 6 && segs[5] == 'elements' && m == 'GET') {
+            try {
+              await BridgeHttp.sendJson(res, await _guard.analyzeChapterElements(pid, cid));
+            } on BridgeNotFoundException catch (e) {
+              await BridgeHttp.sendError(res, 404, e.message);
+            }
+            return true;
+          }
           if (segs.length == 5) {
             if (m == 'PUT') {
               final body = await BridgeHttp.readJsonBody(req);
+              final changedFields = <String>[
+                if (body.containsKey('title') && (body['title'] ?? '').toString() != ch.title) 'title',
+                if (body.containsKey('outline') && (body['outline'] ?? '').toString() != ch.outline) 'outline',
+                if (body.containsKey('content') && (body['content'] ?? '').toString() != ch.content) 'content',
+                if (body.containsKey('chapter_num') && (_asInt(body['chapter_num']) ?? ch.chapterNum) != ch.chapterNum) 'chapter_num',
+              ];
+              final lockErr = _guard.checkChapterLockReason(ch, changedFields);
+              if (lockErr != null) {
+                await BridgeHttp.sendError(res, 423, lockErr);
+                return true;
+              }
+              if (body['skip_post_check'] != true) {
+                if (changedFields.contains('content')) {
+                  final chk = await _guard.runPostCheck(
+                    pid,
+                    targetType: 'chapter_content',
+                    targetKey: '${ch.chapterNum}',
+                    oldText: ch.content,
+                    newText: (body['content'] ?? '').toString(),
+                  );
+                  if (chk['ok'] != true) {
+                    await BridgeHttp.sendError(res, 409, {'message': '保存前质量拦截：存在阻断级风险', 'issues': chk['issues']});
+                    return true;
+                  }
+                } else if (changedFields.contains('outline')) {
+                  final chk = await _guard.runPostCheck(
+                    pid,
+                    targetType: 'chapter_outline',
+                    targetKey: '${ch.chapterNum}',
+                    oldText: ch.outline,
+                    newText: (body['outline'] ?? '').toString(),
+                  );
+                  if (chk['ok'] != true) {
+                    await BridgeHttp.sendError(res, 409, {'message': '章纲保存前质量拦截：存在阻断级风险', 'issues': chk['issues']});
+                    return true;
+                  }
+                }
+              }
               final updated = ch.copyWith(
                 title: body.containsKey('title') ? (body['title'] ?? '').toString() : null,
                 outline: body.containsKey('outline') ? (body['outline'] ?? '').toString() : null,
@@ -925,6 +1446,15 @@ class BridgeProjectsRagHandler {
                 updatedAt: _store.nowIso(),
               );
               await _db.updateChapter(updated);
+              if (changedFields.contains('outline')) {
+                await _guard.markDownstreamDirty(
+                  pid,
+                  sourceType: 'chapter_outline',
+                  sourceKey: '$cid',
+                  sourceLabel: '第${ch.chapterNum}章细纲',
+                  newText: updated.outline,
+                );
+              }
               // Snapshot version history on content save
               if (body.containsKey('content') && updated.content.trim().isNotEmpty) {
                 final db = await _store.readyDb();
@@ -940,6 +1470,10 @@ class BridgeProjectsRagHandler {
               return true;
             }
             if (m == 'DELETE') {
+              if (ch.isLocked != 0 || ch.outlineLocked != 0 || ch.contentLocked != 0) {
+                await BridgeHttp.sendError(res, 423, '第${ch.chapterNum}章存在锁定保护，禁止删除（请先解锁）');
+                return true;
+              }
               await _db.deleteChapter(cid);
               await BridgeHttp.sendJson(res, {'ok': true});
               return true;
@@ -1070,6 +1604,11 @@ class BridgeProjectsRagHandler {
               return true;
             }
             if (segs.length == 7 && segs[6] == 'assemble' && m == 'POST') {
+              final lockErr = _guard.checkChapterLockReason(ch, const ['content']);
+              if (lockErr != null) {
+                await BridgeHttp.sendError(res, 423, lockErr);
+                return true;
+              }
               final rows = await db.query('chapter_scenes', where: 'chapter_id = ?', whereArgs: [cid], orderBy: 'scene_order ASC, id ASC');
               final merged = rows
                   .map((r) => (r['content'] ?? '').toString().trim())
@@ -1315,9 +1854,11 @@ class BridgeProjectsRagHandler {
       if (sub == 'entities') {
         if (segs.length == 4 && m == 'GET') {
           final cat = req.uri.queryParameters['category'] ?? '';
+          final incArch = req.uri.queryParameters['include_archived'] == 'true' || req.uri.queryParameters['include_archived'] == '1';
+          final archClause = incArch ? '' : ' AND COALESCE(is_archived, 0) = 0';
           final rows = cat.isNotEmpty
-              ? await db.query('entities', where: 'project_id = ? AND category = ?', whereArgs: [pid, cat], orderBy: 'id DESC')
-              : await db.query('entities', where: 'project_id = ?', whereArgs: [pid], orderBy: 'id DESC');
+              ? await db.query('entities', where: 'project_id = ? AND category = ?$archClause', whereArgs: [pid, cat], orderBy: 'id DESC')
+              : await db.query('entities', where: 'project_id = ?$archClause', whereArgs: [pid], orderBy: 'id DESC');
           await BridgeHttp.sendJson(res, rows);
           return true;
         }
@@ -1428,17 +1969,46 @@ class BridgeProjectsRagHandler {
         }
         if (segs.length == 5 && m == 'PUT') {
           final eid = int.tryParse(segs[4]) ?? 0;
+          final existing = (await db.query('entities', where: 'id = ? AND project_id = ?', whereArgs: [eid, pid], limit: 1)).firstOrNull;
+          if (existing == null) {
+            await BridgeHttp.sendError(res, 404, '实体不存在');
+            return true;
+          }
+          if (((existing['is_locked'] as num?)?.toInt() ?? 0) != 0) {
+            await BridgeHttp.sendError(res, 423, '实体「${existing['name']}」已锁定，禁止修改（请先解锁）');
+            return true;
+          }
           final body = await BridgeHttp.readJsonBody(req);
           final upd = <String, Object?>{'updated_at': _store.nowIso()};
-          for (final k in const ['name', 'aliases', 'category', 'status', 'trigger_keywords', 'description', 'last_updated_chapter']) {
+          for (final k in const ['name', 'aliases', 'category', 'status', 'trigger_keywords', 'description', 'last_updated_chapter', 'effective_chapter', 'is_archived']) {
             if (body.containsKey(k)) upd[k] = body[k];
           }
-          await db.update('entities', upd, where: 'id = ?', whereArgs: [eid]);
-          await BridgeHttp.sendJson(res, (await db.query('entities', where: 'id = ?', whereArgs: [eid])).first);
+          await db.update('entities', upd, where: 'id = ? AND project_id = ?', whereArgs: [eid, pid]);
+          final row = (await db.query('entities', where: 'id = ? AND project_id = ?', whereArgs: [eid, pid], limit: 1)).first;
+          if (body.containsKey('name') || body.containsKey('description') || body.containsKey('status')) {
+            await _guard.markDownstreamDirty(
+              pid,
+              sourceType: 'entity',
+              sourceKey: '$eid',
+              sourceLabel: '设定实体·${row['name']}',
+              newText: (row['description'] ?? '').toString(),
+            );
+          }
+          await BridgeHttp.sendJson(res, row);
           return true;
         }
         if (segs.length == 5 && m == 'DELETE') {
-          await db.delete('entities', where: 'id = ?', whereArgs: [int.tryParse(segs[4]) ?? 0]);
+          final eid = int.tryParse(segs[4]) ?? 0;
+          final existing = (await db.query('entities', where: 'id = ? AND project_id = ?', whereArgs: [eid, pid], limit: 1)).firstOrNull;
+          if (existing == null) {
+            await BridgeHttp.sendError(res, 404, '实体不存在');
+            return true;
+          }
+          if (((existing['is_locked'] as num?)?.toInt() ?? 0) != 0) {
+            await BridgeHttp.sendError(res, 423, '实体「${existing['name']}」已锁定，禁止删除（请先解锁）');
+            return true;
+          }
+          await db.delete('entities', where: 'id = ? AND project_id = ?', whereArgs: [eid, pid]);
           await BridgeHttp.sendJson(res, {'ok': true});
           return true;
         }
@@ -1465,8 +2035,46 @@ class BridgeProjectsRagHandler {
           await BridgeHttp.sendJson(res, (await db.query('entity_relations', where: 'id = ?', whereArgs: [id])).first);
           return true;
         }
+        if (segs.length == 5 && m == 'PUT') {
+          final rid = int.tryParse(segs[4]) ?? 0;
+          final body = await BridgeHttp.readJsonBody(req);
+          if (body.containsKey('source_name') || body.containsKey('target_name')) {
+            try {
+              final row = await _guard.upsertCharacterEdgeByName(
+                pid,
+                sourceName: (body['source_name'] ?? '').toString(),
+                targetName: (body['target_name'] ?? '').toString(),
+                relationType: (body['relation_type'] ?? '关联').toString(),
+                description: (body['description'] ?? '').toString(),
+                effectiveChapter: _asInt(body['effective_chapter']) ?? 0,
+                relationId: rid,
+              );
+              await BridgeHttp.sendJson(res, row);
+            } on ArgumentError catch (e) {
+              await BridgeHttp.sendError(res, 400, e.message);
+            }
+            return true;
+          }
+          final existing = (await db.query('entity_relations', where: 'id = ? AND project_id = ?', whereArgs: [rid, pid], limit: 1)).firstOrNull;
+          if (existing == null) {
+            await BridgeHttp.sendError(res, 404, '关系边不存在');
+            return true;
+          }
+          final upd = <String, Object?>{};
+          for (final k in const ['source_id', 'target_id', 'effective_chapter']) {
+            if (body.containsKey(k)) upd[k] = _asInt(body[k]) ?? existing[k];
+          }
+          for (final k in const ['relation_type', 'description']) {
+            if (body.containsKey(k)) upd[k] = (body[k] ?? '').toString();
+          }
+          if (upd.isNotEmpty) {
+            await db.update('entity_relations', upd, where: 'id = ? AND project_id = ?', whereArgs: [rid, pid]);
+          }
+          await BridgeHttp.sendJson(res, (await db.query('entity_relations', where: 'id = ? AND project_id = ?', whereArgs: [rid, pid])).first);
+          return true;
+        }
         if (segs.length == 5 && m == 'DELETE') {
-          await db.delete('entity_relations', where: 'id = ?', whereArgs: [int.tryParse(segs[4]) ?? 0]);
+          await db.delete('entity_relations', where: 'id = ? AND project_id = ?', whereArgs: [int.tryParse(segs[4]) ?? 0, pid]);
           await BridgeHttp.sendJson(res, {'ok': true});
           return true;
         }
@@ -2056,11 +2664,11 @@ class BridgeProjectsRagHandler {
         for (final rid in reportIds) {
           final r = repMap[rid];
           if (r == null) continue;
-          final lines = _extractFusionReportLines(r.reportJson);
+          final lines = extractFusionReportLines(r.reportJson);
           if (lines.isEmpty && r.synopsis.isNotEmpty) {
             lines.add('简介：${r.synopsis.length > 220 ? r.synopsis.substring(0, 220) : r.synopsis}');
           }
-          final conf = r.sourceMode == 'local_rag_fulltext' ? '高置信度·全文实拆' : (r.sourceMode == 'online_free_chapters' ? '中置信度·免费章实拆' : '低置信度·元数据推演');
+          final conf = r.sourceMode == 'local_rag_fulltext' ? '高置信度·全文实拆' : (r.sourceMode == 'online_free_chapters' ? '中置信度·免费章实拆' : '低置信度·元数据推演（仅参考题材与卖点切口，勿照搬推演细节）');
           snippets.add('【拆书报告·$conf】《${r.title}》（${r.category.isNotEmpty ? r.category : '未分类'}）:\n${lines.map((e) => '  - $e').join('\n')}');
           sourceTitles.add(r.title);
         }
@@ -2077,7 +2685,7 @@ class BridgeProjectsRagHandler {
           {
             'role': 'system',
             'content':
-                '你是起点/番茄金牌策划编辑，擅长「七分八股三分创新」的多书结构化杂交选题。\n1. 赛道解耦：允许种田发育/悬疑推理/情感日常/权谋博弈/脑洞等多元节奏，严禁向非打脸赛道强行套用打脸、装逼或系统面板公式。\n2. 结构化化学反应（拒绝A设定+B背景生硬拼贴）：须写清主骨架来源、金手指/核心机制的代价与上限约束、融合后新增的原创矛盾，以及黄金三章的关键节拍与毒点规避。\n3. 严禁捏造留存率、追读率、均订、榜首数据等虚构商业指标；viability_score 须客观分布在 60-95 区间。\n严格输出合法 JSON：{"proposals":[{"title":"书名","genre":"题材流派","logline":"一句话核心卖点","goldfinger":"核心机制/金手指（含规则、代价与上限约束）","conflict":"核心人物关系、新增原创矛盾与黄金三章钩子","fusion_notes":"融合拆解（主骨架来源 + 借用机制 + 新增化学反应 + 黄金三章关键节拍 + 毒点避坑）","viability_score":82,"risk_audit":"潜在题材冲突排雷与中后期崩盘预防建议"}]}',
+                fuseBooksSystemPrompt,
           },
           {
             'role': 'user',
@@ -2134,7 +2742,7 @@ class BridgeProjectsRagHandler {
           {
             'role': 'system',
             'content':
-                '你是起点/番茄金牌策划编辑。请在作者已有多本融合立项方案的基础上，严格按照作者的新要求进行定向二次迭代优化。\n核心约束：赛道解耦（勿向非打脸题材强塞打脸/装逼/系统公式）；金手指/机制须保留代价与上限约束；严禁捏造留存率/追读率/均订等虚构商业指标；返回与输入数量完全一致的方案数，并保留/更新 viability_score（60-95 客观区间）与 risk_audit。\n严格输出合法 JSON：{"proposals":[{"title":"书名","genre":"题材流派","logline":"一句话核心卖点","goldfinger":"核心机制/金手指（含代价与上限约束）","conflict":"核心人物关系、原创矛盾与黄金三章钩子","fusion_notes":"融合拆解（保留并更新融合元素、三章关键节拍与本次微调亮点）","viability_score":82,"risk_audit":"潜在题材冲突排雷与中后期崩盘预防建议"}]}',
+                fusionRefineSystemPrompt,
           },
           {
             'role': 'user',
@@ -2461,7 +3069,7 @@ class BridgeProjectsRagHandler {
             {
               'role': 'system',
               'content':
-                  '你是职业网文去 AI 味精修编辑。保留原有全部剧情与人物称呼口癖，消除心理播报、套壳神态、廉价比喻与三连短句排比，拆短超长段，结尾定格在动作或台词上。直接输出精修后正文。',
+                  '你是职业网文去 AI 味精修编辑。保留原有全部剧情与人物称呼语气，消除心理播报、抽象叠词（无边/极致/深入骨髓）、叠用比喻（同句只留最准一个）、套壳神态、关联词复读与排比流水（一略一详合并，非面板清单融入动作对话），给连续光秃短对话穿插动作神态并合并“嗯/啊/是吗/然后呢”水词，把电报式碎句对话改回自然口语并柔化非关键背景的过度精确数字；慎用破折号、补全对话双引号与换人另起段、统一中文全角标点清理句中空格与装饰符号、修复碎段与半句乱分行，拆短超长段，结尾在完整句处定格在动作或台词上。直接输出精修后正文。',
             },
             {'role': 'user', 'content': '问题清单：${body['issues_summary'] ?? ''}\n\n原文：\n${body['text'] ?? ''}'},
           ];
@@ -2481,7 +3089,7 @@ class BridgeProjectsRagHandler {
               'role': 'system',
               'content':
                   '你是职业网文极速节拍写作助手。\n'
-                  '根据光标处节拍指令无缝衔接上下文写出 150~350 字高质感正文（情绪落到具体动作与物件反馈，禁心理播报、廉价比喻与升华结尾；直接输出正文）。',
+                  '根据光标处节拍指令无缝衔接上下文写出 150~350 字高质感正文（情绪落到具体动作与物件反馈，比喻只留最准一个、忌叠词/排比流水/光秃短对话堆砌/非面板清单罗列，全角双引号换人另起段不乱分行，禁心理播报与升华结尾；直接输出正文）。',
             },
             {
               'role': 'user',
@@ -2538,7 +3146,7 @@ class BridgeProjectsRagHandler {
               'content':
                   '你是职业网文白金主笔，每次只精写当前指定一拍正文。\n'
                   
-                  '严格遵守本拍角色认知边界与脱敏止步线，绝不抢写后续节拍、重复上拍末尾已完成动作或无故复原已掉落/损坏/消耗物品；结尾必须是完整句（禁半句截断），情绪转为动作与物件反馈，禁心理播报与升华结尾，直接输出正文。',
+                  '严格遵守本拍角色认知边界与脱敏止步线，绝不抢写后续节拍、重复上拍末尾已完成动作或无故复原已掉落/损坏/消耗物品；结尾必须是完整句（禁半句截断或乱分行），情绪转为动作与物件反馈，比喻只留最准一个、忌关联词复读与非面板清单罗列、短对话穿插动作神态、慎用破折号并统一全角双引号换人分段，禁心理播报与升华结尾，直接输出正文。',
             },
             {
               'role': 'user',
@@ -2690,10 +3298,10 @@ class BridgeProjectsRagHandler {
       final sel = (body['selected_text'] ?? '').toString();
       final selLen = sel.trim().length;
       final actionPrompts = <String, String>{
-        'expand_detail': '请对【选中片段】进行自然流畅的场景交互与剧情张力扩写（约原长 1.8~2.5 倍）：把情绪转化为干脆动作、台词交锋与剧情推进，严禁硬塞反复端茶/前踏半寸等微距凑字动作、无意义精密小数或 AI 味套壳词；严格控制字数上限，短选区不发散注水。',
-        'add_reaction': '请在【选中片段】之后或之中自然融入一段【配角震惊反应链】（由轻视→诧异→震撼→台词或动作反馈），切忌使用“倒吸一口凉气/全场哗然”等工具人模板；严格控制字数上限，避免凑字注水或过度发散。',
-        'shorten_pace': '请对【选中片段】进行极致精简与提速（缩短为原长 50%~70%）：砍掉多余形容词与心理废话，全部换成短句与强动词。',
-        'rewrite_variants': '请保留【选中片段】的核心剧情信息，用完全不同的叙事切入点重写本段。',
+        'expand_detail': '请对【选中片段】进行自然流畅的场景交互与剧情张力扩写（约原长 1.8~2.5 倍）：把情绪转化为干脆动作、带神态衔接的台词交锋与剧情推进，严禁硬塞反复端茶/前踏半寸等微距凑字动作、叠用比喻、非面板参数清单、连续光秃短对话或非关键背景的精确数字，保持全角标点不乱分行，杜绝 AI 味套壳词；严格控制字数上限，短选区不发散注水。',
+        'add_reaction': '请在【选中片段】之后或之中自然融入一段【配角震惊反应链】（由轻视→诧异→震撼→台词或动作反馈），切忌使用“倒吸一口凉气/全场哗然”等工具人模板及排比流水短句；严格控制字数上限，避免凑字注水或过度发散。',
+        'shorten_pace': '请对【选中片段】进行极致精简与提速（缩短为原长 50%~70%）：砍掉多余形容词、叠用比喻、水词与心理废话，保留最准画面与强动词。',
+        'rewrite_variants': '请保留【选中片段】的核心剧情信息，用完全不同的叙事切入点重写本段，避免关联词复读、句式排比与剧本式念台词。',
         'check_conflict': '请核对【选中片段】是否与【动态世界书设定】或上下文逻辑冲突（战力/人设/信息差），直接输出简洁的核查结论与修改建议。',
       };
       final actPrompt = actionPrompts[act] ?? actionPrompts['rewrite_variants']!;
@@ -2866,10 +3474,10 @@ class BridgeProjectsRagHandler {
               'content':
                   '你是顶级网文群像编剧，正在「小黑屋对话飙戏沙盒」中演练高质量对手戏。\n'
                   '要求：\n'
-                  '1. 严格区分角色语言风格、口癖、身份称呼与潜台词；\n'
-                  '2. 对话紧扣冲突推进，仅在剧情或姿态真实变化时穿插关键动作，勿每轮机械强加重复手部小动作，砍掉无意义的“他冷笑道”；\n'
+                  '1. 严格区分角色语言风格、语气节奏、身份称呼与潜台词（一般人物勿强加固定口头禅）；\n'
+                  '2. 长短句结合、由对话意图与立场交锋推进场面：在合适轮次穿插贴合处境的神态、动作或场景细节，合并“嗯/啊/是吗/然后呢”纯过渡水词，避免连续光秃念剧本式短对话；严禁每轮机械强加重复手部小动作，砍掉无意义的“他冷笑道”；\n'
                   '3. 严格遵守信息差：不知道底牌的角色只能按自己的误判试探与施压；\n'
-                  '4. 直接输出可直接拼入小说正文的高质感对话段落，不要加剧本式角色冒号前缀。',
+                  '4. 全用中文全角双引号且换人说话必另起一段，慎用破折号；直接输出可直接拼入小说正文的高质感对话段落，不要加剧本式角色冒号前缀。',
             },
             {
               'role': 'user',
@@ -2949,7 +3557,7 @@ class BridgeProjectsRagHandler {
           [
             {
               'role': 'system',
-              'content': '你是职业网文白金作家，正在进行高质量分拍正文扩写。\n情绪必须落到具体动作、生理反应与物件反馈，禁心理播报、廉价比喻与升华尾巴，严格按 user 指定的字数与视角要求直接输出正文。',
+              'content': '你是职业网文白金作家，正在进行高质量分拍正文扩写。\n情绪必须落到具体动作、生理反应与物件反馈，比喻只留最准一个、忌叠词/关联词复读/排比短句/非面板清单罗列/光秃短对话堆砌，全角双引号换人另起段不乱分行，禁心理播报与升华尾巴，严格按 user 指定的字数与视角要求直接输出正文。',
             },
             {
               'role': 'user',
@@ -3013,7 +3621,7 @@ class BridgeProjectsRagHandler {
               'role': 'system',
               'content':
                   '你是三席位联合职业网文审稿总监（一致性审计官 + 试读评审团 + 声纹督察）。\n'
-                  '【客观评分铁律】：严禁无脑吹捧，也严禁为了压分硬凑莫须有的毒点！逻辑严密、节奏流畅且无明显 AI 味的优质稿可直接给 85~95 分放行（patches 留空）；有真实硬伤或套壳词再给精准局部替换补丁。严格返回 JSON 对象：\n'
+                  '【客观评分铁律】：严禁无脑吹捧，也严禁为了压分硬凑莫须有的毒点！逻辑严密、节奏流畅且无明显 AI 味的优质稿可直接给 85~95 分放行（patches 留空）；有真实硬伤或套壳词、叠用比喻、关联词复读/排比短句、光秃短对话堆砌或破折号/缺引号/乱分行排版问题再给精准局部替换补丁。严格返回 JSON 对象：\n'
                   '{"scores":{"logic":82,"thrill":82,"craft":82,"retention":82,"voice":82},'
                   '"critic_issues":[{"severity":"high|medium","detail":"具体问题","fix":"修改方向"}],'
                   '"reader_comments":[{"persona":"老白追更党","score":82,"comment":"点评"},{"persona":"细节考据党","score":82,"comment":"点评"},{"persona":"试读编辑","score":82,"comment":"点评"}],'
@@ -3162,35 +3770,45 @@ class BridgeProjectsRagHandler {
   }
 
 
-  List<String> _extractFusionReportLines(String reportJson) {
+  static const String fuseBooksSystemPrompt =
+      '你是起点/番茄金牌策划编辑，擅长「七分八股三分创新」的多书结构化杂交选题。\n1. 赛道解耦：允许种田发育/悬疑推理/情感日常/权谋博弈/脑洞等多元节奏，严禁向非打脸赛道强行套用打脸、装逼或系统面板公式。\n2. 结构化化学反应（拒绝A设定+B背景生硬拼贴）：须写清主骨架来源、金手指/核心机制的代价与上限约束、融合后新增的原创矛盾，以及黄金三章的关键节拍与毒点规避。\n3. 原创去重/严禁照搬（红线）：只允许融合参考书的抽象机制、节奏周期、情绪引擎与冲突模型，严禁照搬或沿用任何参考书的主角名、配角名、势力/宗门/家族名、地名、标志性道具/功法名或 1:1 桥段/人物关系；所有新书命名与设定必须独立原创，若发现撞名或过度相似须主动改写并在 risk_audit 中标注。\n4. 严禁捏造留存率、追读率、均订、榜首数据等虚构商业指标；viability_score 须客观分布在 60-95 区间。\n严格输出合法 JSON：{"proposals":[{"title":"书名","genre":"题材流派","logline":"一句话核心卖点","goldfinger":"核心机制/金手指（含规则、代价与上限约束）","conflict":"核心人物关系、新增原创矛盾与黄金三章钩子","fusion_notes":"融合拆解（主骨架来源 + 借用机制 + 新增化学反应 + 黄金三章关键节拍 + 毒点避坑）","viability_score":82,"risk_audit":"潜在题材冲突排雷、原创去重核查与中后期崩盘预防建议"}]}';
+
+  static const String fusionRefineSystemPrompt =
+      '你是起点/番茄金牌策划编辑。请在作者已有多本融合立项方案的基础上，严格按照作者的新要求进行定向二次迭代优化。\n核心约束：赛道解耦（勿向非打脸题材强塞打脸/装逼/系统公式）；金手指/机制须保留代价与上限约束；原创去重/严禁照搬（红线）：只允许保留参考书的抽象机制、节奏周期、情绪引擎与冲突模型，严禁照搬或沿用任何参考书的主角名、配角名、势力/宗门/家族名、地名、标志性道具/功法名或 1:1 桥段/人物关系，若原方案残留任何参考书专名或近似设定须主动改写并在 risk_audit 中明确标出；严禁捏造留存率/追读率/均订等虚构商业指标；返回与输入数量完全一致的方案数，并保留/更新 viability_score（60-95 客观区间）与 risk_audit。\n严格输出合法 JSON：{"proposals":[{"title":"书名","genre":"题材流派","logline":"一句话核心卖点","goldfinger":"核心机制/金手指（含代价与上限约束）","conflict":"核心人物关系、原创矛盾与黄金三章钩子","fusion_notes":"融合拆解（保留并更新融合元素、三章关键节拍与本次微调亮点）","viability_score":82,"risk_audit":"潜在题材冲突排雷、原创去重核查与中后期崩盘预防建议"}]}';
+
+  static String _clipFusionText(String s, int maxLen) =>
+      s.length > maxLen ? s.substring(0, maxLen) : s;
+
+  static List<String> extractFusionReportLines(String reportJson) {
     if (reportJson.trim().isEmpty) return [];
     try {
       final dec = jsonDecode(reportJson);
       if (dec is! Map) return [];
       final lines = <String>[];
       final verdict = (dec['summary_verdict'] ?? '').toString().trim();
-      if (verdict.isNotEmpty) lines.add('核心商业判断：${verdict.length > 220 ? verdict.substring(0, 220) : verdict}');
+      if (verdict.isNotEmpty) lines.add('核心商业判断：${_clipFusionText(verdict, 220)}');
       final pkg = dec['commercial_packaging'];
       if (pkg is Map) {
-        final ll = (pkg['logline'] ?? '').toString().trim();
+        final ll = _clipFusionText((pkg['logline'] ?? '').toString().trim(), 140);
         final gg = (pkg['goldfinger_grade'] ?? '').toString().trim();
-        final gl = (pkg['goldfinger_loop'] ?? '').toString().trim();
+        final gl = _clipFusionText((pkg['goldfinger_loop'] ?? '').toString().trim(), 220);
         if (ll.isNotEmpty || gl.isNotEmpty) lines.add('卖点与金手指：$ll | $gg $gl');
       }
       final wc = dec['world_and_characters'];
       if (wc is Map) {
-        final pr = (wc['protagonist_profile'] ?? '').toString().trim();
-        final wh = (wc['world_hook'] ?? '').toString().trim();
-        if (pr.isNotEmpty || wh.isNotEmpty) lines.add('人设与世界观：$pr | $wh');
+        final pr = _clipFusionText((wc['protagonist_profile'] ?? '').toString().trim(), 160);
+        final wh = _clipFusionText((wc['world_hook'] ?? '').toString().trim(), 160);
+        if (pr.isNotEmpty) lines.add('原型参考（仅抽象功能，禁照搬姓名/原设定）：$pr');
+        if (wh.isNotEmpty) lines.add('世界框架参考（仅抽象层级与约束，禁照搬专名/地图）：$wh');
       }
       final pc = dec['pacing_and_expectation'];
       if (pc is Map) {
-        final cy = (pc['climax_cycle'] ?? '').toString().trim();
+        final cy = _clipFusionText((pc['climax_cycle'] ?? '').toString().trim(), 180);
         if (cy.isNotEmpty) lines.add('节奏周期：$cy');
       }
       final fm = dec['reusable_formulas'];
       if (fm is List && fm.isNotEmpty) {
-        final items = fm.take(3).map((e) => e.toString().trim()).where((e) => e.isNotEmpty).toList();
+        final items = fm.take(3).map((e) => _clipFusionText(e.toString().trim(), 120)).where((e) => e.isNotEmpty).toList();
         if (items.isNotEmpty) lines.add('可复用公式：${items.join('；')}');
       }
       final rfa = dec['reader_feedback_audit'];
@@ -3198,7 +3816,7 @@ class BridgeProjectsRagHandler {
         final pp = <String>[];
         for (final item in (rfa['poison_points'] as List).take(4)) {
           final txt = item is Map ? (item['issue'] ?? item['desc'] ?? item['title'] ?? '').toString().trim() : item.toString().trim();
-          if (txt.isNotEmpty) pp.add(txt.length > 90 ? txt.substring(0, 90) : txt);
+          if (txt.isNotEmpty) pp.add(_clipFusionText(txt, 90));
         }
         if (pp.isNotEmpty) lines.add('读者毒点避坑：${pp.join('；')}');
       }

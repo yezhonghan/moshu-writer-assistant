@@ -19,7 +19,9 @@ import {
   Fingerprint,
   FolderOutput,
   Globe2,
+  History,
   ListTree,
+  Lock,
   Loader2,
   MessageSquarePlus,
   MoreHorizontal,
@@ -32,13 +34,16 @@ import {
   Search,
   Send,
   ShieldAlert,
+  ShieldCheck,
+  Unlock,
   Sparkles,
   Trash2,
   Upload,
   Users,
   Wand2,
+  X,
 } from 'lucide-react';
-import { aiHistoryApi, api, graphApi, proApi, sceneApi, streamSSE, trendsApi, v4Api } from '../api';
+import { ApiError, aiHistoryApi, api, graphApi, guardApi, proApi, sceneApi, streamSSE, trendsApi, v4Api } from '../api';
 import {
   clearGachaBgError,
   consumeGachaBgToast,
@@ -48,12 +53,21 @@ import {
   subscribeGachaBg,
 } from './GachaWorkshopModal';
 import { MarkdownViewer } from './MarkdownViewer';
+import {
+  CharacterCardsView,
+  TotalOutlineLanesView,
+  VolumeStoryCardsView,
+  WorldBibleWikiView,
+} from './AssetStructuredViews';
 import { PacingWavePanel } from './PacingWavePanel';
 import { ResizableTwoColumns } from './ResizableColumns';
 import { AiHistoryBar } from './ui/AiHistoryBar';
+import { HistoryDiffModal } from './ui/HistoryDiffModal';
+import { SafetyGuardModal, type SafetyGuardModalMode } from './ui/SafetyGuardModal';
+import { CharacterNetworkGraphModal } from './CharacterNetworkGraphModal';
 import { ModalShell } from './ui/ModalShell';
 import { toast as globalToast } from '../utils/toast';
-import type {
+import type { GuardBatchSnapshot, GuardImpactPreviewResult, GuardPostCheckResult, GuardStatus,
   AiGenerationHistoryItem,
   AuthorExemplar,
   Chapter,
@@ -180,17 +194,46 @@ const ASSET_META: Record<
   },
 };
 
+function mergeFreshProjectState(
+  prev: NovelProject,
+  fresh: NovelProject,
+  opts?: { assetKey?: keyof NovelProject; assetFallback?: string; syncUpdatedAt?: boolean },
+): NovelProject {
+  const next: NovelProject = {
+    ...prev,
+    chapters: fresh.chapters,
+    dirty_fields_json: fresh.dirty_fields_json,
+    locked_fields_json: fresh.locked_fields_json,
+    ...(opts?.syncUpdatedAt === false ? {} : { updated_at: fresh.updated_at }),
+  };
+  if (opts?.assetKey) {
+    const k = opts.assetKey;
+    const raw = fresh[k];
+    (next as unknown as Record<string, unknown>)[k as string] =
+      (typeof raw === 'string' && raw) ? raw : (opts.assetFallback ?? raw ?? '');
+  }
+  return next;
+}
+
 export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWriter, outlineDeepLink, onConsumeOutlineDeepLink }: Props) {
   const [projects, setProjects] = useState<NovelProject[]>([]);
   const [project, setProject] = useState<NovelProject | null>(null);
   const [tab, setTab] = useState<AssetTab>('world_bible');
   const [extraInstruction, setExtraInstruction] = useState('');
+  const [showInstrModal, setShowInstrModal] = useState(false);
+  const [instrDraft, setInstrDraft] = useState('');
   const [styleExtractTarget, setStyleExtractTarget] = useState<'all' | StyleSceneKey>('all');
   const [activeStyleScene, setActiveStyleScene] = useState<StyleSceneKey>('global');
   const [styleStreamRaw, setStyleStreamRaw] = useState('');
   const [generating, setGenerating] = useState(false);
   const [activeStageId, setActiveStageId] = useState<string | null>(null);
   const [batchGenerating, setBatchGenerating] = useState(false);
+  const [batchOverwriteExisting, setBatchOverwriteExisting] = useState(false);
+  const [clearingOutlines, setClearingOutlines] = useState(false);
+  const [selectedChapterIds, setSelectedChapterIds] = useState<number[]>([]);
+  const [showBatchClearModal, setShowBatchClearModal] = useState(false);
+  const [batchClearMode, setBatchClearMode] = useState<'clear_outlines' | 'delete_empty_chapters'>('clear_outlines');
+  const [batchClearScope, setBatchClearScope] = useState<{ label: string; chapterNumbers?: number[]; chapterIds?: number[] } | null>(null);
 
   // Smart Import modal state
   const [showImport, setShowImport] = useState(false);
@@ -226,22 +269,62 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
     return unsubscribe;
   }, []);
 
-  // Conversational 5-step Architect Chat state
+  // Conversational 5-step Architect Chat state (draft persisted in localStorage, non-locking modal)
+  const ARCH_DRAFT_KEY = 'moshu_arch_chat_draft_v1';
+  const ARCH_DEFAULT_GREETING: ChatTurn = {
+    role: 'assistant',
+    content:
+      '你好！我是你的金牌策划编辑。我们可以像聊天一样把新书的「核心卖点与金手指 → 世界观 → 人物网 → 天地双线总纲 → 黄金三章」一步步聊透。\n\n请先告诉我：你想写什么题材、主角大概是什么人设，或者你脑子里现在最想写的一个名场面是什么？',
+  };
+  const loadArchDraft = () => {
+    try {
+      const raw = window.localStorage.getItem(ARCH_DRAFT_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { genre?: string; messages?: ChatTurn[]; mode?: 'minimal' | 'full' };
+      if (parsed && Array.isArray(parsed.messages) && parsed.messages.length > 0) {
+        return parsed;
+      }
+    } catch {}
+    return null;
+  };
   const [showArchChat, setShowArchChat] = useState(false);
-  const [archGenre, setArchGenre] = useState('玄幻');
-  const [archMessages, setArchMessages] = useState<ChatTurn[]>([
-    {
-      role: 'assistant',
-      content:
-        '你好！我是你的金牌策划编辑。我们可以像聊天一样把新书的「核心卖点与金手指 → 世界观 → 人物网 → 天地双线总纲 → 黄金三章」一步步聊透。\n\n请先告诉我：你想写什么题材、主角大概是什么人设，或者你脑子里现在最想写的一个名场面是什么？',
-    },
-  ]);
+  const [archGenre, setArchGenre] = useState<string>(() => loadArchDraft()?.genre || '玄幻');
+  const [archMode, setArchMode] = useState<'minimal' | 'full'>(() => (loadArchDraft()?.mode === 'full' ? 'full' : 'minimal'));
+  const readWebSearchPref = (key: string): boolean => {
+    try {
+      return window.localStorage.getItem(key) === 'true';
+    } catch {
+      return false;
+    }
+  };
+  const saveWebSearchPref = (key: string, val: boolean) => {
+    try {
+      window.localStorage.setItem(key, val ? 'true' : 'false');
+    } catch {}
+  };
+  const [archWebSearch, setArchWebSearch] = useState<boolean>(() => readWebSearchPref('moshu:web_search:arch'));
+  useEffect(() => { saveWebSearchPref('moshu:web_search:arch', archWebSearch); }, [archWebSearch]);
+  const [archConfirmOpen, setArchConfirmOpen] = useState(false);
+  const [archMessages, setArchMessages] = useState<ChatTurn[]>(() => loadArchDraft()?.messages || [ARCH_DEFAULT_GREETING]);
   const [archInput, setArchInput] = useState('');
   const [archLoading, setArchLoading] = useState(false);
   const [archCommitting, setArchCommitting] = useState(false);
   const [archError, setArchError] = useState('');
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        ARCH_DRAFT_KEY,
+        JSON.stringify({ genre: archGenre, messages: archMessages, mode: archMode })
+      );
+    } catch {}
+  }, [archGenre, archMessages, archMode]);
   const [saving, setSaving] = useState(false);
-  const [assetViewMode, setAssetViewMode] = useState<'visual' | 'edit'>('visual');
+  const [assetViewMode, setAssetViewMode] = useState<'structured' | 'visual' | 'edit'>('structured');
+  const [assetSearchQuery, setAssetSearchQuery] = useState('');
+  useEffect(() => {
+    setAssetSearchQuery('');
+    setPreviewingSnapshot(null);
+  }, [tab]);
   const [projectSearch, setProjectSearch] = useState('');
   const [projectActionsOpen, setProjectActionsOpen] = useState(false);
 
@@ -254,6 +337,33 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
   const [packagingHistory, setPackagingHistory] = useState<AiGenerationHistoryItem[]>([]);
   const [activePackagingHistId, setActivePackagingHistId] = useState<number | null>(null);
   const [assetSnapshots, setAssetSnapshots] = useState<AiGenerationHistoryItem[]>([]);
+  const [previewingSnapshot, setPreviewingSnapshot] = useState<{
+    id: number;
+    createdAt: string;
+    prePreviewContent: string;
+  } | null>(null);
+  const [showCharModeModal, setShowCharModeModal] = useState(false);
+  const [webSearchOptIn, setWebSearchOptIn] = useState<boolean>(() => readWebSearchPref('moshu:web_search:assets'));
+  const [entityRefineWebSearch, setEntityRefineWebSearch] = useState<boolean>(() => readWebSearchPref('moshu:web_search:entity_refine'));
+  const [wizWebSearch, setWizWebSearch] = useState<boolean>(() => readWebSearchPref('moshu:web_search:wizard'));
+  useEffect(() => { saveWebSearchPref('moshu:web_search:assets', webSearchOptIn); }, [webSearchOptIn]);
+  useEffect(() => { saveWebSearchPref('moshu:web_search:entity_refine', entityRefineWebSearch); }, [entityRefineWebSearch]);
+  useEffect(() => { saveWebSearchPref('moshu:web_search:wizard', wizWebSearch); }, [wizWebSearch]);
+  useEffect(() => {
+    setPreviewingSnapshot(null);
+  }, [project?.id]);
+  const [assetHistoryOpen, setAssetHistoryOpen] = useState(false);
+  const [guardStatus, setGuardStatus] = useState<GuardStatus | null>(null);
+  const [guardModalOpen, setGuardModalOpen] = useState(false);
+  const [guardModalMode, setGuardModalMode] = useState<SafetyGuardModalMode>('snapshots');
+  const [guardImpact, setGuardImpact] = useState<GuardImpactPreviewResult | null>(null);
+  const [guardImpactLoading, setGuardImpactLoading] = useState(false);
+  const [guardPostCheck, setGuardPostCheck] = useState<GuardPostCheckResult | null>(null);
+  const [guardPendingSave, setGuardPendingSave] = useState<(() => Promise<void>) | null>(null);
+  const [guardSnapshots, setGuardSnapshots] = useState<GuardBatchSnapshot[]>([]);
+  const [guardSnapshotsLoading, setGuardSnapshotsLoading] = useState(false);
+  const [assetHistorySaving, setAssetHistorySaving] = useState(false);
+  const [assetHistoryRestoring, setAssetHistoryRestoring] = useState(false);
   const [styleSamples, setStyleSamples] = useState('');
   const [auditPanelWidth, setAuditPanelWidth] = useState<number>(() => {
     try {
@@ -562,6 +672,10 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
     setDirtyTabs({});
     const chapters = detail.chapters || [];
     setNewChNum(chapters.length > 0 ? chapters[chapters.length - 1].chapter_num + 1 : 1);
+    setSelectedChapterIds((prev) => {
+      const alive = new Set(chapters.map((c) => c.id));
+      return prev.filter((id) => alive.has(id));
+    });
     setSelectedChapter((prev) => {
       if (chapters.length === 0) return null;
       if (!prev) return chapters[0];
@@ -629,7 +743,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
       return;
     }
     try {
-      const res = await aiHistoryApi.list({ kind: `asset_snapshot:${assetField}`, project_id: pid, limit: 12 });
+      const res = await aiHistoryApi.list({ kind: `asset_snapshot:${assetField}`, project_id: pid, limit: 30 });
       if (mountedRef.current) setAssetSnapshots(res.items || []);
     } catch {
       // non-fatal
@@ -645,17 +759,38 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
     const curTab = tab;
     void refreshAssetSnapshots(pid, curTab);
     if (generating || refiningAsset || dirtyTabs[curTab]) return;
-    if (!["world_bible", "character_matrix", "total_outline", "volume_outlines", "style_fingerprint"].includes(curTab)) return;
-    const assetKey = curTab as "world_bible" | "character_matrix" | "total_outline" | "volume_outlines" | "style_fingerprint";
+    const isAssetTab = ["world_bible", "character_matrix", "total_outline", "volume_outlines", "style_fingerprint"].includes(curTab);
+    if (!isAssetTab && curTab !== "chapters") return;
+    const assetKey = isAssetTab ? (curTab as "world_bible" | "character_matrix" | "total_outline" | "volume_outlines" | "style_fingerprint") : null;
     let cancelled = false;
+    const chaptersSig = (chs?: Chapter[]) =>
+      (chs || []).map((c) => `${c.id}:${c.chapter_num}:${c.title}:${c.updated_at}:${(c.outline || "").length}:${c.word_count}:${c.dirty_flag || 0}`).join("|");
     api.getProject(pid).then((fresh) => {
       if (cancelled || !mountedRef.current) return;
       setProject((prev) => {
         if (!prev || prev.id !== pid) return prev;
-        if (dirtyTabs[assetKey]) return prev;
-        const freshVal = fresh[assetKey] || "";
-        if ((prev[assetKey] || "") === freshVal && (prev.updated_at || "") === (fresh.updated_at || "")) return prev;
-        return { ...prev, [assetKey]: freshVal, updated_at: fresh.updated_at };
+        const chChanged = chaptersSig(prev.chapters) !== chaptersSig(fresh.chapters);
+        const metaChanged =
+          (prev.dirty_fields_json || "") !== (fresh.dirty_fields_json || "") ||
+          (prev.locked_fields_json || "") !== (fresh.locked_fields_json || "");
+        if (assetKey) {
+          if (dirtyTabs[assetKey]) {
+            if (!chChanged && !metaChanged) return prev;
+            return mergeFreshProjectState(prev, fresh, { syncUpdatedAt: false });
+          }
+          const freshVal = fresh[assetKey] || "";
+          if (
+            (prev[assetKey] || "") === freshVal &&
+            (prev.updated_at || "") === (fresh.updated_at || "") &&
+            !chChanged &&
+            !metaChanged
+          ) {
+            return prev;
+          }
+          return mergeFreshProjectState(prev, fresh, { assetKey, assetFallback: freshVal });
+        }
+        if (!chChanged && !metaChanged && (prev.updated_at || "") === (fresh.updated_at || "")) return prev;
+        return mergeFreshProjectState(prev, fresh);
       });
     }).catch(() => {});
     return () => { cancelled = true; };
@@ -746,21 +881,215 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
     return () => window.clearTimeout(timer);
   }, [showGraphModal, project?.id, graphChapterNum]);
 
-  const handleSaveAsset = useCallback(async () => {
+  const refreshGuardStatus = useCallback(async (pid: number) => {
+    try {
+      const st = await guardApi.getStatus(pid);
+      if (mountedRef.current) setGuardStatus(st);
+    } catch {
+      // ignore non-blocking guard status refresh failure
+    }
+  }, []);
+
+  useEffect(() => {
+    if (project?.id) {
+      void refreshGuardStatus(project.id);
+    } else {
+      setGuardStatus(null);
+    }
+  }, [project?.id, refreshGuardStatus]);
+
+  const handleToggleAssetLock = useCallback(
+    async (field: string) => {
+      if (!project) return;
+      const isCurrentlyLocked = Boolean(guardStatus?.locked_fields?.includes(field));
+      try {
+        await guardApi.setLock(project.id, {
+          target_type: 'asset',
+          field,
+          locked: !isCurrentlyLocked,
+        });
+        await refreshGuardStatus(project.id);
+        showToast(!isCurrentlyLocked ? '已锁定该设定（拦截误改与 AI 覆盖）' : '已解除锁定');
+      } catch (e) {
+        showToast((e as Error).message || '锁定状态切换失败');
+      }
+    },
+    [project, guardStatus?.locked_fields, refreshGuardStatus]
+  );
+
+  const handleToggleChapterLock = useCallback(
+    async (ch: Chapter, scope: 'all' | 'outline' | 'content' = 'outline') => {
+      if (!project) return;
+      const isCurrentlyLocked =
+        scope === 'outline'
+          ? Boolean(ch.outline_locked || ch.is_locked)
+          : scope === 'content'
+            ? Boolean(ch.content_locked || ch.is_locked)
+            : Boolean(ch.is_locked);
+      try {
+        await guardApi.setLock(project.id, {
+          target_type: 'chapter',
+          target_id: ch.id,
+          locked: !isCurrentlyLocked,
+          scope,
+        });
+        await loadProjectDetail(project.id);
+        await refreshGuardStatus(project.id);
+        showToast(!isCurrentlyLocked ? `已锁定第${ch.chapter_num}章${scope === 'outline' ? '细纲' : ''}` : `已解锁第${ch.chapter_num}章`);
+      } catch (e) {
+        showToast((e as Error).message || '章节锁定切换失败');
+      }
+    },
+    [project, refreshGuardStatus]
+  );
+
+  const handlePreviewAssetImpact = useCallback(
+    async (field: string) => {
+      if (!project) return;
+      const text = String((project as unknown as Record<string, unknown>)[field] || '');
+      setGuardModalMode('impact');
+      setGuardModalOpen(true);
+      setGuardImpact(null);
+      setGuardImpactLoading(true);
+      try {
+        const res = await guardApi.previewImpact(project.id, {
+          target_type: 'asset',
+          target_key: field,
+          new_text: text,
+        });
+        setGuardImpact(res);
+        setGuardPendingSave(() => async () => {
+          setGuardModalOpen(false);
+          await api.updateProject(project.id, { [field]: text });
+          await refreshGuardStatus(project.id);
+          setDirtyTabs((prev) => ({ ...prev, [field]: false }));
+          showToast('已保存并仅对关联下游打上待同步标记');
+        });
+      } catch (e) {
+        showToast((e as Error).message || '波及扫描失败');
+        setGuardModalOpen(false);
+      } finally {
+        setGuardImpactLoading(false);
+      }
+    },
+    [project, refreshGuardStatus]
+  );
+
+  const handleClearAssetDirty = useCallback(
+    async (field: string) => {
+      if (!project) return;
+      try {
+        await guardApi.clearDirty(project.id, { target_type: 'asset', field });
+        await refreshGuardStatus(project.id);
+        showToast('已清除上游更新提示');
+      } catch (e) {
+        showToast((e as Error).message || '清除失败');
+      }
+    },
+    [project, refreshGuardStatus]
+  );
+
+  const handleClearChapterDirty = useCallback(
+    async (chapterId: number) => {
+      if (!project) return;
+      try {
+        await guardApi.clearDirty(project.id, { target_type: 'chapter', target_id: chapterId });
+        await loadProjectDetail(project.id);
+        await refreshGuardStatus(project.id);
+        showToast('已清除章节待同步标记');
+      } catch (e) {
+        showToast((e as Error).message || '清除失败');
+      }
+    },
+    [project, refreshGuardStatus]
+  );
+
+  const handleOpenDualBiosSnapshots = useCallback(async () => {
+    if (!project) return;
+    setGuardModalMode('snapshots');
+    setGuardModalOpen(true);
+    setGuardSnapshotsLoading(true);
+    try {
+      const res = await guardApi.listBatchSnapshots(project.id, 20);
+      setGuardSnapshots(res.items || []);
+    } catch (e) {
+      showToast((e as Error).message || '加载双 BIOS 快照失败');
+    } finally {
+      setGuardSnapshotsLoading(false);
+    }
+  }, [project]);
+
+  const handleCreateDualBiosSnapshot = useCallback(
+    async (label: string) => {
+      if (!project) return;
+      try {
+        await guardApi.createBatchSnapshot(project.id, { label, trigger: '手存' });
+        const res = await guardApi.listBatchSnapshots(project.id, 20);
+        setGuardSnapshots(res.items || []);
+        await refreshGuardStatus(project.id);
+        showToast('已创建批次级双 BIOS 快照');
+      } catch (e) {
+        showToast((e as Error).message || '创建快照失败');
+      }
+    },
+    [project, refreshGuardStatus]
+  );
+
+  const handleRestoreDualBiosSnapshot = useCallback(
+    async (historyId: number) => {
+      if (!project) return;
+      try {
+        const res = await guardApi.restoreBatchSnapshot(historyId);
+        await loadProjectDetail(project.id);
+        await refreshGuardStatus(project.id);
+        const listRes = await guardApi.listBatchSnapshots(project.id, 20);
+        setGuardSnapshots(listRes.items || []);
+        showToast(`已回滚至快照（恢复 ${res.restored_chapters} 章，并已自动留存恢复前备份）`);
+      } catch (e) {
+        showToast((e as Error).message || '回滚失败');
+      }
+    },
+    [project, refreshGuardStatus]
+  );
+
+  const handleSaveAsset = useCallback(async (skipPostCheck = false) => {
     if (!project || tab === 'chapters' || tab === 'lorebook' || tab === 'ledger' || tab === 'analytics') return;
     setSaving(true);
     try {
       const updated = await api.updateProject(project.id, {
         [tab]: project[tab] || '',
+        ...(skipPostCheck ? { skip_post_check: true } : {}),
       });
       if (!mountedRef.current) return;
       setProject(updated);
       setDirtyTabs((prev) => ({ ...prev, [tab]: false }));
+      setGuardPostCheck(null);
+      setGuardPendingSave(null);
+      void refreshGuardStatus(project.id);
       showToast('已保存并同步导出到 Markdown 文件');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 423) {
+        showToast(err.message || '当前资产已定稿锁定，请先解锁后再保存');
+      } else if (err instanceof ApiError && err.status === 409) {
+        const d = err.detail as { message?: string; issues?: GuardPostCheckResult['issues'] } | null;
+        setGuardPostCheck({
+          ok: false,
+          level: 'block',
+          issues: Array.isArray(d?.issues) ? d!.issues! : [{ code: 'post_check', severity: 'block', message: err.message }],
+        });
+        setGuardPendingSave(() => async () => {
+          setGuardModalOpen(false);
+          await handleSaveAsset(true);
+        });
+        setGuardModalMode('post_check');
+        setGuardModalOpen(true);
+      } else {
+        showToast(`保存失败：${(err as Error).message}`);
+      }
     } finally {
       if (mountedRef.current) setSaving(false);
     }
-  }, [project, tab]);
+  }, [project, tab, refreshGuardStatus]);
 
   const handleSaveAssetRef = useRef(handleSaveAsset);
   handleSaveAssetRef.current = handleSaveAsset;
@@ -784,19 +1113,40 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [project, tab]);
 
-  const handleGenerateAsset = async () => {
+  const handleGenerateAsset = async (
+    charMode?: 'lock_existing' | 'expand_new' | 'full_replace',
+    appendMode?: boolean
+  ) => {
     if (!project || tab === 'chapters' || tab === 'style_fingerprint' || tab === 'lorebook' || tab === 'ledger' || tab === 'analytics') return;
     const targetPid = project.id;
     const targetTab = tab;
     const instr = extraInstruction;
+    const isExpandNew = targetTab === 'character_matrix' && charMode === 'expand_new';
+    const isAppend = Boolean(appendMode) && ['world_bible', 'total_outline', 'volume_outlines'].includes(targetTab);
+    const keepExistingDuringStream = isExpandNew || isAppend;
+    const prevBaseContent = keepExistingDuringStream ? String(project[targetTab as keyof NovelProject] || '').trim() : '';
+    setPreviewingSnapshot(null);
     setGenerating(true);
-    setProject((prev) => (prev && prev.id === targetPid ? { ...prev, [targetTab]: '' } : prev));
+    if (!keepExistingDuringStream) {
+      setProject((prev) => (prev && prev.id === targetPid ? { ...prev, [targetTab]: '' } : prev));
+    }
     try {
       let doneFired = false;
+      const body: Record<string, unknown> = { asset_type: targetTab, extra_instruction: instr };
+      if (targetTab === 'character_matrix' && charMode) {
+        body.char_mode = charMode;
+      }
+      if (isAppend) {
+        body.append_mode = true;
+      }
+      if (webSearchOptIn) {
+        body.enable_web_search = true;
+      }
       await streamSSE(
         `/api/projects/${targetPid}/generate-asset`,
-        { asset_type: targetTab, extra_instruction: instr },
+        body,
         (token) => {
+          if (keepExistingDuringStream && prevBaseContent) return;
           setProject((prev) => (prev && prev.id === targetPid ? { ...prev, [targetTab]: (prev[targetTab] || '') + token } : prev));
         },
         async (full) => {
@@ -804,20 +1154,28 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
           setProject((prev) => (prev && prev.id === targetPid ? { ...prev, [targetTab]: full } : prev));
           setDirtyTabs((prev) => ({ ...prev, [targetTab]: false }));
           void refreshAssetSnapshots(targetPid, targetTab);
+          void refreshGuardStatus(targetPid);
+          let toastMsg = '生成完成并已自动保存 + 同步 Markdown';
           try {
             const fresh = await api.getProject(targetPid);
             if (mountedRef.current) {
-              setProject((prev) => (prev && prev.id === targetPid ? { ...prev, [targetTab]: fresh[targetTab] || full, updated_at: fresh.updated_at } : prev));
+              setProject((prev) => (prev && prev.id === targetPid ? mergeFreshProjectState(prev, fresh, { assetKey: targetTab, assetFallback: full }) : prev));
+            }
+            if (targetTab === 'volume_outlines') {
+              const outlinedCnt = (fresh.chapters || []).filter((c) => c.outline?.trim()).length;
+              if (outlinedCnt > 0) {
+                toastMsg = `分卷大纲已更新并保存；已有 ${outlinedCnt} 章细纲未被自动覆盖（如需按新分卷重写请前往「章节与诊断」）`;
+              }
             }
           } catch {}
-          showToast('生成完成并已自动保存 + 同步 Markdown');
+          showToast(toastMsg);
         }
       );
       if (!doneFired) {
         try {
           const fresh = await api.getProject(targetPid);
           if (mountedRef.current) {
-            setProject((prev) => (prev && prev.id === targetPid ? { ...prev, [targetTab]: fresh[targetTab] || '', updated_at: fresh.updated_at } : prev));
+            setProject((prev) => (prev && prev.id === targetPid ? mergeFreshProjectState(prev, fresh, { assetKey: targetTab, assetFallback: '' }) : prev));
             setDirtyTabs((prev) => ({ ...prev, [targetTab]: false }));
           }
         } catch {}
@@ -828,7 +1186,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
       try {
         const fresh = await api.getProject(targetPid);
         if (mountedRef.current) {
-          setProject((prev) => (prev && prev.id === targetPid ? { ...prev, [targetTab]: fresh[targetTab] || '', updated_at: fresh.updated_at } : prev));
+          setProject((prev) => (prev && prev.id === targetPid ? mergeFreshProjectState(prev, fresh, { assetKey: targetTab, assetFallback: '' }) : prev));
         }
       } catch {}
       void refreshAssetSnapshots(targetPid, targetTab);
@@ -844,7 +1202,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
     try {
       await streamSSE(
         `/api/projects/${project.id}/audit-world`,
-        { extra_focus: extraInstruction },
+        webSearchOptIn ? { extra_focus: extraInstruction, enable_web_search: true } : { extra_focus: extraInstruction },
         (token) => setAuditResult((prev) => prev + token),
         async () => {
           await loadProjectAiHistories(project.id, 'world_audit');
@@ -913,7 +1271,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
     setSelectedChapter(ch);
   };
 
-  const handleSaveChapter = async () => {
+  const handleSaveChapter = async (skipPostCheck = false) => {
     if (!project || !selectedChapter) return;
     setSaving(true);
     try {
@@ -921,10 +1279,32 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
         title: selectedChapter.title,
         outline: selectedChapter.outline,
         summary: selectedChapter.summary,
+        ...(skipPostCheck ? { skip_post_check: true } : {}),
       });
       setSelectedChapter(ch);
+      setGuardPostCheck(null);
+      setGuardPendingSave(null);
       await loadProjectDetail(project.id);
       showToast('章纲与摘要已保存并同步 Markdown');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 423) {
+        showToast(err.message || '本章已锁定，请先解锁后再保存');
+      } else if (err instanceof ApiError && err.status === 409) {
+        const d = err.detail as { message?: string; issues?: GuardPostCheckResult['issues'] } | null;
+        setGuardPostCheck({
+          ok: false,
+          level: 'block',
+          issues: Array.isArray(d?.issues) ? d!.issues! : [{ code: 'post_check', severity: 'block', message: err.message }],
+        });
+        setGuardPendingSave(() => async () => {
+          setGuardModalOpen(false);
+          await handleSaveChapter(true);
+        });
+        setGuardModalMode('post_check');
+        setGuardModalOpen(true);
+      } else {
+        showToast(`保存章节失败：${(err as Error).message}`);
+      }
     } finally {
       setSaving(false);
     }
@@ -968,10 +1348,18 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
         count,
         extra_instruction: extraInstruction || `围绕阶段「${stage.title}」生成连贯章纲，保证爽点与情绪波峰波谷`,
         auto_create_chapters: true,
+        overwrite_existing: batchOverwriteExisting,
       });
       await loadProjectDetail(project.id);
+      void refreshGuardStatus(project.id);
       setActiveStageId(stage.id);
-      showToast(`已生成第 ${stage.startChapter}–${stage.startChapter + count - 1} 章共 ${res.chapters.length} 章细纲`);
+      const createdCnt = res.created_chapters?.length ?? 0;
+      const updatedCnt = res.updated_chapters?.length ?? 0;
+      const skipLockedCnt = res.skipped_locked?.length ?? 0;
+      const skipExistCnt = res.skipped_existing?.length ?? 0;
+      showToast(
+        `第 ${stage.startChapter}–${stage.startChapter + count - 1} 章完成：新建 ${createdCnt} / 覆盖 ${updatedCnt} / 跳过已锁 ${skipLockedCnt} / 跳过已有 ${skipExistCnt}`
+      );
     } catch (err) {
       showToast(`阶段批量生成失败：${(err as Error).message}`);
     } finally {
@@ -979,8 +1367,122 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
     }
   };
 
+  const openBatchClearModal = (scope?: { label: string; chapterNumbers?: number[]; chapterIds?: number[] }) => {
+    if (!project || clearingOutlines) return;
+    const allChs = project.chapters || [];
+    if (allChs.length === 0) {
+      showToast('当前项目暂无章节');
+      return;
+    }
+    if (scope) {
+      setBatchClearScope(scope);
+    } else if (selectedChapterIds.length > 0) {
+      setBatchClearScope({ label: `已勾选的 ${selectedChapterIds.length} 章`, chapterIds: [...selectedChapterIds] });
+    } else {
+      setBatchClearScope({ label: `全部章节（共 ${allChs.length} 章）` });
+    }
+    setBatchClearMode('clear_outlines');
+    setShowBatchClearModal(true);
+  };
+
+  const handleClearStageUnlockedOutlines = (stage: OutlineStage) => {
+    const nums: number[] = [];
+    for (let n = stage.startChapter; n <= stage.endChapter; n++) nums.push(n);
+    openBatchClearModal({ label: `本阶段第 ${stage.startChapter}–${stage.endChapter} 章`, chapterNumbers: nums });
+  };
+
+  const handleConfirmBatchClear = async () => {
+    if (!project || !batchClearScope || clearingOutlines) return;
+    const targetPid = project.id;
+    setClearingOutlines(true);
+    try {
+      const payload: { chapter_numbers?: number[]; chapter_ids?: number[]; delete_empty_chapters: boolean } = {
+        delete_empty_chapters: batchClearMode === 'delete_empty_chapters',
+      };
+      if (batchClearScope.chapterIds && batchClearScope.chapterIds.length > 0) {
+        payload.chapter_ids = batchClearScope.chapterIds;
+      }
+      if (batchClearScope.chapterNumbers && batchClearScope.chapterNumbers.length > 0) {
+        payload.chapter_numbers = batchClearScope.chapterNumbers;
+      }
+      const res = await api.clearUnlockedOutlines(targetPid, payload);
+      const fresh = await api.getProject(targetPid);
+      const freshChapters = fresh.chapters || [];
+      setProject((prev) => (prev && prev.id === targetPid ? mergeFreshProjectState(prev, fresh) : prev));
+      setSelectedChapter((prev) => {
+        if (freshChapters.length === 0) return null;
+        if (!prev) return freshChapters[0];
+        return freshChapters.find((c) => c.id === prev.id) || freshChapters[0];
+      });
+      setSelectedChapterIds((prev) => {
+        const alive = new Set(freshChapters.map((c) => c.id));
+        return prev.filter((id) => alive.has(id));
+      });
+      void refreshGuardStatus(targetPid);
+      setShowBatchClearModal(false);
+      const skipLockedCnt = res.skipped_locked?.length ?? 0;
+      const skipProseCnt = res.skipped_has_content?.length ?? 0;
+      if (batchClearMode === 'delete_empty_chapters') {
+        showToast(`已删除 ${res.deleted_count ?? 0} 章 / 跳过已锁 ${skipLockedCnt} / 跳过有正文 ${skipProseCnt}`);
+      } else {
+        showToast(`已清空 ${res.cleared_count} 章细纲 / 跳过已锁 ${skipLockedCnt} / 跳过有正文 ${skipProseCnt}`);
+      }
+    } catch (err) {
+      showToast(`批量清除失败：${(err as Error).message}`);
+    } finally {
+      setClearingOutlines(false);
+    }
+  };
+
+  const handleClearSingleChapterOutline = async () => {
+    if (!project || !selectedChapter) return;
+    if (selectedChapter.outline_locked || selectedChapter.is_locked) {
+      showToast('本章细纲已锁定，请先解锁后再清空');
+      return;
+    }
+    if (!selectedChapter.outline?.trim()) return;
+    if (!window.confirm(`确认清空第 ${selectedChapter.chapter_num} 章「${selectedChapter.title}」的细纲？（保留章号与标题）`)) return;
+    setSaving(true);
+    try {
+      const ch = await api.updateChapter(project.id, selectedChapter.id, { outline: '', skip_post_check: true });
+      setSelectedChapter(ch);
+      await loadProjectDetail(project.id);
+      showToast(`已清空第 ${selectedChapter.chapter_num} 章细纲`);
+    } catch (err) {
+      showToast(err instanceof ApiError && err.status === 423 ? err.message : `清空细纲失败：${(err as Error).message}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteSingleChapter = async () => {
+    if (!project || !selectedChapter) return;
+    if (selectedChapter.outline_locked || selectedChapter.is_locked) {
+      showToast('本章存在锁定保护，禁止删除（请先解锁）');
+      return;
+    }
+    if (!window.confirm(`确认永久删除第 ${selectedChapter.chapter_num} 章「${selectedChapter.title}」？此操作不可撤销。`)) return;
+    setSaving(true);
+    try {
+      await api.deleteChapter(project.id, selectedChapter.id);
+      const removedId = selectedChapter.id;
+      setSelectedChapter(null);
+      await loadProjectDetail(project.id);
+      void refreshGuardStatus(project.id);
+      showToast(`已删除章节 #${removedId}`);
+    } catch (err) {
+      showToast(err instanceof ApiError && err.status === 423 ? err.message : `删除章节失败：${(err as Error).message}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleGenerateChapterOutline = async () => {
     if (!project || !selectedChapter) return;
+    if (selectedChapter.outline_locked || selectedChapter.is_locked) {
+      showToast('本章细纲已锁定，请先解锁后再重新生成');
+      return;
+    }
     setGenerating(true);
     setSelectedChapter((prev) => (prev ? { ...prev, outline: '' } : prev));
     try {
@@ -2052,13 +2554,29 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                               placeholder="输入调整要求（如：增加隐藏弱点、状态改为重伤）..."
                               className="flex-1 min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 placeholder:text-slate-500"
                             />
+                            <label
+                              title="手动勾选：默认关闭，勾选后持续保持开启，直到你手动取消"
+                              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] cursor-pointer select-none shrink-0 transition ${
+                                entityRefineWebSearch
+                                  ? 'border-amber-500/50 bg-amber-500/10 text-amber-300'
+                                  : 'border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={entityRefineWebSearch}
+                                onChange={(e) => setEntityRefineWebSearch(e.target.checked)}
+                                className="accent-amber-400 w-3 h-3"
+                              />
+                              <span>联网</span>
+                            </label>
                             <button
                               type="button"
                               disabled={isEntityRefining || !entityRefineInput.trim()}
                               onClick={async () => {
                                 setRefiningEntityId(ent.id);
                                 try {
-                                  await api.refineEntity(project.id, ent.id, entityRefineInput.trim());
+                                  await api.refineEntity(project.id, ent.id, entityRefineInput.trim(), entityRefineWebSearch);
                                   await loadProjectDetail(project.id);
                                   setEntityRefineOpenId(null);
                                   setEntityRefineInput('');
@@ -2123,7 +2641,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-semibold text-slate-100">分场景文风指纹库（写作台按场景精准注入）</span>
                         <button
-                          onClick={handleSaveAsset}
+                          onClick={() => void handleSaveAsset()}
                           disabled={saving}
                           title="快捷键 Ctrl+S / Cmd+S"
                           className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs transition cursor-pointer ${
@@ -2264,9 +2782,59 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
               })()
             ) : tab !== 'chapters' ? (
               <div className="flex-1 flex flex-col p-5 gap-3.5 overflow-hidden">
+                {project && ['world_bible', 'character_matrix', 'total_outline', 'volume_outlines'].includes(tab) && (() => {
+                  const lockedSet = new Set(guardStatus?.locked_fields || []);
+                  const steps: Array<{ key: string; label: string; done: boolean; locked: boolean; target?: AssetTab }> = [
+                    { key: 'logline', label: '立项卡', done: Boolean((project.logline || '').trim()), locked: false },
+                    { key: 'world_bible', label: '世界观', done: Boolean((project.world_bible || '').trim()), locked: Boolean(guardStatus?.locked_fields?.includes('world_bible')), target: 'world_bible' },
+                    { key: 'character_matrix', label: '人物卡', done: Boolean((project.character_matrix || '').trim()), locked: Boolean(guardStatus?.locked_fields?.includes('character_matrix')), target: 'character_matrix' },
+                    { key: 'total_outline', label: '总纲', done: Boolean((project.total_outline || '').trim()), locked: Boolean(guardStatus?.locked_fields?.includes('total_outline')), target: 'total_outline' },
+                    { key: 'volume_outlines', label: '分卷与章纲', done: Boolean((project.volume_outlines || '').trim()), locked: Boolean(guardStatus?.locked_fields?.includes('volume_outlines')), target: 'volume_outlines' },
+                  ];
+                  return (
+                    <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-1.5 text-[11px]">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {steps.map((st, idx) => (
+                          <div key={st.key} className="inline-flex items-center gap-1.5">
+                            {idx > 0 && <ChevronRight className="w-3 h-3 text-slate-600" />}
+                            <button
+                              type="button"
+                              onClick={() => st.target && setTab(st.target)}
+                              className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition ${
+                                st.target ? 'cursor-pointer hover:bg-slate-800' : 'cursor-default'
+                              } ${
+                                tab === st.key
+                                  ? 'bg-slate-800 text-slate-100 font-semibold'
+                                  : st.done
+                                  ? 'text-emerald-300'
+                                  : 'text-slate-500'
+                              }`}
+                            >
+                              {st.locked ? <Lock className="w-2.5 h-2.5 text-amber-400" /> : st.done ? <Check className="w-2.5 h-2.5 text-emerald-400" /> : null}
+                              <span>{st.label}</span>
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                      <span className="text-slate-500">建议：上一层满意后点「锁定」，再生成下一层（不强制阻断）</span>
+                    </div>
+                  );
+                })()}
                 <div className="flex flex-wrap items-center justify-between gap-3 shrink-0">
                   <div className="flex items-center gap-3 min-w-0">
                     <div className="inline-flex rounded-lg border border-slate-800 bg-slate-900 p-0.5">
+                      {['world_bible', 'character_matrix', 'total_outline', 'volume_outlines'].includes(tab) && (
+                        <button
+                          type="button"
+                          onClick={() => setAssetViewMode('structured')}
+                          className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs transition cursor-pointer ${
+                            assetViewMode === 'structured' ? 'bg-slate-100 text-slate-950 font-semibold' : 'text-slate-400 hover:text-slate-100'
+                          }`}
+                        >
+                          <ListTree className="w-3.5 h-3.5" />
+                          结构视图
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => setAssetViewMode('visual')}
@@ -2275,7 +2843,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                         }`}
                       >
                         <Eye className="w-3.5 h-3.5" />
-                        可视化视图
+                        文档预览
                       </button>
                       <button
                         type="button"
@@ -2288,19 +2856,135 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                         Markdown 编辑
                       </button>
                     </div>
+              {assetViewMode === 'structured' && ['world_bible', 'character_matrix', 'total_outline', 'volume_outlines'].includes(tab) && (
+                      <div className="relative flex items-center">
+                        <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={assetSearchQuery}
+                          onChange={(e) => setAssetSearchQuery(e.target.value)}
+                          placeholder="筛选本资产..."
+                          className="w-36 lg:w-44 rounded-lg border border-slate-800 bg-slate-900 pl-8 pr-7 py-1 text-xs text-slate-100 placeholder:text-slate-500"
+                        />
+                        {assetSearchQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setAssetSearchQuery('')}
+                            title="清除筛选"
+                            className="absolute right-2 text-slate-500 hover:text-slate-200 cursor-pointer"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    )}
                     <span className="text-xs text-slate-500 truncate hidden xl:inline">{ASSET_META[tab].desc}</span>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <input
-                      type="text"
-                      value={extraInstruction}
-                      onChange={(e) => setExtraInstruction(e.target.value)}
-                      placeholder="补充要求（如：主角金手指是熟练度面板）"
-                      className="w-56 rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500"
-                    />
+                    <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInstrDraft(extraInstruction);
+                          setShowInstrModal(true);
+                        }}
+                        title={extraInstruction.trim() || '点击打开多行窗口填写补充要求或微调指令'}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition cursor-pointer ${
+                          extraInstruction.trim()
+                            ? 'border-amber-500/50 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
+                            : 'border-slate-800 bg-slate-900 text-slate-300 hover:text-slate-100 hover:border-slate-700'
+                        }`}
+                      >
+                        <MessageSquarePlus className="w-3.5 h-3.5 shrink-0" />
+                        <span>{extraInstruction.trim() ? '补充要求已设' : '补充要求'}</span>
+                        {extraInstruction.trim() && (
+                          <span className="max-w-[120px] truncate rounded bg-slate-950/60 px-1.5 py-0.5 text-[10px] text-amber-200">
+                            {extraInstruction.trim()}
+                          </span>
+                        )}
+                      </button>
+                      {extraInstruction.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => setExtraInstruction('')}
+                          title="清空补充要求"
+                          className="inline-flex items-center justify-center rounded-lg border border-slate-800 bg-slate-900 p-1.5 text-slate-400 hover:text-rose-400 hover:border-rose-500/40 cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                    <label
+                      title="手动勾选：默认关闭，勾选后在设定生成 / 微调 / 续写 / 排雷中持续保持开启，直到你手动取消"
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs cursor-pointer select-none transition ${
+                        webSearchOptIn
+                          ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                          : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={webSearchOptIn}
+                        onChange={(e) => setWebSearchOptIn(e.target.checked)}
+                        className="accent-amber-400 w-3.5 h-3.5"
+                      />
+                      <Globe2 className="w-3.5 h-3.5 shrink-0" />
+                      <span>联网检索</span>
+                      {webSearchOptIn && (
+                        <span className="rounded bg-amber-500/20 px-1 py-0.5 text-[10px] font-medium text-amber-200">
+                          已启用
+                        </span>
+                      )}
+                    </label>
+                    {tab === 'character_matrix' && (project.character_matrix || '').trim() && (
+                      <button
+                        type="button"
+                        onClick={() => void handleGenerateAsset('expand_new')}
+                        disabled={generating || refiningAsset}
+                        title="结合世界观、大纲与已有章节，增量生成 3~6 位全新角色并追加到现有角色库（自动备份快照）"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-50 transition cursor-pointer"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        扩展新人物
+                      </button>
+                    )}
+                    {['world_bible', 'total_outline', 'volume_outlines'].includes(tab) &&
+                      Boolean((project[tab as keyof NovelProject] as string)?.trim()) && (
+                        <button
+                          type="button"
+                          onClick={() => void handleGenerateAsset(undefined, true)}
+                          disabled={generating || refiningAsset}
+                          title={
+                            tab === 'total_outline'
+                              ? '自动识别当前最高卷号并续写后续 2~3 卷（自动备份快照并追加）'
+                              : tab === 'volume_outlines'
+                              ? '承接上一卷卷末钩子与下幕变现物品，续写下一卷故事卡与细纲节点（自动备份快照并追加）'
+                              : '补充新地图/新势力/新规则/新道具设定并追加到末尾（自动备份快照）'
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-50 transition cursor-pointer"
+                        >
+                          <Sparkles className="w-3.5 h-3.5" />
+                          {tab === 'total_outline'
+                            ? '续写后续卷'
+                            : tab === 'volume_outlines'
+                            ? '续写下一卷'
+                            : '补充新设定'}
+                        </button>
+                      )}
                     <button
                       type="button"
-                      onClick={handleGenerateAsset}
+                      onClick={() => {
+                        const hasDownstream = Boolean(
+                          (project.total_outline || '').trim() ||
+                          (project.volume_outlines || '').trim() ||
+                          (project.chapters?.length ?? 0) > 0
+                        );
+                        if (tab === 'character_matrix' && (project.character_matrix || '').trim() && hasDownstream) {
+                          setShowCharModeModal(true);
+                          return;
+                        }
+                        void handleGenerateAsset();
+                      }}
                       disabled={generating || refiningAsset}
                       className="inline-flex items-center gap-1.5 rounded-lg bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:opacity-90 disabled:opacity-50 transition cursor-pointer"
                     >
@@ -2316,7 +3000,8 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                           if (!project) return;
                           const instr = extraInstruction.trim();
                           if (!instr) {
-                            showToast('请先在左侧输入框填写你的调整要求');
+                            setInstrDraft('');
+                            setShowInstrModal(true);
                             return;
                           }
                           setRefiningAsset(true);
@@ -2325,6 +3010,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                               field: tab,
                               current_content: String(project[tab as keyof NovelProject] || ''),
                               instruction: instr,
+                              ...(webSearchOptIn ? { enable_web_search: true } : {}),
                             });
                             const targetPid = project.id;
                             const targetTab = tab;
@@ -2343,6 +3029,33 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                       >
                         {refiningAsset ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wand2 className="w-3.5 h-3.5" />}
                         {refiningAsset ? '微调中...' : 'AI 按要求微调'}
+                      </button>
+                    )}
+                    {tab === 'volume_outlines' && (
+                      <button
+                        type="button"
+                        disabled={generating || saving || Boolean(guardStatus?.locked_fields?.includes('volume_outlines')) || !(project.volume_outlines || '').trim()}
+                        title={Boolean(guardStatus?.locked_fields?.includes('volume_outlines')) ? '分卷大纲已锁定，请先解锁' : '清空当前分卷大纲以便重新规划'}
+                        onClick={async () => {
+                          if (!project || Boolean(guardStatus?.locked_fields?.includes('volume_outlines'))) return;
+                          if (!window.confirm('确认清空当前分卷大纲？系统不会自动删除已有章节细纲，请确认后再执行。')) return;
+                          setSaving(true);
+                          try {
+                            const updated = await api.updateProject(project.id, { volume_outlines: '', skip_post_check: true });
+                            setProject(updated);
+                            setDirtyTabs((prev) => ({ ...prev, volume_outlines: false }));
+                            void refreshGuardStatus(project.id);
+                            showToast('已清空分卷大纲');
+                          } catch (err) {
+                            showToast(err instanceof ApiError && err.status === 423 ? err.message : `清空失败：${(err as Error).message}`);
+                          } finally {
+                            setSaving(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-400 hover:bg-rose-500/20 disabled:opacity-40 transition cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        清空分卷
                       </button>
                     )}
                     {tab === 'world_bible' && (
@@ -2375,31 +3088,98 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                     )}
                     {assetSnapshots.length > 0 && (
                       <select
-                        value=""
+                        value={previewingSnapshot ? String(previewingSnapshot.id) : ''}
                         onChange={(e) => {
-                          const picked = assetSnapshots.find((s) => String(s.id) === e.target.value);
-                          if (!picked || !project) return;
-                          if (!window.confirm(`确定将「${ASSET_META[tab].label}」恢复为 ${picked.created_at.replace('T', ' ').slice(5, 16)} 的覆盖前备份吗？（恢复后请点击保存）`)) {
+                          const val = e.target.value;
+                          if (!project) return;
+                          if (val === '__return__' || val === '') {
+                            if (previewingSnapshot) {
+                              setProject({ ...project, [tab]: previewingSnapshot.prePreviewContent });
+                              setPreviewingSnapshot(null);
+                              showToast('已返回当前版本');
+                            }
                             return;
                           }
+                          const picked = assetSnapshots.find((s) => String(s.id) === val);
+                          if (!picked) return;
+                          const preContent = previewingSnapshot
+                            ? previewingSnapshot.prePreviewContent
+                            : String(project[tab as keyof NovelProject] || '');
+                          setPreviewingSnapshot({
+                            id: picked.id,
+                            createdAt: picked.created_at.replace('T', ' ').slice(5, 16),
+                            prePreviewContent: preContent,
+                          });
                           setProject({ ...project, [tab]: picked.content });
-                          setDirtyTabs((prev) => ({ ...prev, [tab]: true }));
-                          showToast('已载入覆盖前历史快照，请确认后点击「保存」');
                         }}
-                        data-tip={"设定覆盖前历史快照\n每次 AI 重新生成设定前会自动备份旧版本，随时可在此下拉恢复。"}
-                        className="rounded-lg border border-slate-800 bg-slate-900 px-2 py-1.5 text-xs text-slate-300 cursor-pointer max-w-[140px]"
+                        data-tip={"设定覆盖前历史快照\n选择后仅进入只读预览，不会直接覆盖当前草稿，可随时一键返回当前版本。"}
+                        className={`rounded-lg border px-2 py-1.5 text-xs cursor-pointer max-w-[160px] ${
+                          previewingSnapshot
+                            ? 'border-amber-500/60 bg-amber-500/10 text-amber-300'
+                            : 'border-slate-800 bg-slate-900 text-slate-300'
+                        }`}
                       >
+                        {previewingSnapshot && <option value="__return__">↩ 返回当前版本</option>}
                         <option value="">历史快照 ({assetSnapshots.length})</option>
                         {assetSnapshots.map((s) => (
                           <option key={s.id} value={String(s.id)}>
-                            {s.created_at.replace('T', ' ').slice(5, 16)} · 恢复旧版
+                            {s.created_at.replace('T', ' ').slice(5, 16)} · 预览旧版
                           </option>
                         ))}
                       </select>
                     )}
+                    {project && ['world_bible', 'character_matrix', 'total_outline', 'volume_outlines'].includes(tab) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void refreshAssetSnapshots(project.id, tab);
+                          setAssetHistoryOpen(true);
+                        }}
+                        data-tip="打开资产历史快照对比（统一/并排 Diff、手动存快照、一键恢复并自动备份）"
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200 hover:border-amber-500/40 hover:text-amber-300 transition cursor-pointer"
+                      >
+                        <History className="w-3.5 h-3.5" />
+                        <span>快照对比{assetSnapshots.length > 0 ? ` (${assetSnapshots.length})` : ''}</span>
+                      </button>
+                    )}
+                    {project && ['world_bible', 'character_matrix', 'total_outline', 'volume_outlines', 'style_fingerprint'].includes(tab) && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleAssetLock(tab)}
+                          title={guardStatus?.locked_fields?.includes(tab) ? '点击解锁该设定' : '点击锁定该设定（防止误改或 AI 覆盖）'}
+                          className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs transition cursor-pointer ${
+                            guardStatus?.locked_fields?.includes(tab)
+                              ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                              : 'border-slate-800 bg-slate-900 text-slate-300 hover:border-slate-700'
+                          }`}
+                        >
+                          {guardStatus?.locked_fields?.includes(tab) ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+                          <span>{guardStatus?.locked_fields?.includes(tab) ? '已锁定' : '锁定'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handlePreviewAssetImpact(tab)}
+                          title="零 Token 扫描修改当前资产会波及哪些下游卷、章纲与正文"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:border-amber-500/40 hover:text-amber-300 transition cursor-pointer"
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5" />
+                          <span>波及预览</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenDualBiosSnapshots()}
+                          title="批次级双 BIOS 快照中心（支持一键整体回滚）"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:border-indigo-500/40 hover:text-indigo-300 transition cursor-pointer"
+                        >
+                          <History className="w-3.5 h-3.5" />
+                          <span>双BIOS</span>
+                        </button>
+                      </>
+                    )}
                     <button
                       type="button"
-                      onClick={handleSaveAsset}
+                      onClick={() => void handleSaveAsset()}
                       disabled={saving}
                       title="快捷键 Ctrl+S / Cmd+S"
                       className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
@@ -2414,12 +3194,93 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                   </div>
                 </div>
 
+                {previewingSnapshot && (
+                  <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200">
+                    <span>
+                      正在预览旧版快照（{previewingSnapshot.createdAt}），尚未覆盖当前版本
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!project) return;
+                          setProject({ ...project, [tab]: previewingSnapshot.prePreviewContent });
+                          setPreviewingSnapshot(null);
+                          showToast('已返回当前版本');
+                        }}
+                        className="rounded-lg border border-amber-400/50 bg-slate-900 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-slate-800 cursor-pointer"
+                      >
+                        返回当前版本
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDirtyTabs((prev) => ({ ...prev, [tab]: true }));
+                          setPreviewingSnapshot(null);
+                          showToast('已载入该快照到草稿，请点击右上角「保存」正式生效');
+                        }}
+                        className="rounded-lg bg-amber-500 px-2.5 py-1 text-xs font-semibold text-slate-950 hover:opacity-90 cursor-pointer"
+                      >
+                        确认恢复此版本
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {project && (() => {
+                  const currentDirty = guardStatus?.dirty_fields?.[tab];
+                  const order: Array<{ key: 'character_matrix' | 'total_outline' | 'volume_outlines'; label: string }> = [
+                    { key: 'character_matrix', label: '人物卡矩阵' },
+                    { key: 'total_outline', label: '全书总纲' },
+                    { key: 'volume_outlines', label: '分卷大纲' },
+                  ];
+                  const staleDown = order.filter((o) => o.key !== tab && guardStatus?.dirty_fields?.[o.key]);
+                  if (!currentDirty && staleDown.length === 0) return null;
+                  return (
+                    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200 shrink-0">
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 min-w-0">
+                        {currentDirty && (
+                          <span className="leading-snug">
+                            当前待同步：{currentDirty.reason || '上游设定已更新（未自动覆盖当前内容）'}
+                          </span>
+                        )}
+                        {staleDown.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-amber-300 shrink-0">
+                              {currentDirty ? '其他待同步：' : '待同步下游：'}
+                            </span>
+                            {staleDown.map((d) => (
+                              <button
+                                key={d.key}
+                                type="button"
+                                onClick={() => setTab(d.key)}
+                                className="rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-300 hover:bg-amber-500/25 cursor-pointer"
+                              >
+                                去同步「{d.label}」{Boolean(guardStatus?.locked_fields?.includes(d.key)) ? '（已锁）' : ''}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                      {currentDirty && (
+                        <button
+                          type="button"
+                          onClick={() => void handleClearAssetDirty(tab)}
+                          className="rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-200 hover:bg-amber-500/25 cursor-pointer shrink-0"
+                        >
+                          清除标记
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 {generating && (
                   <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900 px-3.5 py-2 text-xs text-slate-300 shrink-0">
                     <div className="flex items-center gap-2">
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-300" />
                       <span>
-                        正在后台流式生成「{ASSET_META[wizGeneratingField || tab]?.label || ASSET_META[tab].label}」
+                        正在后台流式生成「{ASSET_META[wizGeneratingField || tab]?.label || ASSET_META[tab as keyof typeof ASSET_META].label}」
                         （已生成 {(project[wizGeneratingField || tab] || '').length} 字）...
                       </span>
                     </div>
@@ -2437,7 +3298,56 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
 
                 <div className="flex-1 flex overflow-hidden">
                   <div className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
-                    {assetViewMode === 'visual' ? (
+                    {assetViewMode === 'structured' && tab === 'world_bible' ? (
+                      <WorldBibleWikiView
+                        content={project.world_bible || ''}
+                        searchQuery={assetSearchQuery}
+                        onClearSearch={() => setAssetSearchQuery('')}
+                        onChangeContent={(nextMd, label) => {
+                          setProject((prev) => (prev ? { ...prev, world_bible: nextMd } : prev));
+                          setDirtyTabs((prev) => ({ ...prev, world_bible: true }));
+                          showToast(`已更新「${label || '世界观条目'}」（请点击右上角保存写入库）`);
+                        }}
+                      />
+                    ) : assetViewMode === 'structured' && tab === 'character_matrix' ? (
+                      <CharacterCardsView
+                        content={project.character_matrix || ''}
+                        searchQuery={assetSearchQuery}
+                        onFocusInGraph={() => setShowGraphModal(true)}
+                        onToast={showToast}
+                        onClearSearch={() => setAssetSearchQuery('')}
+                        onChangeContent={(nextMd, label) => {
+                          setProject((prev) => (prev ? { ...prev, character_matrix: nextMd } : prev));
+                          setDirtyTabs((prev) => ({ ...prev, character_matrix: true }));
+                          showToast(`已更新「${label || '人物卡'}」（请点击右上角保存写入库）`);
+                        }}
+                      />
+                    ) : assetViewMode === 'structured' && tab === 'total_outline' ? (
+                      <TotalOutlineLanesView
+                        content={project.total_outline || ''}
+                        searchQuery={assetSearchQuery}
+                        onClearSearch={() => setAssetSearchQuery('')}
+                        onChangeContent={(nextMd, label) => {
+                          setProject((prev) => (prev ? { ...prev, total_outline: nextMd } : prev));
+                          setDirtyTabs((prev) => ({ ...prev, total_outline: true }));
+                          showToast(`已更新「${label || '卷级泳道'}」（请点击右上角保存写入库）`);
+                        }}
+                      />
+                    ) : assetViewMode === 'structured' && tab === 'volume_outlines' ? (
+                      <VolumeStoryCardsView
+                        content={project.volume_outlines || ''}
+                        chapters={project.chapters || []}
+                        searchQuery={assetSearchQuery}
+                        onJumpToWriter={(chapterId) => onJumpToWriter(project.id, chapterId)}
+                        onJumpToChapters={() => setTab('chapters')}
+                        onClearSearch={() => setAssetSearchQuery('')}
+                        onChangeContent={(nextMd, label) => {
+                          setProject((prev) => (prev ? { ...prev, volume_outlines: nextMd } : prev));
+                          setDirtyTabs((prev) => ({ ...prev, volume_outlines: true }));
+                          showToast(`已更新「${label || '故事卡'}」（请点击右上角保存写入库）`);
+                        }}
+                      />
+                    ) : assetViewMode === 'visual' || assetViewMode === 'structured' ? (
                       <MarkdownViewer content={project[tab] || ''} />
                     ) : (
                       <textarea
@@ -2446,7 +3356,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                           setProject({ ...project, [tab]: e.target.value });
                           setDirtyTabs((prev) => ({ ...prev, [tab]: true }));
                         }}
-                        placeholder={`这里将保存《${project.title}》的${ASSET_META[tab].label}（支持 Markdown），可点击右上角 AI 一键生成，也可手动编辑。`}
+                        placeholder={`这里将保存《${project.title}》的${ASSET_META[tab as keyof typeof ASSET_META].label}（支持 Markdown），可点击右上角 AI 一键生成，也可手动编辑。`}
                         className="flex-1 h-full rounded-xl border border-slate-800 bg-slate-900 p-5 text-[13px] text-slate-200 font-mono leading-7 resize-none"
                       />
                     )}
@@ -2640,21 +3550,76 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                         ))}
                       </div>
                       {activeOutlineStage && (
+                        <div className="space-y-1.5">
+                          <label className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-2 py-1 text-[10px] text-slate-300 cursor-pointer">
+                            <span>生成模式：{batchOverwriteExisting ? '覆盖未锁定旧细纲' : '仅补空（跳过已有）'}</span>
+                            <input
+                              type="checkbox"
+                              checked={batchOverwriteExisting}
+                              onChange={(e) => setBatchOverwriteExisting(e.target.checked)}
+                              className="accent-amber-500 cursor-pointer"
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            disabled={batchGenerating || generating || clearingOutlines}
+                            onClick={() => void handleBatchGenerateStage(activeOutlineStage)}
+                            className={`w-full inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition cursor-pointer disabled:opacity-50 ${activeOutlineStage.status === 'empty' ? 'bg-slate-100 text-slate-950 hover:opacity-90' : 'border border-slate-700 bg-slate-950 text-slate-200 hover:border-slate-500'}`}
+                          >
+                            {batchGenerating ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                            {batchGenerating ? '正在生成阶段章纲...' : activeOutlineStage.status === 'empty' ? `生成一个阶段的章纲（第 ${activeOutlineStage.startChapter}–${activeOutlineStage.endChapter} 章）` : batchOverwriteExisting ? `覆盖重写未锁定章纲（第 ${activeOutlineStage.startChapter}–${activeOutlineStage.endChapter} 章）` : `补全本阶段空缺章纲（第 ${activeOutlineStage.startChapter}–${activeOutlineStage.endChapter} 章）`}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={batchGenerating || generating || clearingOutlines}
+                            onClick={() => handleClearStageUnlockedOutlines(activeOutlineStage)}
+                            className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[10px] font-medium text-rose-400 hover:bg-rose-500/20 disabled:opacity-50 transition cursor-pointer"
+                          >
+                            {clearingOutlines ? <Loader2 className="w-3 h-3 animate-spin" /> : <Trash2 className="w-3 h-3" />}
+                            批量清除本阶段
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {(project.chapters || []).length > 0 && (
+                    <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-[11px]">
+                      <div className="flex items-center gap-2 min-w-0">
                         <button
                           type="button"
-                          disabled={batchGenerating || generating}
-                          onClick={() => void handleBatchGenerateStage(activeOutlineStage)}
-                          className={`w-full inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition cursor-pointer disabled:opacity-50 ${activeOutlineStage.status === 'empty' ? 'bg-slate-100 text-slate-950 hover:opacity-90' : 'border border-slate-700 bg-slate-950 text-slate-200 hover:border-slate-500'}`}
+                          onClick={() => {
+                            const allIds = (project.chapters || []).map((c) => c.id);
+                            if (selectedChapterIds.length === allIds.length) {
+                              setSelectedChapterIds([]);
+                            } else {
+                              setSelectedChapterIds(allIds);
+                            }
+                          }}
+                          className="text-slate-200 hover:text-slate-100 font-medium cursor-pointer shrink-0"
                         >
-                          {batchGenerating ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
-                          {batchGenerating ? '正在生成阶段章纲...' : activeOutlineStage.status === 'empty' ? `生成一个阶段的章纲（第 ${activeOutlineStage.startChapter}–${activeOutlineStage.endChapter} 章）` : `补全/重生成本阶段章纲（第 ${activeOutlineStage.startChapter}–${activeOutlineStage.endChapter} 章）`}
+                          {selectedChapterIds.length === (project.chapters || []).length ? '取消全选' : '全选'}
                         </button>
-                      )}
+                        {selectedChapterIds.length > 0 && (
+                          <span className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[10px] text-slate-300 shrink-0">
+                            已选 {selectedChapterIds.length} 章
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={batchGenerating || generating || clearingOutlines}
+                        onClick={() => openBatchClearModal()}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] font-medium text-rose-400 hover:border-rose-500/50 disabled:opacity-50 transition cursor-pointer shrink-0"
+                      >
+                        {clearingOutlines ? <Loader2 className="w-3 h-3 animate-spin" /> : <Trash2 className="w-3 h-3" />}
+                        批量清除
+                      </button>
                     </div>
                   )}
                   <div className="space-y-1.5">
                     {(project.chapters || []).map((ch) => {
                       const active = selectedChapter?.id === ch.id;
+                      const checked = selectedChapterIds.includes(ch.id);
                       return (
                         <div
                           key={ch.id}
@@ -2665,16 +3630,33 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                               : 'border-slate-800/80 bg-slate-900/40 hover:bg-slate-900 hover:border-slate-700'
                           }`}
                         >
-                          <div className={active ? 'font-semibold text-slate-100' : 'font-medium text-slate-200'}>
-                            第 {ch.chapter_num} 章 · {ch.title}
-                          </div>
-                          <div className="text-[11px] text-slate-500 mt-1 flex items-center justify-between">
-                            <span>{ch.word_count} 字</span>
-                            {ch.summary && (
-                              <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-400">
-                                已存记忆
-                              </span>
-                            )}
+                          <div className="flex items-start gap-2">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              aria-label={`选择第 ${ch.chapter_num} 章`}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) => {
+                                e.stopPropagation();
+                                setSelectedChapterIds((prev) =>
+                                  e.target.checked ? (prev.includes(ch.id) ? prev : [...prev, ch.id]) : prev.filter((id) => id !== ch.id)
+                                );
+                              }}
+                              className="mt-0.5 accent-amber-500 cursor-pointer shrink-0"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className={active ? 'font-semibold text-slate-100' : 'font-medium text-slate-200'}>
+                                第 {ch.chapter_num} 章 · {ch.title}
+                              </div>
+                              <div className="text-[11px] text-slate-400 mt-1 flex items-center justify-between">
+                                <span>{ch.word_count} 字</span>
+                                {ch.summary && (
+                                  <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-400">
+                                    已存记忆
+                                  </span>
+                                )}
+                              </div>
+                            </div>
                           </div>
                         </div>
                       );
@@ -2709,7 +3691,8 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                           <button
                             type="button"
                             onClick={handleGenerateChapterOutline}
-                            disabled={generating}
+                            disabled={generating || Boolean(selectedChapter.outline_locked || selectedChapter.is_locked)}
+                            title={selectedChapter.outline_locked || selectedChapter.is_locked ? '细纲已锁定，请先解锁后再 AI 重生成' : 'AI 生成本章细纲'}
                             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-700 disabled:opacity-50 transition cursor-pointer"
                           >
                             {generating ? (
@@ -2727,9 +3710,51 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                           >
                             提取记忆摘要
                           </button>
+                          {selectedChapter.dirty_flag ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleClearChapterDirty(selectedChapter.id)}
+                              title={selectedChapter.dirty_reason || '上游已更新（未自动覆盖）'}
+                              className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-xs text-amber-200 hover:bg-amber-500/25 transition cursor-pointer"
+                            >
+                              待同步 · 清除
+                            </button>
+                          ) : null}
                           <button
                             type="button"
-                            onClick={handleSaveChapter}
+                            onClick={() => void handleToggleChapterLock(selectedChapter, 'outline')}
+                            title={selectedChapter.outline_locked || selectedChapter.is_locked ? '点击解锁本章细纲' : '点击锁定本章细纲（防误改/AI 覆盖）'}
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs transition cursor-pointer ${
+                              selectedChapter.outline_locked || selectedChapter.is_locked
+                                ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                                : 'border-slate-800 bg-slate-900 text-slate-300 hover:border-slate-700'
+                            }`}
+                          >
+                            {selectedChapter.outline_locked || selectedChapter.is_locked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+                            <span>{selectedChapter.outline_locked || selectedChapter.is_locked ? '已锁细纲' : '锁细纲'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleClearSingleChapterOutline()}
+                            disabled={saving || generating || Boolean(selectedChapter.outline_locked || selectedChapter.is_locked) || !selectedChapter.outline?.trim()}
+                            title={selectedChapter.outline_locked || selectedChapter.is_locked ? '细纲已锁定，请先解锁' : '保留章号与标题，仅清空细纲'}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:border-slate-700 disabled:opacity-40 transition cursor-pointer"
+                          >
+                            清空细纲
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteSingleChapter()}
+                            disabled={saving || generating || Boolean(selectedChapter.outline_locked || selectedChapter.is_locked)}
+                            title={selectedChapter.outline_locked || selectedChapter.is_locked ? '章节已锁定，请先解锁' : '永久删除本章'}
+                            className="inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-400 hover:bg-rose-500/20 disabled:opacity-40 transition cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            删除章节
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleSaveChapter()}
                             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:border-slate-700 transition cursor-pointer"
                           >
                             <Save className="w-3.5 h-3.5" />
@@ -2782,194 +3807,218 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
       }
     />
 
-      {/* Visual GraphRAG 3.0 Temporal Snapshot SVG Modal */}
-      {showGraphModal && (
+      {/* Interactive Character Relationship Network Graph Modal */}
+      {showBatchClearModal && batchClearScope && (
         <ModalShell
-          onClose={() => setShowGraphModal(false)}
-          maxWidthClass="max-w-4xl"
-          heightClass="max-h-[88vh]"
-          title={
-            <>
-              <Network className="w-4 h-4 text-slate-300" />
-              <span>GraphRAG 3.0 时序知识图谱星系图</span>
-              <span className="rounded-md border border-slate-800 bg-slate-950 px-2 py-0.5 text-[10px] font-normal text-slate-300 tabular-nums">
-                {graphChapterNum >= 9999 ? '最新全量状态' : `截至第 ${graphChapterNum} 章快照`}
-              </span>
-            </>
+          open={showBatchClearModal}
+          onClose={() => { if (!clearingOutlines) setShowBatchClearModal(false); }}
+          title="批量清除章节 / 细纲"
+          subtitle={`作用范围：${batchClearScope.label}`}
+          maxWidthClass="max-w-lg"
+          footer={
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={clearingOutlines}
+                onClick={() => setShowBatchClearModal(false)}
+                className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:text-slate-100 cursor-pointer disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={clearingOutlines}
+                onClick={() => void handleConfirmBatchClear()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-100 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:opacity-90 cursor-pointer disabled:opacity-50"
+              >
+                {clearingOutlines ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                {batchClearMode === 'delete_empty_chapters' ? '确认删除空章' : '确认清空细纲'}
+              </button>
+            </div>
           }
-          bodyClassName="flex-1 overflow-y-auto p-5 space-y-3.5"
         >
-          {/* Temporal Snapshot Slider Bar */}
-          <div className="rounded-xl border border-slate-800 bg-slate-950 px-4 py-3 flex flex-wrap items-center gap-3 text-xs">
-            <span className="font-semibold text-slate-200 shrink-0">时间轴回溯：</span>
-            <input
-              type="range"
-              min={0}
-              max={maxChapterNum}
-              value={graphChapterNum >= 9999 ? maxChapterNum : Math.min(graphChapterNum, maxChapterNum)}
-              onChange={(e) => setGraphChapterNum(Number(e.target.value))}
-              className="flex-1 min-w-40 accent-slate-500 cursor-pointer"
-            />
-            <span className="text-[11px] font-mono tabular-nums text-slate-300 w-24 text-right shrink-0">
-              {graphChapterNum >= 9999 ? `最新(第${maxChapterNum}章)` : `第 ${graphChapterNum} 章`}
-            </span>
-            <button
-              type="button"
-              onClick={() => setGraphChapterNum(9999)}
-              className={`rounded-lg border px-2.5 py-1 text-[11px] transition cursor-pointer ${
-                graphChapterNum >= 9999
-                  ? 'border-slate-100 bg-slate-100 text-slate-950 font-semibold'
-                  : 'border-slate-800 bg-slate-900 text-slate-300 hover:border-slate-700 hover:text-slate-100'
-              }`}
-            >
-              最新状态
-            </button>
-            {graphLoading && <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-300 shrink-0" />}
+          <div className="space-y-3 text-xs">
+            <div className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-[11px] leading-relaxed text-slate-300">
+              保护规则：已锁定章节（含细纲锁/正文锁）与已有正文的章节始终跳过，执行前会自动创建双 BIOS 备份快照。
+            </div>
+            <label className={`flex items-start gap-2.5 rounded-xl border p-3 cursor-pointer transition ${batchClearMode === 'clear_outlines' ? 'border-slate-500 bg-slate-900' : 'border-slate-800 bg-slate-950 hover:border-slate-700'}`}>
+              <input
+                type="radio"
+                name="batchClearMode"
+                checked={batchClearMode === 'clear_outlines'}
+                onChange={() => setBatchClearMode('clear_outlines')}
+                className="mt-0.5 accent-amber-500 cursor-pointer"
+              />
+              <div className="space-y-0.5">
+                <div className="font-semibold text-slate-100">仅清空细纲</div>
+                <div className="text-[11px] text-slate-400">保留章号和标题，只置空细纲</div>
+              </div>
+            </label>
+            <label className={`flex items-start gap-2.5 rounded-xl border p-3 cursor-pointer transition ${batchClearMode === 'delete_empty_chapters' ? 'border-slate-500 bg-slate-900' : 'border-slate-800 bg-slate-950 hover:border-slate-700'}`}>
+              <input
+                type="radio"
+                name="batchClearMode"
+                checked={batchClearMode === 'delete_empty_chapters'}
+                onChange={() => setBatchClearMode('delete_empty_chapters')}
+                className="mt-0.5 accent-amber-500 cursor-pointer"
+              />
+              <div className="space-y-0.5">
+                <div className="font-semibold text-slate-100">连未锁定空章一起删除</div>
+                <div className="text-[11px] text-slate-400">彻底移除无正文且未锁定的章节行</div>
+              </div>
+            </label>
           </div>
+        </ModalShell>
+      )}
 
-          {/* Category Legend */}
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
-            <div className="flex flex-wrap items-center gap-3">
+      {showInstrModal && (
+        <ModalShell
+          open={showInstrModal}
+          onClose={() => setShowInstrModal(false)}
+          title="补充要求 / 定向微调指令"
+          subtitle="用于「AI 模板生成」和「AI 按要求微调」，支持多行输入，Ctrl+Enter 确认保存。"
+          maxWidthClass="max-w-2xl"
+          footer={
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setInstrDraft('')}
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-300 hover:text-rose-400 hover:border-rose-500/40 cursor-pointer"
+                >
+                  清空内容
+                </button>
+                <span className="text-[11px] text-slate-500">{instrDraft.length} 字</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowInstrModal(false)}
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-300 hover:text-slate-100 cursor-pointer"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExtraInstruction(instrDraft.trim());
+                    setShowInstrModal(false);
+                    showToast(instrDraft.trim() ? '已保存补充要求' : '已清空补充要求');
+                  }}
+                  className="rounded-lg bg-slate-100 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:opacity-90 cursor-pointer"
+                >
+                  保存要求
+                </button>
+              </div>
+            </div>
+          }
+        >
+          <div className="space-y-3">
+            <div className="flex flex-wrap gap-1.5">
               {[
-                ['角色', '#b45309'],
-                ['势力', '#2563eb'],
-                ['功法', '#6d28d9'],
-                ['宝物', '#059669'],
-                ['地点', '#575754'],
-                ['伏笔', '#e11d48'],
-              ].map(([cat, color]) => (
-                <span key={cat} className="inline-flex items-center gap-1">
-                  <span className="w-2.5 h-2.5 rounded-full inline-block" style={{ backgroundColor: color }} />
-                  {cat}
-                </span>
+                '主角金手指是熟练度面板，强调“有效重复”与样本缺口',
+                '强化前3章冲突与章末钩子，减少旁白解说',
+                '补全跨阶战力红线、资源代价与配角利益算式',
+                '精简冗余修饰，突出动作推进与爽点兑现节奏',
+              ].map((hint) => (
+                <button
+                  key={hint}
+                  type="button"
+                  onClick={() =>
+                    setInstrDraft((prev) => (prev.trim() ? `${prev.trim()}\n${hint}` : hint))
+                  }
+                  className="rounded-full border border-slate-700 bg-slate-950 px-2.5 py-1 text-[11px] text-slate-300 hover:border-amber-500/50 hover:text-amber-300 transition cursor-pointer"
+                >
+                  + {hint}
+                </button>
               ))}
             </div>
-            <span className="tabular-nums text-slate-500">
-              当前可见 {graphNodes.length} 节点 · {graphEdges.length} 条关系（点击节点查看该章快照）
-            </span>
+            <textarea
+              value={instrDraft}
+              onChange={(e) => setInstrDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  setExtraInstruction(instrDraft.trim());
+                  setShowInstrModal(false);
+                  showToast(instrDraft.trim() ? '已保存补充要求' : '已清空补充要求');
+                }
+              }}
+              rows={8}
+              autoFocus
+              placeholder="在此详细填写你的补充要求或二次微调指令，例如：&#10;1. 主角金手指规则与升级限制&#10;2. 希望重点调整的卷/章节/角色&#10;3. 禁止出现的老套桥段或文风要求"
+              className="w-full min-h-[200px] rounded-xl border border-slate-700 bg-slate-950 p-3.5 text-[13px] leading-6 text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-amber-500/60 resize-y"
+            />
           </div>
-
-          <div className="rounded-xl border border-slate-800 bg-slate-950 p-2 overflow-hidden">
-            <svg viewBox="0 0 700 420" className="w-full h-96">
-              {(() => {
-                const catColors: Record<string, string> = {
-                  角色: '#b45309',
-                  势力: '#2563eb',
-                  功法: '#6d28d9',
-                  宝物: '#059669',
-                  地点: '#575754',
-                  伏笔: '#e11d48',
-                };
-                const list = graphNodes.slice(0, 18);
-                const pos: Record<number, { x: number; y: number }> = {};
-                list.forEach((e, i) => {
-                  const angle = (2 * Math.PI * i) / Math.max(1, list.length) - Math.PI / 2;
-                  pos[e.id] = { x: 350 + 235 * Math.cos(angle), y: 210 + 155 * Math.sin(angle) };
-                });
-                return (
-                  <>
-                    {graphEdges.map((r) => {
-                      const p1 = pos[r.source_id];
-                      const p2 = pos[r.target_id];
-                      if (!p1 || !p2) return null;
-                      const mx = (p1.x + p2.x) / 2;
-                      const my = (p1.y + p2.y) / 2;
-                      const isLinked =
-                        selectedGraphNodeId !== null &&
-                        (r.source_id === selectedGraphNodeId || r.target_id === selectedGraphNodeId);
-                      return (
-                        <g key={r.id}>
-                          <line
-                            x1={p1.x}
-                            y1={p1.y}
-                            x2={p2.x}
-                            y2={p2.y}
-                            stroke={isLinked ? 'var(--color-slate-100)' : 'var(--color-slate-700)'}
-                            strokeWidth={isLinked ? '2.2' : '1.3'}
-                            strokeOpacity={selectedGraphNodeId !== null && !isLinked ? 0.3 : 0.9}
-                          />
-                          <text
-                            x={mx}
-                            y={my - 4}
-                            fill={isLinked ? 'var(--color-slate-100)' : 'var(--color-slate-400)'}
-                            fontSize="10"
-                            textAnchor="middle"
-                            opacity={selectedGraphNodeId !== null && !isLinked ? 0.35 : 1}
-                          >
-                            {r.relation_type}
-                          </text>
-                        </g>
-                      );
-                    })}
-                    {list.map((e) => {
-                      const p = pos[e.id];
-                      const isSel = selectedGraphNodeId === e.id;
-                      const strokeColor = catColors[e.category] || '#b45309';
-                      return (
-                        <g
-                          key={e.id}
-                          onClick={() => setSelectedGraphNodeId(isSel ? null : e.id)}
-                          className="cursor-pointer"
-                        >
-                          <circle
-                            cx={p.x}
-                            cy={p.y}
-                            r={isSel ? 26 : 22}
-                            fill={isSel ? 'var(--color-slate-800)' : 'var(--color-slate-900)'}
-                            stroke={strokeColor}
-                            strokeWidth={isSel ? '2.8' : '2'}
-                          />
-                          <text x={p.x} y={p.y + 4} fill="var(--color-slate-100)" fontSize="11" textAnchor="middle" fontWeight="bold">
-                            {e.name.slice(0, 5)}
-                          </text>
-                        </g>
-                      );
-                    })}
-                  </>
-                );
-              })()}
-            </svg>
-          </div>
-
-          {/* Selected Node Historical Snapshot Inspector */}
-          {selectedGraphNodeId !== null && (() => {
-            const node = graphNodes.find((n) => n.id === selectedGraphNodeId);
-            if (!node) return null;
-            const nodeEdges = graphEdges.filter(
-              (r) => r.source_id === node.id || r.target_id === node.id
-            );
-            return (
-              <div className="rounded-xl border border-slate-800 bg-slate-950 p-3.5 text-xs space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-300">
-                      {node.category}
-                    </span>
-                    <span className="font-semibold text-slate-100 text-sm">{node.name}</span>
-                    {node.aliases && <span className="text-[11px] text-slate-400">别名：{node.aliases}</span>}
-                  </div>
-                  <span className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-300">
-                    当时状态：{node.status}
-                  </span>
-                </div>
-                <p className="text-slate-300 leading-relaxed">{node.description || '（暂无描述）'}</p>
-                {nodeEdges.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 pt-1 border-t border-slate-800/80">
-                    {nodeEdges.map((r) => (
-                      <span
-                        key={r.id}
-                        className="rounded-md border border-slate-800 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300"
-                      >
-                        {r.source_name} —[{r.relation_type}]→ {r.target_name}
-                        {r.description ? `（${r.description}）` : ''}
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </div>
-            );
-          })()}
         </ModalShell>
+      )}
+      {showCharModeModal && (
+        <ModalShell
+          open={showCharModeModal}
+          onClose={() => setShowCharModeModal(false)}
+          title="人物卡生成方式"
+          subtitle="检测到当前项目已有大纲或章节进度，请选择不会破坏剧情一致性的生成方式。"
+          maxWidthClass="max-w-lg"
+          footer={
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowCharModeModal(false)}
+                className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-300 hover:text-slate-100 cursor-pointer"
+              >
+                取消
+              </button>
+            </div>
+          }
+        >
+          <div className="space-y-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                setShowCharModeModal(false);
+                void handleGenerateAsset('lock_existing');
+              }}
+              className="w-full text-left rounded-xl border border-amber-500/50 bg-amber-500/10 p-3.5 hover:bg-amber-500/15 transition cursor-pointer"
+            >
+              <div className="text-sm font-semibold text-amber-300">锁定已有角色，补全/重排关系（推荐）</div>
+              <div className="mt-1 text-xs text-slate-300">保留全部核心角色姓名不变，只补全缺失设定与网状关系。</div>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowCharModeModal(false);
+                void handleGenerateAsset('expand_new');
+              }}
+              className="w-full text-left rounded-xl border border-slate-700 bg-slate-900 p-3.5 hover:border-amber-500/40 transition cursor-pointer"
+            >
+              <div className="text-sm font-semibold text-slate-100">增量扩展一批新人物（结合已有章节与设定）</div>
+              <div className="mt-1 text-xs text-slate-400">自动备份快照，结合大纲与章节进度新增 3~6 位新角色并追加到末尾。</div>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowCharModeModal(false);
+                void handleGenerateAsset('full_replace');
+              }}
+              className="w-full text-left rounded-xl border border-rose-500/35 bg-rose-500/10 p-3.5 hover:bg-rose-500/15 transition cursor-pointer"
+            >
+              <div className="text-sm font-semibold text-rose-300">彻底换一批新人</div>
+              <div className="mt-1 text-xs text-rose-200/80">覆盖前会自动备份快照，但 02 大纲与已有章节中的人物可能出现不同步。</div>
+            </button>
+          </div>
+        </ModalShell>
+      )}
+      {showGraphModal && project?.id && (
+        <CharacterNetworkGraphModal
+          projectId={project.id}
+          projectTitle={project.title}
+          maxChapterNum={maxChapterNum}
+          onClose={() => setShowGraphModal(false)}
+          onRelationsChanged={() => {
+            void loadProjectDetail(project.id);
+          }}
+          onToast={showToast}
+        />
       )}
 
       {/* Packaging Generator Modal */}
@@ -3244,7 +4293,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                         let acc = '';
                         await streamSSE(
                           `/api/projects/${targetProjId}/generate-asset`,
-                          { asset_type: field, extra_instruction: '' },
+                          wizWebSearch ? { asset_type: field, extra_instruction: '', enable_web_search: true } : { asset_type: field, extra_instruction: '' },
                           (tok) => {
                             acc += tok;
                             setWizContent(acc);
@@ -3270,6 +4319,25 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                     {generating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
                     {wizContent ? '重新生成本步' : '开始生成本步'}
                   </button>
+                </div>
+                <div className="flex items-center justify-end gap-2 shrink-0">
+                  <label
+                    title="手动勾选：默认关闭，勾选后持续保持开启，直到你手动取消"
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] cursor-pointer select-none transition ${
+                      wizWebSearch
+                        ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                        : 'border-slate-800 bg-slate-950 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={wizWebSearch}
+                      onChange={(e) => setWizWebSearch(e.target.checked)}
+                      className="accent-amber-400 w-3 h-3"
+                    />
+                    <Globe2 className="w-3 h-3 shrink-0" />
+                    <span>联网检索{wizWebSearch ? '（已启用）' : ''}</span>
+                  </label>
                 </div>
 
                 {wizLog && <div className="rounded bg-slate-950 px-3 py-1.5 text-xs text-emerald-400 shrink-0">{wizLog}</div>}
@@ -3304,7 +4372,9 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                         let acc = '';
                         await streamSSE(
                           `/api/projects/${targetProjId}/revise-asset`,
-                          { asset_type: field, current_content: wizContent, instruction: wizChatInput },
+                          wizWebSearch
+                            ? { asset_type: field, current_content: wizContent, instruction: wizChatInput, enable_web_search: true }
+                            : { asset_type: field, current_content: wizContent, instruction: wizChatInput },
                           (tok) => {
                             acc += tok;
                             setWizContent(acc);
@@ -3603,9 +4673,12 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
 
       {showArchChat && (
         <ModalShell
-          onClose={() => !archLoading && !archCommitting && setShowArchChat(false)}
-          closeOnBackdrop={!archLoading && !archCommitting}
-          closeOnEsc={!archLoading && !archCommitting}
+          onClose={() => {
+            setShowArchChat(false);
+            setArchConfirmOpen(false);
+          }}
+          closeOnBackdrop={true}
+          closeOnEsc={true}
           maxWidthClass="max-w-3xl"
           heightClass="h-[85vh]"
           title={
@@ -3614,43 +4687,61 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
               <span>AI 对话式立项工坊（五步共创）</span>
             </>
           }
-          subtitle="自由与策划 AI 多轮打磨卖点、世界观、人物、总纲与黄金三章，满意后点击右上角一键立项。"
+          subtitle="草稿自动保存在本地，请求/立项期间可随时关闭弹窗到其他页面查看后台任务进度。"
           headerActions={
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <input
+                  type="text"
+                  list="arch-genre-presets"
+                  value={archGenre}
+                  onChange={(e) => setArchGenre(e.target.value)}
+                  placeholder="题材（可自填）"
+                  className="w-28 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-slate-600"
+                />
+                <datalist id="arch-genre-presets">
+                  <option value="玄幻" />
+                  <option value="都市脑洞" />
+                  <option value="仙侠" />
+                  <option value="悬疑民俗" />
+                  <option value="历史架空" />
+                  <option value="同人" />
+                </datalist>
+              </div>
               <select
-                value={archGenre}
-                onChange={(e) => setArchGenre(e.target.value)}
-                className="rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200"
+                value={archMode}
+                onChange={(e) => setArchMode(e.target.value as 'minimal' | 'full')}
+                title="最小建库只创建立项卡与约束纪要，后续逐层确认生成；一键全套将同时生成世界观/人物卡/总纲/前3章"
+                className="rounded-lg border border-slate-800 bg-slate-950 px-2 py-1.5 text-xs text-slate-200 focus:outline-none"
               >
-                <option value="玄幻">玄幻</option>
-                <option value="都市脑洞">都市脑洞</option>
-                <option value="仙侠">仙侠</option>
-                <option value="悬疑民俗">悬疑民俗</option>
-                <option value="历史架空">历史架空</option>
-                <option value="同人">同人</option>
+                <option value="minimal">最小建库（推荐）</option>
+                <option value="full">一键全套生成</option>
               </select>
+              <label
+                title="手动勾选：默认关闭，勾选后持续保持开启，直到你手动取消"
+                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-xs cursor-pointer select-none transition ${
+                  archWebSearch
+                    ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                    : 'border-slate-800 bg-slate-950 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  checked={archWebSearch}
+                  onChange={(e) => setArchWebSearch(e.target.checked)}
+                  className="accent-amber-400 w-3 h-3"
+                />
+                <Globe2 className="w-3 h-3 shrink-0" />
+                <span>联网</span>
+              </label>
               <button
                 type="button"
                 disabled={archCommitting || archLoading || archMessages.length < 2}
-                onClick={async () => {
-                  setArchCommitting(true);
-                  setArchError('');
-                  try {
-                    const res = await trendsApi.architectCommit(archMessages, archGenre);
-                    await loadProjects();
-                    onSelectProject(res.project.id);
-                    setShowArchChat(false);
-                    showToast(`已从对话一键立项《${res.project.title}》！`);
-                  } catch (err) {
-                    setArchError(err instanceof Error ? err.message : '立项失败');
-                  } finally {
-                    setArchCommitting(false);
-                  }
-                }}
+                onClick={() => setArchConfirmOpen(true)}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-slate-100 hover:opacity-90 disabled:opacity-50 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition cursor-pointer"
               >
                 {archCommitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <BookPlus className="w-3.5 h-3.5" />}
-                {archCommitting ? '正在生成立项档案...' : '对话完成 · 一键立项'}
+                {archCommitting ? '后台立项中...' : '对话完成 · 立项'}
               </button>
             </div>
           }
@@ -3661,13 +4752,14 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                 e.preventDefault();
                 const text = archInput.trim();
                 if (!text || archLoading) return;
+                const useSearch = archWebSearch;
                 const nextMsgs: ChatTurn[] = [...archMessages, { role: 'user', content: text }];
                 setArchMessages(nextMsgs);
                 setArchInput('');
                 setArchLoading(true);
                 setArchError('');
                 try {
-                  const res = await trendsApi.architectChat(nextMsgs, archGenre);
+                  const res = await trendsApi.architectChat(nextMsgs, archGenre, useSearch);
                   setArchMessages([...nextMsgs, { role: 'assistant', content: res.reply }]);
                 } catch (err) {
                   setArchError(err instanceof Error ? err.message : '对话请求失败');
@@ -3695,6 +4787,68 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
             </form>
           }
         >
+          {archConfirmOpen && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 space-y-2.5 text-xs">
+              <div className="font-semibold text-amber-200">立项确认预览</div>
+              <div className="text-slate-300 space-y-1">
+                <div>题材：<span className="text-slate-100 font-medium">{archGenre.trim() || '玄幻'}</span></div>
+                <div>
+                  建库模式：
+                  <span className="text-slate-100 font-medium">
+                    {archMode === 'minimal'
+                      ? '最小建库（仅生成立项卡 + 对话约束纪要 + 初始双 BIOS 快照，不提前生成世界观/人物/总纲/前3章）'
+                      : '一键全套生成（同时生成世界观、人物卡、总纲、黄金三章细纲并提取实体）'}
+                  </span>
+                </div>
+                <div>联网检索：<span className="text-slate-100 font-medium">{archWebSearch ? '已手动勾选启用' : '关闭'}</span></div>
+              </div>
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={archCommitting}
+                  onClick={async () => {
+                    const useSearch = archWebSearch;
+                    setArchCommitting(true);
+                    setArchError('');
+                    setArchConfirmOpen(false);
+                    try {
+                      const res = await trendsApi.architectCommit(archMessages, archGenre, {
+                        mode: archMode,
+                        enable_web_search: useSearch,
+                      });
+                      try {
+                        window.localStorage.removeItem(ARCH_DRAFT_KEY);
+                      } catch {}
+                      setArchMessages([ARCH_DEFAULT_GREETING]);
+                      await loadProjects();
+                      onSelectProject(res.project.id);
+                      setShowArchChat(false);
+                      showToast(
+                        archMode === 'minimal'
+                          ? `已创建最小立项卡《${res.project.title}》，请按阶梯逐层确认！`
+                          : `已从对话全套立项《${res.project.title}》！`
+                      );
+                    } catch (err) {
+                      setArchError(err instanceof Error ? err.message : '立项失败');
+                    } finally {
+                      setArchCommitting(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                >
+                  {archCommitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                  确认立项
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setArchConfirmOpen(false)}
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-300 hover:text-slate-100 cursor-pointer"
+                >
+                  返回继续聊
+                </button>
+              </div>
+            </div>
+          )}
           {archMessages.map((m, idx) => (
             <div
               key={idx}
@@ -3715,7 +4869,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
             <div className="flex justify-start">
               <div className="rounded-xl bg-slate-950 border border-slate-800 px-4 py-2.5 text-xs text-slate-400 flex items-center gap-2">
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-300" />
-                策划 AI 正在推演...
+                策划 AI 正在推演（可关闭弹窗稍后回来）...
               </div>
             </div>
           )}
@@ -3725,6 +4879,72 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
             </div>
           )}
         </ModalShell>
+      )}
+      <SafetyGuardModal
+        open={guardModalOpen}
+        mode={guardModalMode}
+        onClose={() => setGuardModalOpen(false)}
+        impact={guardImpact}
+        impactLoading={guardImpactLoading}
+        onConfirmImpact={guardPendingSave ? () => void guardPendingSave() : undefined}
+        postCheck={guardPostCheck}
+        onForceProceed={guardPendingSave ? () => void guardPendingSave() : undefined}
+        snapshots={guardSnapshots}
+        snapshotsLoading={guardSnapshotsLoading}
+        onCreateSnapshot={handleCreateDualBiosSnapshot}
+        onRestoreSnapshot={handleRestoreDualBiosSnapshot}
+      />
+      {project && ['world_bible', 'character_matrix', 'total_outline', 'volume_outlines'].includes(tab) && (
+        <HistoryDiffModal
+          open={assetHistoryOpen}
+          onClose={() => setAssetHistoryOpen(false)}
+          title={`${ASSET_META[tab as keyof typeof ASSET_META].label} · 历史快照对比`}
+          subtitle={project.title}
+          currentText={String((project as unknown as Record<string, unknown>)[tab] || '')}
+          items={assetSnapshots}
+          saving={assetHistorySaving}
+          restoring={assetHistoryRestoring}
+          onSaveSnapshot={async () => {
+            setAssetHistorySaving(true);
+            try {
+              await aiHistoryApi.saveSnapshot(project.id, {
+                kind: `asset_snapshot:${tab}`,
+                content: String((project as unknown as Record<string, unknown>)[tab] || ''),
+                title: `${ASSET_META[tab as keyof typeof ASSET_META].label} 手动快照`,
+                trigger: '手存',
+              });
+              await refreshAssetSnapshots(project.id, tab);
+              showToast('已保存当前设定快照');
+            } catch {
+              showToast('保存设定快照失败');
+            } finally {
+              setAssetHistorySaving(false);
+            }
+          }}
+          onRestore={async (item) => {
+            setAssetHistoryRestoring(true);
+            try {
+              const res = await aiHistoryApi.restore(item.id);
+              setProject((prev) => (prev ? { ...prev, [tab]: res.content || '' } : prev));
+              setDirtyTabs((prev) => ({ ...prev, [tab]: false }));
+              await refreshAssetSnapshots(project.id, tab);
+              showToast('已恢复所选版本（原版本已自动备份）');
+            } catch (err) {
+              showToast(err instanceof Error && err.message ? err.message : '恢复设定快照失败');
+            } finally {
+              setAssetHistoryRestoring(false);
+            }
+          }}
+          onDelete={async (item) => {
+            try {
+              await aiHistoryApi.remove(item.id);
+              setAssetSnapshots((prev) => prev.filter((x) => x.id !== item.id));
+              showToast('已删除该条快照');
+            } catch {
+              showToast('删除快照失败');
+            }
+          }}
+        />
       )}
     </>
   );

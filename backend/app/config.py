@@ -39,4 +39,7 @@ DEFAULT_SETTINGS = {
     "outbound_domains": "",
     "outbound_rate_limit": "20",
     "outbound_strip_cookies": "true",
+    "web_search_enabled": "false",
+    "web_search_provider": "auto",  # "auto" | "dashscope" | "deepseek" | "off"
+    "web_search_max_results": "5",
 }

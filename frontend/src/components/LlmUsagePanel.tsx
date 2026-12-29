@@ -259,6 +259,7 @@ type ViewTab = 'models' | 'scenes' | 'daily' | 'logs' | 'pricing';
 export function LlmUsagePanel() {
   const [data, setData] = useState<LlmMetricsSummary | null>(null);
   const [loading, setLoading] = useState(false);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<string>('');
   const [activeTab, setActiveTab] = useState<ViewTab>('models');
 
   // Filters
@@ -303,11 +304,16 @@ export function LlmUsagePanel() {
     [offset, days, modelFilter, categoryFilter, sceneFilter, tierFilter, statusFilter, searchQuery]
   );
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (manual = false) => {
     setLoading(true);
     try {
       const res = await api.getLlmMetrics(queryParams);
-      if (mountedRef.current) setData(res);
+      if (mountedRef.current) {
+        setData(res);
+        const now = new Date();
+        setLastUpdatedAt(`${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`);
+        if (manual) globalToast.success('已刷新 AI 调用与成本数据');
+      }
     } catch (err) {
       if (mountedRef.current) {
         globalToast.error(`加载 AI 调用记录失败：${(err as Error).message}`);
@@ -467,11 +473,12 @@ export function LlmUsagePanel() {
           <button
             type="button"
             disabled={loading}
-            onClick={() => void loadData()}
-            className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1 text-[11px] text-slate-300 hover:text-slate-100 hover:border-slate-700 cursor-pointer"
+            onClick={() => void loadData(true)}
+            title={lastUpdatedAt ? `上次刷新：${lastUpdatedAt}` : '点击刷新最新调用与成本数据'}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1 text-[11px] text-slate-300 hover:text-slate-100 hover:border-slate-700 disabled:opacity-55 cursor-pointer"
           >
             <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
-            刷新
+            {loading ? '刷新中...' : '刷新'}
           </button>
           <button
             type="button"

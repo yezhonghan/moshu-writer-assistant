@@ -68,6 +68,28 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.warning("Failed to install system log handler", exc_info=True)
     try:
+        loop = asyncio.get_running_loop()
+        prev_handler = loop.get_exception_handler()
+
+        def _ignore_proactor_disconnect(ev_loop, context):
+            exc = context.get("exception")
+            msg = str(context.get("message") or "")
+            handle_str = str(context.get("handle") or "")
+            if (
+                isinstance(exc, ConnectionResetError)
+                and getattr(exc, "winerror", None) == 10054
+                and ("_call_connection_lost" in msg or "_call_connection_lost" in handle_str)
+            ):
+                return
+            if prev_handler is not None:
+                prev_handler(ev_loop, context)
+            else:
+                ev_loop.default_exception_handler(context)
+
+        loop.set_exception_handler(_ignore_proactor_disconnect)
+    except Exception:
+        logger.warning("Failed to install proactor disconnect filter", exc_info=True)
+    try:
         from .services.task_manager import mark_stale_tasks_on_startup
 
         mark_stale_tasks_on_startup()
@@ -313,6 +335,11 @@ app.include_router(trends.router)
 app.include_router(tasks.router)
 
 
+@app.get("/api/health")
+def health():
+    return {"status": "ok"}
+
+
 def _resolve_frontend_dist() -> Path:
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         candidate = Path(sys._MEIPASS) / "frontend_dist"
@@ -333,8 +360,3 @@ if _DIST_DIR.exists():
         if full_path and target.exists() and target.is_file():
             return FileResponse(str(target))
         return FileResponse(str(_DIST_DIR / "index.html"))
-
-
-@app.get("/api/health")
-def health():
-    return {"status": "ok"}

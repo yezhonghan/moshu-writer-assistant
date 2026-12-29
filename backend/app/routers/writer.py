@@ -71,7 +71,7 @@ _SSE_HEADERS = {
 def match_lorebook_entities(project_id: int, text_blob: str) -> List[Dict[str, Any]]:
     with db_session() as conn:
         rows = conn.execute(
-            "SELECT id, name, aliases, category, status, trigger_keywords, description FROM entities WHERE project_id = ?",
+            "SELECT id, name, aliases, category, status, trigger_keywords, description FROM entities WHERE project_id = ? AND COALESCE(is_archived, 0) = 0",
             (project_id,),
         ).fetchall()
     direct_matched: List[Dict[str, Any]] = []
@@ -370,7 +370,7 @@ def _normalize_director_beats(
                 "do_not_touch": "",
                 "info_gap": "严禁泄露主角底牌给未出场/不知情配角",
                 "action_anchors": "具体物理动作与场景物件交互",
-                "dialogue_tone": "人物口癖分明、带潜台词",
+                "dialogue_tone": "贴合人物自然语气、分寸与称呼（一般人物勿强加口癖或习惯性小动作）",
                 "target_words": target_words,
             }
         )
@@ -436,7 +436,7 @@ async def _run_beat_de_ai_gate(
         lines.append(f"- 命中套壳词「{h.get('match')}」（{h.get('tip')}）：{h.get('snippet')}")
     for ph in psych_hits[:3]:
         lines.append(f"- 命中抽象心理直述「{ph.get('match')}」（{ph.get('tip')}）：{ph.get('snippet')}")
-    for sw in struct_warns[:3]:
+    for sw in struct_warns[:5]:
         lines.append(f"- 结构问题：{sw}")
     for ew in end_warns[:2]:
         lines.append(f"- 章尾出现升华套话（匹配 {ew}），请删去升华改用具体动作/台词收尾")
@@ -722,6 +722,14 @@ async def expand_single_beat(payload: WriterExpandBeatRequest, request: Request)
 
 @router.post("/generate")
 async def generate_content(payload: WriterGenerateRequest, request: Request):
+    if payload.mode == "beat_sheet" and payload.chapter_id:
+        from ..services.safety_guard_service import check_chapter_lock_reason
+        with db_session() as _lconn:
+            _lch = _lconn.execute("SELECT chapter_num, is_locked, outline_locked, content_locked FROM chapters WHERE id = ?", (payload.chapter_id,)).fetchone()
+        if _lch is not None:
+            _lerr = check_chapter_lock_reason(_lch, ["outline"])
+            if _lerr:
+                raise HTTPException(status_code=423, detail=_lerr)
     ctx = _load_writer_context(payload)
     world_bible = ctx["world_bible"]
     character_matrix = ctx["character_matrix"]
@@ -1119,24 +1127,43 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                 except Exception as _persist_exc:
                     import logging
                     logging.getLogger(__name__).warning("save_ai_history failed (%s): %s", payload.mode, _persist_exc)
+            if payload.mode != "beat_sheet" and payload.chapter_id and final_text.strip():
+                try:
+                    with db_session() as _pconn:
+                        _prow = _pconn.execute("SELECT content, chapter_num, project_id FROM chapters WHERE id = ?", (payload.chapter_id,)).fetchone()
+                    if _prow is not None and (_prow["content"] or "").strip():
+                        from ..services.ai_history_service import save_snapshot
+                        _trig_map = {"polish": "润色", "rewrite": "重生成", "expand": "微调", "continue": "微调", "draft": "首写"}
+                        _trig = _trig_map.get(payload.mode, "重生成")
+                        save_snapshot(kind="chapter_snapshot:content", content=str(_prow["content"]), title=f"覆盖前备份 · 第{_prow['chapter_num']}章正文", trigger=_trig, project_id=payload.project_id or _prow["project_id"], chapter_id=payload.chapter_id, new_content=final_text)
+                except Exception:
+                    pass
             outline_persisted = False
             if payload.mode == "beat_sheet" and payload.chapter_id and final_text.strip():
                 try:
                     from datetime import datetime, timezone
                     _now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
                     with db_session() as _conn:
-                        _row = _conn.execute("SELECT outline, chapter_num, project_id FROM chapters WHERE id = ?", (payload.chapter_id,)).fetchone()
+                        _row = _conn.execute("SELECT outline, chapter_num, project_id, is_locked, outline_locked, content_locked FROM chapters WHERE id = ?", (payload.chapter_id,)).fetchone()
                         if _row is not None:
                             _old_outline = (_row["outline"] or "").strip()
                             if _old_outline and _old_outline != final_text.strip():
                                 try:
-                                    from ..services.ai_history_service import save_ai_history
-                                    save_ai_history(kind="chapter_outline_snapshot", content=_old_outline, title=f"覆盖前备份 · 第{_row['chapter_num']}章细纲", project_id=payload.project_id or _row["project_id"], chapter_id=payload.chapter_id, meta={"reason": "beat_sheet_replace"})
+                                    from ..services.ai_history_service import save_snapshot
+                                    save_snapshot(kind="chapter_outline_snapshot", content=_old_outline, title=f"覆盖前备份 · 第{_row['chapter_num']}章细纲", trigger="重生成", project_id=payload.project_id or _row["project_id"], chapter_id=payload.chapter_id, new_content=final_text, extra_meta={"reason": "beat_sheet_replace"})
                                 except Exception:
                                     pass
-                            _conn.execute("UPDATE chapters SET outline = ?, updated_at = ? WHERE id = ?", (final_text, _now_iso, payload.chapter_id))
-                            _conn.commit()
-                            outline_persisted = True
+                            from ..services.safety_guard_service import check_chapter_lock_reason, mark_downstream_dirty
+                            _lerr = check_chapter_lock_reason(_row, ["outline"])
+                            if _lerr:
+                                done_payload["outline_persisted"] = False
+                                done_payload["outline_skip_reason"] = _lerr
+                            else:
+                                _conn.execute("UPDATE chapters SET outline = ?, updated_at = ? WHERE id = ?", (final_text, _now_iso, payload.chapter_id))
+                                if _old_outline != final_text.strip():
+                                    mark_downstream_dirty(int(payload.project_id or _row["project_id"]), source_type="chapter_outline", source_key=str(payload.chapter_id), source_label=f"第{_row['chapter_num']}章细纲", new_text=final_text, conn=_conn)
+                                _conn.commit()
+                                outline_persisted = True
                     if outline_persisted:
                         done_payload["outline_persisted"] = True
                 except Exception as _ol_exc:
@@ -1346,7 +1373,7 @@ async def slash_beat(payload: SlashBeatRequest, request: Request):
     context_blocks = [
         block for block in (
             f"【文风指纹（必须严格执行）】\n{style_fingerprint}" if style_fingerprint else "",
-            f"【角色声纹（对白口癖必须贴合）】\n{character_voices}" if character_voices else "",
+            f"【角色声纹（贴合人物自然语气、分寸与称呼；一般人物勿强加口癖或习惯性小动作）】\n{character_voices}" if character_voices else "",
             f"【动态世界书】\n{lorebook_text}" if lorebook_text else "",
         ) if block
     ]
@@ -1554,10 +1581,10 @@ async def run_dialogue_theater(payload: DialogueTheaterRequest):
             "content": (
                 "你是顶级网文群像编剧，正在「小黑屋对话飙戏沙盒」中演练一场高质量对手戏。\n"
                 "要求：\n"
-                "1. 严格区分每个角色的语言风格、口癖、身份称呼与潜台词，绝不千人一面；\n"
-                "2. 由对话意图、立场交锋与剧情节奏驱动场面，仅在情节转折或姿态/关系真实变化时穿插动作或物件交互，严禁每轮台词机械强加重复的手部/微动作（如搓手指、敲桌面、端茶停步等），砍掉无意义的“他冷笑道/他微微一笑道”；\n"
+                "1. 区分每个角色的自然语气、分寸、身份称呼与潜台词，绝不千人一面（一般人物勿强加口癖或习惯性小动作）；\n"
+                "2. 长短句结合、由对话意图与立场交锋驱动场面：在合适轮次穿插贴合处境的神态、动作或场景细节，合并“嗯/啊/是吗/然后呢”等纯过渡水词，避免一连串光秃秃念剧本式短对话；同时严禁每轮机械强加重复手部小动作（如搓手指、敲桌面、端茶停步等），砍掉无意义的“他冷笑道/他微微一笑道”；\n"
                 "3. 严格遵守信息差：不知道底牌的角色只能按自己的误判试探与施压；\n"
-                "4. 直接输出可直接拼入小说正文的高质感对话段落，不要加剧本式角色冒号前缀。"
+                "4. 排版与标点规范：人物台词全用中文全角双引号、“某某说”就近贴住台词、换人说话必另起一段，慎用破折号；直接输出可直接拼入小说正文的高质感对话段落，不要加剧本式角色冒号前缀。"
             ),
         },
         {
@@ -1566,7 +1593,7 @@ async def run_dialogue_theater(payload: DialogueTheaterRequest):
 【本场冲突与场景】{payload.conflict_setup}
 【信息差与盲区】{payload.hidden_info_gap or '各方互相试探，主角藏着未亮出的底牌'}
 【交锋基调与轮数】{payload.tone}（约 {payload.turns} 轮来回交锋）
-{f'\n【结构化角色声纹卡（必须严格执行口癖与称呼）】\n{voice_block}' if voice_block else ''}
+{f'\n【结构化角色声纹卡（贴合人物自然语气、分寸与称呼；一般人物勿强加口癖或习惯性小动作）】\n{voice_block}' if voice_block else ''}
 {f'\n【世界观设定参考】\n{world_ctx}' if world_ctx else ''}\n{f'\n【总纲/分卷阶段参考】\n{outline_ctx}' if outline_ctx else ''}\n{f'\n【人物卡参考】\n{char_matrix}' if char_matrix else ''}""",
         },
     ]

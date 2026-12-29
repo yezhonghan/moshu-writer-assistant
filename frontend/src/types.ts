@@ -1,4 +1,5 @@
 export type ThinkingMode = 'auto' | 'enabled' | 'disabled' | 'default';
+export type WebSearchProvider = 'auto' | 'dashscope' | 'deepseek' | 'off';
 
 export interface AppSettings {
   llm_base_url: string;
@@ -19,6 +20,9 @@ export interface AppSettings {
   embedding_model: string;
   compliance_enabled?: string;
   reviews_in_ai_enabled?: string;
+  web_search_enabled?: string;
+  web_search_provider?: WebSearchProvider;
+  web_search_max_results?: number;
 }
 
 export interface Chapter {
@@ -33,6 +37,13 @@ export interface Chapter {
   story_location?: string;
   content_hash?: string;
   word_count: number;
+  is_locked?: number;
+  outline_locked?: number;
+  content_locked?: number;
+  dirty_flag?: number;
+  dirty_reason?: string;
+  dirty_source?: string;
+  dirty_updated_at?: string;
   updated_at: string;
 }
 
@@ -47,6 +58,8 @@ export interface NovelProject {
   total_outline?: string;
   volume_outlines?: string;
   style_fingerprint?: string;
+  locked_fields_json?: string;
+  dirty_fields_json?: string;
   benchmark_report_id?: number;
   benchmark_report_title?: string;
   created_at: string;
@@ -1287,6 +1300,21 @@ export interface BatchChapterOutlineResult {
   arc_theme: string;
   count: number;
   chapters: BatchChapterOutlineItem[];
+  created_chapters?: number[];
+  updated_chapters?: number[];
+  skipped_locked?: number[];
+  skipped_existing?: number[];
+}
+
+export interface ClearUnlockedOutlinesResult {
+  ok: boolean;
+  mode?: 'clear_outlines' | 'delete_empty_chapters';
+  cleared_count: number;
+  cleared_chapters: number[];
+  deleted_count?: number;
+  deleted_chapters?: number[];
+  skipped_locked: number[];
+  skipped_has_content: number[];
 }
 
 export interface LlmTierMetric {
@@ -1727,4 +1755,252 @@ export interface AuditRepairResponse {
   preservation_ratio: number;
   applied_to_chapter: boolean;
   source_issues_count: number;
+}
+
+export interface ProjectSearchHit {
+  source_type: string;
+  source_key: string;
+  id: number;
+  chapter_id: number | null;
+  chapter_num: number | null;
+  title: string;
+  match_count: number;
+  snippet: string;
+  updated_at: string;
+}
+
+export interface ProjectSearchResponse {
+  query: string;
+  total: number;
+  items: ProjectSearchHit[];
+}
+
+export interface ChapterElementEntry {
+  name: string;
+  category: 'characters' | 'locations' | 'items' | 'events';
+  source: string;
+  outline_count: number;
+  content_count: number;
+  total_count: number;
+  snippet: string;
+}
+
+export interface ChapterElementCandidate {
+  term: string;
+  count: number;
+  snippet: string;
+}
+
+export interface ChapterElementConflict {
+  kind: 'stale_name' | 'repeated_number';
+  severity: 'warn' | 'info';
+  term: string;
+  count: number;
+  message: string;
+  snippet: string;
+}
+
+export interface ChapterContinuityStrip {
+  stage_title: string;
+  stage_range: string;
+  monetize_item: string;
+  hook_summary: string;
+}
+
+export interface ChapterElementsResponse {
+  project_id: number;
+  chapter_id: number;
+  chapter_num: number;
+  groups: {
+    characters: ChapterElementEntry[];
+    locations: ChapterElementEntry[];
+    items: ChapterElementEntry[];
+    events: ChapterElementEntry[];
+  };
+  candidates: ChapterElementCandidate[];
+  conflicts: ChapterElementConflict[];
+  continuity: ChapterContinuityStrip | null;
+}
+
+export interface SnapshotRestoreResponse {
+  ok: boolean;
+  target_type: 'chapter_content' | 'chapter_outline' | 'asset';
+  field?: string;
+  project_id: number;
+  chapter_id?: number;
+  content: string;
+  word_count?: number;
+  backup_item?: AiGenerationHistoryItem;
+}
+
+
+export type CharacterRelationKind = 'hostile' | 'ally' | 'interest' | 'secret';
+
+export interface CharacterGraphNode {
+  id: string;
+  entity_id: number | null;
+  name: string;
+  category: string;
+  status: string;
+  is_core: boolean;
+  is_protagonist: boolean;
+  stance: string;
+  power_level: string;
+  stage_label: string;
+  description: string;
+  appeared_chapters: number[];
+  mention_count: number;
+  degree: number;
+}
+
+export interface CharacterGraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  source_name: string;
+  target_name: string;
+  label: string;
+  relation_type: string;
+  semantic_kind: CharacterRelationKind;
+  description: string;
+  directed: boolean;
+  is_dashed: boolean;
+  is_manual: boolean;
+  origin: string;
+  relation_id: number | null;
+  edge_key: string;
+  effective_chapter: number;
+}
+
+export interface CharacterGraphStats {
+  total_nodes: number;
+  core_nodes: number;
+  total_edges: number;
+  hostile_count: number;
+  ally_count: number;
+  interest_count: number;
+  secret_count: number;
+  manual_count: number;
+  parsed_count: number;
+}
+
+export interface CharacterGraphResponse {
+  nodes: CharacterGraphNode[];
+  edges: CharacterGraphEdge[];
+  stats: CharacterGraphStats;
+}
+
+
+export interface GuardImpactAsset {
+  field: string;
+  label: string;
+  is_locked: boolean;
+  matched_terms: string[];
+  char_count: number;
+}
+
+export interface GuardImpactChapter {
+  id: number;
+  chapter_num: number;
+  title: string;
+  has_outline: boolean;
+  has_content: boolean;
+  is_locked: boolean;
+  matched_terms: string[];
+  snippet: string;
+}
+
+export interface GuardImpactEntity {
+  id: number;
+  name: string;
+  category: string;
+  is_locked: boolean;
+  matched_terms: string[];
+}
+
+export interface GuardImpactPreviewResult {
+  target_type: string;
+  target_key: string;
+  terms_scanned: string[];
+  affected_assets: GuardImpactAsset[];
+  affected_chapters: GuardImpactChapter[];
+  affected_entities: GuardImpactEntity[];
+  summary: {
+    assets_count: number;
+    chapters_count: number;
+    entities_count: number;
+    locked_count: number;
+    total_count: number;
+  };
+}
+
+export interface GuardPostCheckIssue {
+  code: string;
+  severity: 'block' | 'warn';
+  message: string;
+  detail?: string;
+}
+
+export interface GuardPostCheckResult {
+  ok: boolean;
+  level: 'pass' | 'warn' | 'block';
+  issues: GuardPostCheckIssue[];
+}
+
+export interface GuardBatchSnapshot {
+  id: number;
+  record_uid: string;
+  project_id: number;
+  title: string;
+  created_at: string;
+  meta: {
+    trigger?: string;
+    chapter_count?: number;
+    char_count?: number;
+    asset_fields?: string[];
+  };
+}
+
+export interface GuardDirtyFieldInfo {
+  source: string;
+  reason: string;
+  updated_at: string;
+}
+
+export interface GuardStatus {
+  project_id: number;
+  locked_fields: string[];
+  dirty_fields: Record<string, GuardDirtyFieldInfo>;
+  locked_chapters: Array<{
+    id: number;
+    chapter_num: number;
+    title: string;
+    is_locked: number;
+    outline_locked: number;
+    content_locked: number;
+  }>;
+  dirty_chapters: Array<{
+    id: number;
+    chapter_num: number;
+    title: string;
+    dirty_flag: number;
+    dirty_reason: string;
+    dirty_source: string;
+    dirty_updated_at: string;
+  }>;
+  locked_entities: Array<{ id: number; name: string; category: string; is_locked: number }>;
+  dirty_entities: Array<{
+    id: number;
+    name: string;
+    category: string;
+    dirty_flag: number;
+    dirty_reason: string;
+    dirty_source: string;
+    dirty_updated_at: string;
+  }>;
+  summary: {
+    locked_total: number;
+    dirty_total: number;
+  };
+  recent_snapshots: GuardBatchSnapshot[];
 }

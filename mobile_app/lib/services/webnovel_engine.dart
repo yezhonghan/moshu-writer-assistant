@@ -51,14 +51,37 @@ class WebnovelEngine {
   }
 
   static String formatWebnovelProse(String text) {
-    final lines = text.replaceAll('\r\n', '\n').split('\n');
-    final cleaned = <String>[];
-    for (final raw in lines) {
-      final t = raw.trim();
-      if (t.isEmpty) continue;
-      cleaned.add('\u3000\u3000$t');
+    final normalized = text
+        .replaceAll('\r\n', '\n')
+        .replaceAll(RegExp(r'[△▲▼▽★☆♥♡♛♕√✔✕✖✦✧※]'), '')
+        .replaceAll(RegExp(r'\.{3,}'), '……')
+        .replaceAll(RegExp(r'(?<!—)—(?!—)'), '——')
+        .replaceAll(
+          RegExp(r'(?<=[\u4e00-\u9fff，。！？；：、“”‘’（）])[^\S\r\n]+(?=[\u4e00-\u9fff，。！？；：、“”‘’（）])'),
+          '',
+        );
+    final rawLines = normalized
+        .split('\n')
+        .map((l) => l.trim().replaceFirst(RegExp(r'^[　\s]+'), ''))
+        .where((l) => l.isNotEmpty)
+        .toList();
+    final stitched = <String>[];
+    final headingOrMeta = RegExp(r'^(?:[【\[]|[-*•・#]|第[零一二三四五六七八九十百千万两0-9]+[章节回卷集篇]\b)');
+    final startsQuoteOrMeta = RegExp(r'^(?:[“「『【\[]|[-*•・#]|第[零一二三四五六七八九十百千万两0-9]+[章节回卷集篇]\b)');
+    for (final l in rawLines) {
+      if (stitched.isNotEmpty &&
+          RegExp(r'[，、]$').hasMatch(stitched.last) &&
+          !headingOrMeta.hasMatch(stitched.last) &&
+          !startsQuoteOrMeta.hasMatch(l)) {
+        stitched[stitched.length - 1] = '${stitched.last}$l';
+      } else {
+        stitched.add(l);
+      }
     }
-    return cleaned.join('\n\n');
+    return stitched.map((t) {
+      if (t.startsWith('#') || t.startsWith('——')) return t;
+      return '\u3000\u3000$t';
+    }).join('\n\n');
   }
 
   static List<ParsedChapter> splitIntoChapters(String text) {
@@ -276,32 +299,7 @@ class WebnovelEngine {
     },
   };
 
-  static Map<String, List<String>> _trackCraftExamples = {
-    'brainhole_farming': [
-      '僵硬冷面（禁止）：“他面无表情地审视着变异结果，心中暗道这很有趣。随后他缓缓抬手，运转效率提升了0.42%，空气仿佛凝固。”',
-      '脑洞人味（效仿）：“他盯着神域里那群举着锄头开会的蜜蜂，整个人都沉默了。别人的眷族辛辛苦苦采蜜，他家这群玩意儿居然在研究怎么搞流水线？行吧，只要不罢工，【血糯米·变异】照样往里砸！”',
-    ],
-    'upgrade_thrill': [
-      '干瘪播报（禁止）：“他脸色铁青，心中无比愤怒，一拳挥出，能量波动极其恐怖，众人纷纷倒吸一口凉气，全场哗然。”',
-      '热血张力（效仿）：“第一重浪涛刚被砸碎，空中已卷起更狂暴的第二重、第三重！两道身影越打越高，衣袍猎猎作响。他咽下喉头翻涌的血腥气，反手引动体内新生的灵涡——既然同辈称你无敌，今天便拿你来试我这刚成的九重劲！”',
-    ],
-    'urban_brainhole': [
-      '悬浮套壳（禁止）：“他嘴角微微上扬，眼中闪过一丝不屑，缓缓吐出一口浊气，觉得这些俗人根本不懂自己的高度。”',
-      '烟火反差（效仿）：“房东刚把涨租通知拍在门上，手机就弹出银行入账提醒——六位数，还是税后。他低头看了眼手里的两块钱豆浆，忽然笑出声：‘王叔，退押金吧，下个月我买你对门那栋。’”',
-    ],
-    'history_intrigue': [
-      '现代出戏（禁止）：“他眼神微眯，冷笑一声：‘这波局势我拿捏了。’众人倒吸一口凉气，气氛瞬间压抑。”',
-      '权谋潜台词（效仿）：“他将盐引折子轻轻搁在炭盆边，并不点破，只问：‘户部去岁亏空三十万两，不知张大人这笔账，是想在御前算，还是在江南算？’席间一时只剩炭火噼啪。”',
-    ],
-    'suspense_mystery': [
-      '口水吓人（禁止）：“走廊阴森恐怖，他感到一阵强烈的恐惧，心中涌起一股寒意，仿佛有什么可怕的东西正在靠近。”',
-      '规则压迫（效仿）：“墙上的挂钟停在十一点五十九分，可走廊尽头却传来了整点报时的钟声。更糟的是，镜面里自己的影子比他晚半拍才抬起头——那条‘午夜前不可对视’的纸条，正在他掌心发烫。”',
-    ],
-    'character_romance': [
-      '直白标签（禁止）：“她内心无比复杂，思绪万千，感到一阵心痛，却又嘴角微扬掩饰着自己的情绪。”',
-      '克制留白（效仿）：“她替他把披风系带多绕了一圈，指尖擦过他冰凉的领口却没停顿，只垂眼道：‘北境风大，死在半路怪晦气的。’说完转身掀帘，没等他把那句挽留说完。”',
-    ],
-  };
+  static Map<String, List<String>> _trackCraftExamples = {};
 
   static const Set<String> _boundaryFuncChars = {
     '的', '了', '是', '在', '我', '你', '他', '她', '它', '这', '那', '就', '也', '都',
@@ -355,6 +353,11 @@ class WebnovelEngine {
   }
 
   static String _softeningAdverbPattern = r'微微|缓缓|不由得|不禁|顿时|仿佛|赫然|极其';
+  static String _softeningAdverbTip = '软化副词过量：检查是否可删去直接写动词（每1000字≤2.5次不计罚）';
+  static String _notButPattern = r'不是.{1,15}而是';
+  static Map<String, dynamic> _upstreamPlanningRules = {};
+  static Map<String, dynamic> _proseNaturalnessRules = {};
+  static Map<String, String> _pacingBudgetModes = {};
 
   static List<(RegExp, String)> _blacklistPatterns = [
     (RegExp(r'指节发白'), '高频AI词冠军：建议改为具体握持力度/青筋/器物反馈'),
@@ -374,6 +377,9 @@ class WebnovelEngine {
     (RegExp(r'像一把钝刀|如同实质|仿佛某种无形的|像在看一个死人|空气中弥漫着'), '新型AI比喻模板：删去抽象比喻，直接写具体动作或感官声响'),
     (RegExp(r'没有[^。！？\n]{1,6}。没有[^。！？\n]{1,6}。只有'), '伪深沉三连短句排比：合并为自然流畅的动作或对话句'),
     (RegExp(r'一丝不易察觉|某种难以名状|一种诡异的默契'), '抽象修饰起手式：直接写具体的视线、手势或停顿'),
+    (RegExp(r'搓了搓手指|搓着手指|搓手指'), '高频AI微动作套话：一般人物勿强加习惯性手部小动作，直接用台词或剧情推进替代'),
+    (RegExp(r'无边.{0,6}(?:疑惑|震惊|恐惧|怒意|杀意)|极致.{0,6}(?:震惊|愤怒|冷意|压抑)|深入骨髓.{0,6}(?:恐惧|寒意|绝望|不可思议)|瞬间淹没.{0,8}思绪'), '描写用力过猛（抽象叠词）：删去堆砌的抽象形容词，改为具体生理反应或动作'),
+    (RegExp(r'[△▲▼▽★☆♥♡♛♕√✔✕✖✦✧※]'), '排版符号滥用：正文中严禁使用非常规装饰符号，改用文字与常规中文标点'),
   ];
 
   static List<(RegExp, String)> _psychPatterns = [
@@ -432,6 +438,8 @@ class WebnovelEngine {
               'label': v['label'].toString(),
               'keywords': kws,
               'craft_rule': v['craft_rule'].toString(),
+              'outline_hint': (v['outline_hint'] ?? '').toString(),
+              'emotion_hint': (v['emotion_hint'] ?? '').toString(),
             };
           }
         }
@@ -456,6 +464,22 @@ class WebnovelEngine {
       if (deAi is Map) {
         final soft = (deAi['softening_adverb_pattern'] ?? '').toString().trim();
         if (soft.isNotEmpty) _softeningAdverbPattern = soft;
+        final softTip = (deAi['softening_adverb_tip'] ?? '').toString().trim();
+        if (softTip.isNotEmpty) _softeningAdverbTip = softTip;
+        final nb = (deAi['not_but_pattern'] ?? '').toString().trim();
+        if (nb.isNotEmpty) _notButPattern = nb;
+        final upRules = deAi['upstream_planning_rules'];
+        if (upRules is Map) {
+          _upstreamPlanningRules = Map<String, dynamic>.from(upRules);
+          final pbm = upRules['pacing_budget_modes'];
+          if (pbm is Map) {
+            _pacingBudgetModes = {for (final e in pbm.entries) e.key.toString(): e.value.toString()};
+          }
+        }
+        final pnRules = deAi['prose_naturalness_rules'];
+        if (pnRules is Map) {
+          _proseNaturalnessRules = Map<String, dynamic>.from(pnRules);
+        }
         final bl = deAi['blacklist_patterns'];
         if (bl is List && bl.isNotEmpty) {
           final compiled = <(RegExp, String)>[];
@@ -555,9 +579,13 @@ class WebnovelEngine {
     int longParaCount = 0;
     final nonEmptyLines = <(int, String)>[];
 
+    final simileReg = RegExp(r'(?:好像|仿佛|宛如|犹如|好似|好比|恰似|(?<![好图塑偶头人录声石像不非])像(?!素|片|机|样|貌))');
+    final precExprReg = RegExp(r'\d+(?:\.\d+)?\s*(?:mm|cm|毫米|厘米|微米|度|°)(?:的|之)?(?:微笑|笑意|弧度|嘴角|眉梢|距离|缝隙)');
+    final narrationLines = <String>[];
     for (int i = 0; i < lines.length; i++) {
       final line = lines[i];
       final narrLine = line.replaceAll(dialogueQuoteReg, '');
+      narrationLines.add(narrLine);
       final trimmed = line.trim();
       if (trimmed.isNotEmpty) {
         nonEmptyLines.add((i + 1, trimmed));
@@ -567,9 +595,31 @@ class WebnovelEngine {
       }
       for (final (reg, tip) in blacklistPatterns) {
         if (reg.pattern == softeningReg.pattern) continue;
+        if (reg.pattern == _notButPattern) {
+          final clauses = line.split(RegExp(r'[。！？；;\n]+')).where((s) => reg.allMatches(s).length >= 2).toList();
+          if (clauses.isNotEmpty) {
+            final m = reg.firstMatch(clauses.first);
+            hits.add(DeAiHit(line: i + 1, match: m?.group(0) ?? reg.pattern, tip: tip));
+          }
+          continue;
+        }
         final m = reg.firstMatch(line);
         if (m != null) {
           hits.add(DeAiHit(line: i + 1, match: m.group(0) ?? '', tip: tip));
+        }
+      }
+      for (final rawSent in narrLine.split(RegExp(r'[。！？；\n]+'))) {
+        final st = rawSent.trim();
+        if (st.isEmpty) continue;
+        if (st.length <= 90) {
+          final simMatches = simileReg.allMatches(st).toList();
+          if (simMatches.length >= 2 && (simMatches.last.start - simMatches.first.end) >= 2) {
+            hits.add(DeAiHit(line: i + 1, match: '比喻叠用', tip: '同句连续出现多个比喻词：只保留最准、最贴切的一个，其余删掉'));
+          }
+        }
+        final pm = precExprReg.firstMatch(st);
+        if (pm != null) {
+          hits.add(DeAiHit(line: i + 1, match: pm.group(0) ?? '', tip: '描写用力过猛（过细量词）：改为读者能直观想象的画面或神态反应'));
         }
       }
       for (final m in softeningReg.allMatches(narrLine)) {
@@ -589,7 +639,7 @@ class WebnovelEngine {
       hits.add(DeAiHit(
         line: excess.first.$1,
         match: excess.first.$2,
-        tip: '软化副词过量（超出每千字2.5次阈值 ${excess.length} 处）：检查是否可删去直接写动词',
+        tip: '$_softeningAdverbTip（超出 ${excess.length} 处）',
       ));
     }
 
@@ -676,12 +726,287 @@ class WebnovelEngine {
     if (overusedHints.isNotEmpty) {
       structuralWarnings.add('高频复读短语提示（不扣专有名词）：${overusedHints.join('、')}');
     }
+    final panelLineReg = RegExp(r'(?:^【.*[:：]|[:：].*%)');
+    final quantReg = RegExp(r'(?:[零一二两三四五六七八九十百千半\d]+(?:\.\d+)?(?:个点|根|层|道|遍|秒|分|下|截|手件))|零点[一-九]|0\.\d+');
+    final narrBodyBuf = StringBuffer();
+    for (final rawL in lines) {
+      final t = rawL.trim();
+      if (t.isNotEmpty && !panelLineReg.hasMatch(t)) {
+        narrBodyBuf.writeln(rawL.replaceAll(dialogueQuoteReg, ''));
+      }
+    }
+    final narrBodyText = narrBodyBuf.toString();
+    final narrBodyChars = countCleanChars(narrBodyText);
+    final quantMatches = quantReg.allMatches(narrBodyText).map((m) => m.group(0) ?? '').where((s) => s.isNotEmpty).toList();
+    final quantPer1k = narrBodyChars == 0 ? 0.0 : (quantMatches.length * 1000 / narrBodyChars);
+    final quantFreq = <String, int>{};
+    for (final q in quantMatches) { quantFreq[q] = (quantFreq[q] ?? 0) + 1; }
+    final repeatedQuants = quantFreq.entries.where((e) => e.value >= 3).map((e) => e.key).toList();
+    int quantPenalty = 0;
+    if (narrBodyChars >= 200 && (quantPer1k > 10.0 || repeatedQuants.isNotEmpty)) {
+      final qParts = <String>[];
+      if (quantPer1k > 10.0) {
+        qParts.add('叙述区数字/工艺量词密度偏高（${quantMatches.length} 处，约 ${quantPer1k.toStringAsFixed(1)}/千字 > 10）');
+        quantPenalty += 3;
+      }
+      if (repeatedQuants.isNotEmpty) {
+        qParts.add('同一数字表达重复≥3次：${repeatedQuants.take(5).join('、')}');
+        quantPenalty += 2;
+      }
+      structuralWarnings.add('量化表达过密提示：${qParts.join('；')}（无关背景建议改为模糊自然表达）');
+    }
+    final allQuotes = dialogueQuoteReg.allMatches(text).map((m) => (m.group(0) ?? '').replaceAll(RegExp(r'^[“「]|[”」]$'), '')).toList();
+    if (allQuotes.length >= 10) {
+      final tailParticleReg = RegExp(r'[啊吧呢嘛呀哦嗯啦咯哈嘿唉哎][。！？…”~]*$');
+      final pCnt = allQuotes.where((q) => tailParticleReg.hasMatch(q.trim())).length;
+      final pRatio = pCnt / allQuotes.length;
+      if (pRatio < 0.02) {
+        structuralWarnings.add('对白略偏冷硬提示：${allQuotes.length} 处引号对白中句尾语气词仅 $pCnt 处（${(pRatio * 100).toStringAsFixed(1)}%），情绪转折处可自然点缀');
+      } else if (pRatio > 0.35) {
+        structuralWarnings.add('语气词过密提示：${allQuotes.length} 处引号对白中句尾语气词达 $pCnt 处（${(pRatio * 100).toStringAsFixed(1)}%），多数台词可干净直说');
+      }
+    }
+    const legitAbab = {'黑红','火红','雪白','金黄','漆黑','冰凉','滚烫','通红','惨白','干爽','亮堂','碧绿','湛蓝','乌黑','粉红','笔直','锃亮','滚圆','哗啦','滴答','叮当','咔嚓','轰隆','扑通','嘀嗒'};
+    final adjDupReg = RegExp(r'([\u4e00-\u9fff]{2})\1');
+    final dupTypos = <String>[];
+    for (final m in adjDupReg.allMatches(text)) {
+      final w = m.group(1) ?? '';
+      if (w.length == 2 && !legitAbab.contains(w) && w[0] != w[1] && !dupTypos.contains('$w$w')) {
+        dupTypos.add('$w$w');
+      }
+    }
+    if (dupTypos.isNotEmpty) {
+      structuralWarnings.add('疑似相邻叠词笔误：${dupTypos.take(5).join('、')}（请人工核对删重）');
+    }
+
+    int antiStiffPenalty = 0;
+    if (cleanChars >= 30 && nonEmptyLines.length >= 2) {
+      final fixedConjReg = RegExp(
+        r'(?:不是[^。！？\n]{1,25}?而是|不是[^。！？\n]{1,20}?(?<!而)是|并非[^。！？\n]{1,25}?而是|不仅[^。！？\n]{1,25}?而且|不但[^。！？\n]{1,25}?而且|虽然[^。！？\n]{1,25}?但是|一方面[^。！？\n]{1,25}?另一方面)',
+      );
+      final conjLines = <int>[];
+      for (int i = 0; i < narrationLines.length; i++) {
+        for (final _ in fixedConjReg.allMatches(narrationLines[i])) {
+          conjLines.add(i + 1);
+        }
+      }
+      final conjThreshold = cleanChars <= 3000 ? 3 : 5;
+      if (conjLines.length >= conjThreshold) {
+        structuralWarnings.add(
+          '固定关联词句式偏密（共 ${conjLines.length} 处，如第 ${conjLines.take(5).join(', ')} 行），建议减少“不是…而是/虽然…但是”直接陈述动作',
+        );
+        antiStiffPenalty += 3;
+      }
+
+      final exemptCtxReg = RegExp(r'(?:系统|面板|属性|任务|技能|词条|状态|结算|弹幕|评论|论坛|聊天|微信|短信|电话|群聊|屏幕)');
+      final kvLineReg = RegExp(r'^[^“”「」\"' "'" r'。！？，,]{1,16}[：:]\s*(?![“「])\S+');
+      final pureShortDlgReg = RegExp(r'^(?:[\u4e00-\u9fffA-Za-z0-9]{1,5}[说道问喊答叫笑冷哼]?[：:∶])?[“「][^”」]{1,30}[”」]$');
+      final enPunctReg = RegExp(r'(?<=[\u4e00-\u9fff])[,\.!?;:\(\)"' "'" r']|[,\.!?;:\(\)"' "'" r'](?=[\u4e00-\u9fff])');
+      final innerSpaceReg = RegExp(r'(?<=[\u4e00-\u9fff，。！？；：、“”‘’（）])[^\S\r\n]+(?=[\u4e00-\u9fff，。！？；：、“”‘’（）])');
+      final unquotedCueReg = RegExp(
+        r'(?:(?:说道|问道|喊道|喝道|骂道|答道)[：:∶]?(?![\s]*[“「])(?![，。！？\s]*$)(?![，。！？])[^，。！？\n“「]{1,12}|(?:低声|小声|冷声|大声|轻声|笑着|冷笑着)说(?![了着完过出得起去来道])[：:∶]?(?![\s]*[“「])(?![，。！？\s]*$)(?![，。！？])[^，。！？\n“「]{1,12}|说[：:](?![\s]*[“「]|$))',
+      );
+      final dividerReg = RegExp(r'^(?:[-*_~=—·•]{3,}|…{2,}|……+)$');
+      final headingReg = RegExp(r'^第[零一二三四五六七八九十百千万两0-9]+[章节回卷集篇]\b');
+
+      String shapeKey(String s) => s.trim().replaceAll(RegExp(r'[一二三四五六七八九十百千万两0-9]+'), 'N');
+      bool isExemptCtx(int pos, String txt) {
+        if ((txt.startsWith('【') && txt.endsWith('】')) || exemptCtxReg.hasMatch(txt)) return true;
+        final lo = max(0, pos - 4);
+        for (int k = lo; k < pos; k++) {
+          if (exemptCtxReg.hasMatch(nonEmptyLines[k].$2)) return true;
+        }
+        return false;
+      }
+
+      final flaggedSubjLines = <int>{};
+      for (final w in structuralWarnings) {
+        final m = RegExp(r'^第 (\d+) 行起连续').firstMatch(w);
+        if (m != null) flaggedSubjLines.add(int.parse(m.group(1)!));
+      }
+
+      final kvRun = <(int, String)>[];
+      final dlgRun = <(int, String)>[];
+      var parRun = <(int, String)>[];
+      final fragRun = <(int, String)>[];
+      bool kvWarned = false;
+      bool dlgWarned = false;
+      bool parWarned = false;
+      bool fragWarned = false;
+      final brokenWrapLines = <int>[];
+      final enPunctLines = <int>[];
+      final innerSpaceLines = <int>[];
+      final quoteIssueLines = <int>[];
+      final dividerStyles = <String, int>{};
+      final asciiEllipsisLines = <int>[];
+      int dashTotal = 0;
+      final singleDashLines = <int>[];
+
+      for (int neIdx = 0; neIdx < nonEmptyLines.length; neIdx++) {
+        final (lnNo, stripped) = nonEmptyLines[neIdx];
+        final rawLn = lines[lnNo - 1];
+        final isHeading = stripped.startsWith('#') || (stripped.length <= 40 && headingReg.hasMatch(stripped));
+        final isDivider = dividerReg.hasMatch(stripped);
+        final isExempt = isExemptCtx(neIdx, stripped);
+
+        if (isDivider) {
+          final key = stripped.length >= 3 ? stripped.substring(0, 3) : stripped;
+          dividerStyles[key] = (dividerStyles[key] ?? 0) + 1;
+          kvRun.clear(); dlgRun.clear(); parRun.clear(); fragRun.clear();
+          continue;
+        }
+        if (isHeading) {
+          kvRun.clear(); dlgRun.clear(); parRun.clear(); fragRun.clear();
+          continue;
+        }
+
+        if (kvLineReg.hasMatch(stripped) && !isExempt) {
+          kvRun.add((lnNo, stripped));
+        } else {
+          if (kvRun.length >= 5 && !kvWarned) {
+            structuralWarnings.add('第 ${kvRun.first.$1}~${kvRun.last.$1} 行出现大段非面板参数/清单罗列，建议只留剧情关键信息并融入动作对话');
+            antiStiffPenalty += 4;
+            kvWarned = true;
+          }
+          kvRun.clear();
+        }
+
+        if (pureShortDlgReg.hasMatch(stripped) && !isExempt) {
+          dlgRun.add((lnNo, stripped));
+        } else {
+          if (dlgRun.length >= 6 && !dlgWarned) {
+            structuralWarnings.add('第 ${dlgRun.first.$1}~${dlgRun.last.$1} 行连续 ${dlgRun.length} 段纯短对白缺动作/神态/场景穿插，建议长短结合并用动作衔接');
+            antiStiffPenalty += 4;
+            dlgWarned = true;
+          }
+          dlgRun.clear();
+        }
+
+        if (!stripped.startsWith('“') && !stripped.startsWith('「') && !stripped.startsWith('『') &&
+            stripped.length <= 65 && !isExempt && !kvLineReg.hasMatch(stripped)) {
+          final sk = shapeKey(stripped);
+          final prevSk = parRun.isNotEmpty ? shapeKey(parRun.last.$2) : '';
+          final sameShape = parRun.isNotEmpty &&
+              sk.length >= 6 &&
+              prevSk.length >= 6 &&
+              (sk.substring(0, 3) == prevSk.substring(0, 3) || sk.substring(sk.length - 4) == prevSk.substring(prevSk.length - 4));
+          if (parRun.isEmpty || sameShape) {
+            parRun.add((lnNo, stripped));
+          } else {
+            if (parRun.length >= 3 && !parWarned && !flaggedSubjLines.contains(parRun.first.$1)) {
+              structuralWarnings.add('第 ${parRun.first.$1}~${parRun.last.$1} 行连续 ${parRun.length} 段短句结构高度重复，建议“一略一详”合并并融入场景动作');
+              antiStiffPenalty += 4;
+              parWarned = true;
+            }
+            parRun = [(lnNo, stripped)];
+          }
+        } else {
+          if (parRun.length >= 3 && !parWarned && !flaggedSubjLines.contains(parRun.first.$1)) {
+            structuralWarnings.add('第 ${parRun.first.$1}~${parRun.last.$1} 行连续 ${parRun.length} 段短句结构高度重复，建议“一略一详”合并并融入场景动作');
+            antiStiffPenalty += 4;
+            parWarned = true;
+          }
+          parRun.clear();
+        }
+
+        final coreFrag = stripped.replaceAll(RegExp(r'[\s，。！？；：、“”‘’（）—…]'), '');
+        if (!stripped.startsWith('“') && !stripped.startsWith('「') && !stripped.startsWith('『') &&
+            !stripped.startsWith('-') && !stripped.startsWith('*') && !stripped.startsWith('•') &&
+            !stripped.startsWith('・') && !stripped.startsWith('【') && !stripped.startsWith('[') &&
+            !isExempt && !kvLineReg.hasMatch(stripped) &&
+            coreFrag.isNotEmpty && coreFrag.length <= 4 && stripped.endsWith('。')) {
+          fragRun.add((lnNo, stripped));
+        } else {
+          if (fragRun.length >= 3 && !fragWarned) {
+            structuralWarnings.add('第 ${fragRun.first.$1}~${fragRun.last.$1} 行连续 ${fragRun.length} 段仅三五字碎片断行，建议合并为完整句段');
+            antiStiffPenalty += 3;
+            fragWarned = true;
+          }
+          fragRun.clear();
+        }
+
+        dashTotal += RegExp(r'——').allMatches(stripped).length;
+        if (RegExp(r'(?<!—)—(?!—)').hasMatch(stripped)) singleDashLines.add(lnNo);
+        if (RegExp(r'\.{3,}|。{3,}').hasMatch(stripped)) asciiEllipsisLines.add(lnNo);
+        if (unquotedCueReg.hasMatch(stripped)) quoteIssueLines.add(lnNo);
+
+        final strippedNoDots = stripped.replaceAll(RegExp(r'\.{2,}'), '');
+        final enHits = enPunctReg.allMatches(strippedNoDots).map((m) => m.group(0) ?? '').where((m) => !(m == '.' && RegExp(r'^\d+\.\s').hasMatch(strippedNoDots))).toList();
+        if (enHits.isNotEmpty && !isExempt) enPunctLines.add(lnNo);
+        if (innerSpaceReg.hasMatch(rawLn.replaceFirst(RegExp(r'^[ \t\u3000]+'), ''))) {
+          innerSpaceLines.add(lnNo);
+        }
+
+        if (neIdx < nonEmptyLines.length - 1 &&
+            !isExempt &&
+            !kvLineReg.hasMatch(stripped) &&
+            !stripped.startsWith('-') && !stripped.startsWith('*') && !stripped.startsWith('•') &&
+            !stripped.startsWith('・') && !stripped.startsWith('>') && !stripped.startsWith('【') &&
+            !stripped.startsWith('[') &&
+            RegExp(r'[，,、]$').hasMatch(stripped)) {
+          brokenWrapLines.add(lnNo);
+        }
+      }
+
+      if (kvRun.length >= 5 && !kvWarned) {
+        structuralWarnings.add('第 ${kvRun.first.$1}~${kvRun.last.$1} 行出现大段非面板参数/清单罗列，建议只留剧情关键信息并融入动作对话');
+        antiStiffPenalty += 4;
+      }
+      if (dlgRun.length >= 6 && !dlgWarned) {
+        structuralWarnings.add('第 ${dlgRun.first.$1}~${dlgRun.last.$1} 行连续 ${dlgRun.length} 段纯短对白缺动作/神态/场景穿插，建议长短结合并用动作衔接');
+        antiStiffPenalty += 4;
+      }
+      if (parRun.length >= 3 && !parWarned && !flaggedSubjLines.contains(parRun.first.$1)) {
+        structuralWarnings.add('第 ${parRun.first.$1}~${parRun.last.$1} 行连续 ${parRun.length} 段短句结构高度重复，建议“一略一详”合并并融入场景动作');
+        antiStiffPenalty += 4;
+      }
+      if (fragRun.length >= 3 && !fragWarned) {
+        structuralWarnings.add('第 ${fragRun.first.$1}~${fragRun.last.$1} 行连续 ${fragRun.length} 段仅三五字碎片断行，建议合并为完整句段');
+        antiStiffPenalty += 3;
+      }
+
+      final lastEndsClean = nonEmptyLines.isNotEmpty && RegExp(r'[。！？…”’」』]$').hasMatch(nonEmptyLines.last.$2);
+      final bodyForQuotes = (!lastEndsClean && nonEmptyLines.length > 1)
+          ? nonEmptyLines.sublist(0, nonEmptyLines.length - 1).map((e) => e.$2).join('\n')
+          : text;
+      final openCnQ = '“'.allMatches(bodyForQuotes).length;
+      final closeCnQ = '”'.allMatches(bodyForQuotes).length;
+      final openJpQ = '「'.allMatches(bodyForQuotes).length;
+      final closeJpQ = '」'.allMatches(bodyForQuotes).length;
+      if ((openCnQ != closeCnQ || openJpQ != closeJpQ) && quoteIssueLines.isEmpty && nonEmptyLines.isNotEmpty) {
+        quoteIssueLines.add(nonEmptyLines.first.$1);
+      }
+
+      final dashPerK = dashTotal * 1000.0 / max(1, cleanChars);
+      if ((dashTotal >= 5 && dashPerK >= 2.5) || singleDashLines.isNotEmpty) {
+        structuralWarnings.add('破折号使用偏多/不规范（“——”共 $dashTotal 处），普通停顿请改用逗号句号');
+        antiStiffPenalty += 3;
+      }
+      if (quoteIssueLines.isNotEmpty) {
+        structuralWarnings.add('对话标点或换段异常（第 ${quoteIssueLines.take(4).join(', ')} 行）：请给台词补齐双引号并保证说话人转换另起段');
+        antiStiffPenalty += 3;
+      }
+      if (enPunctLines.length + innerSpaceLines.length >= 2) {
+        structuralWarnings.add('排版标点不统一：存在中文语境混用英文半角标点或句中夹杂空格，请统一为全角标点并清空格');
+        antiStiffPenalty += 3;
+      }
+      if (brokenWrapLines.isNotEmpty) {
+        structuralWarnings.add('疑似“乱分行”（第 ${brokenWrapLines.take(4).join(', ')} 行以逗号/顿号断行）：完整一句话请放在同一段');
+        antiStiffPenalty += 3;
+      }
+      if (dividerStyles.length > 1 || asciiEllipsisLines.length >= 2) {
+        structuralWarnings.add('转场分隔线风格不统一或省略号格式异常（请统一分隔线并使用中文“……”）');
+        antiStiffPenalty += 2;
+      }
+    }
 
     final penalty = hits.length * 4 +
         longParaCount * longParaPenalty +
         endingWarnCount * 15 +
         consecutiveRuns * 6 +
-        ((sentLens.length >= 8 && sentStd < 4.5) ? 5 : 0);
+        ((sentLens.length >= 8 && sentStd < 4.5) ? 5 : 0) +
+        quantPenalty +
+        antiStiffPenalty;
     final score = max(0, 100 - penalty);
     return DeAiReport(
       score: score,
@@ -831,7 +1156,7 @@ class WebnovelEngine {
   static const List<Map<String, String>> styleSceneMeta = [
     {'key': 'global', 'label': '全局基础与禁忌', 'short': '全局', 'desc': '叙事视角、人味来源、全局句式习惯与禁用词反例'},
     {'key': 'battle', 'label': '战斗 / 打斗交锋', 'short': '战斗', 'desc': '短句密度、重心与招式物理链、受击反馈、杀伐节奏'},
-    {'key': 'dialogue', 'label': '群像对话 / 交锋', 'short': '对话', 'desc': '口癖区分、潜台词比例、台词带动作、去“XXX道”'},
+    {'key': 'dialogue', 'label': '群像对话 / 交锋', 'short': '对话', 'desc': '语气节奏区分、潜台词比例、自然呼吸感、去“XXX道”'},
     {'key': 'thrill', 'label': '装逼打脸 / 爆发', 'short': '爽点', 'desc': '先抑后扬铺垫、信息差揭晓、旁观者震惊反应链'},
     {'key': 'daily', 'label': '日常过渡 / 发育', 'short': '日常', 'desc': '生活烟火气、舒缓吐槽感、资源收获落袋节奏'},
     {'key': 'suspense', 'label': '悬疑诡异 / 铺垫', 'short': '悬疑', 'desc': '感官细节、信息留白、压迫感递进与章末钩子'},
@@ -1183,20 +1508,35 @@ class WebnovelEngine {
     return text.substring(start);
   }
 
-  static List<(String, String)> _positiveCraftExamples = [
-    (
-      '拖沓套壳（禁止）：“他眼神微眯，指节发白，先把茶碗推远两寸，左脚前踏半寸，运转效率提升了0.37%，久久没有开口。”',
-      '推进流畅（效仿）：“他放下茶碗，把账本直接推到掌柜面前：‘少算了三成。今天要么补齐，要么我去内堂找周管事对账。’掌柜脸色一僵。”',
-    ),
-    (
-      '拖沓套壳（禁止）：“他心头一震，不由得倒吸一口凉气，全场哗然，盯着门缝灰尘看了三秒才缓缓抬眼。”',
-      '推进流畅（效仿）：“柴房门被人一脚踹开，林虎带着护院堵在门口。林越没起身，只扫了眼对方腰间徽记：‘来得正好，我正缺个陪练。’”',
-    ),
-    (
-      '拖沓套壳（禁止）：“灯光昏暗，他感到一阵不安，把灯罩往里推了半寸，思绪万千，久久无法平静。”',
-      '推进流畅（效仿）：“院墙外刚落下一道黑影，他吹熄油灯，拔出枕下短刀，贴着门框等对方推门。”',
-    ),
-  ];
+  static List<(String, String)> _positiveCraftExamples = [];
+
+  static Map<String, dynamic> computeChapterPacingBudget(int targetWords, {String outlineText = ''}) {
+    final tw = max(400, targetWords);
+    final txt = outlineText.trim();
+    final pat = RegExp(r'(?:^|\n)\s*(?:\d+[.、)）]|[-*•]?\s*——?\s*场次\s*\d+|第\s*[一二三四五六七八九十\d]+\s*[拍幕场])');
+    final beatHits = pat.allMatches(txt).length;
+    final beatCount = beatHits > 0 ? min(8, max(1, beatHits)) : 3;
+    final wordsPerBeat = max(1, (tw / beatCount).round());
+    String mode;
+    String guidance;
+    String splitWarning = '';
+    if (tw < 2000 || wordsPerBeat < 600) {
+      mode = '偏紧模式';
+      if (beatCount >= 4 && wordsPerBeat < 550) {
+        splitWarning = '拆章建议：本章章纲约含 $beatCount 个核心节点但目标仅 $tw 字（平均 $wordsPerBeat 字/节点），建议拆分为两章以免压缩因果或写穿帮。';
+      }
+      final baseG = _pacingBudgetModes['tight'] ?? '优先压缩低风险过场与背景交代，保留事件发生到矛盾指向主角的因果桥与核心冲突。';
+      guidance = '$baseG${splitWarning.isNotEmpty ? splitWarning : '不强塞次要支线。'}';
+    } else if (tw > 3200 || wordsPerBeat > 1100) {
+      mode = '偏宽模式';
+      guidance = _pacingBudgetModes['expanded'] ?? '可将多出的字数用于深化关键冲突、利益博弈、人物潜台词与伏笔铺垫；严禁靠重复精确数字、堆砌无用微动作或客套寒暄注水。';
+    } else {
+      mode = '均衡模式';
+      guidance = _pacingBudgetModes['balanced'] ?? '按标准 2,000~3,000 字/章（2~3 个核心节拍）推进：过场利索带过，核心冲突与转折展开写透。';
+    }
+    final block = '【本章字数与节奏预算】模式：$mode｜目标约 $tw 字｜识别核心节点约 $beatCount 个（约 $wordsPerBeat 字/节点）\n- 节奏策略：$guidance';
+    return {'mode': mode, 'target_words': tw, 'beat_count': beatCount, 'words_per_beat': wordsPerBeat, 'split_chapter_warning': splitWarning, 'prompt_block': block};
+  }
 
   static Map<String, String> resolveGenreTrack(String genre) {
     final g = genre.trim().toLowerCase();
@@ -1260,9 +1600,9 @@ class WebnovelEngine {
     final estParas = max(4, (max(180, targetWords) / avgPara).round());
     final paraMin = max(4, (estParas * 0.82).floor());
     final paraMax = max(paraMin + 3, (estParas * 1.22).ceil());
-    final basePair = _positiveCraftExamples.first;
-    final altIdx = exampleSeed.abs() % _positiveCraftExamples.length;
-    final altPair = altIdx != 0 ? _positiveCraftExamples[altIdx] : null;
+    final basePair = _positiveCraftExamples.isNotEmpty ? _positiveCraftExamples.first : null;
+    final altIdx = _positiveCraftExamples.isNotEmpty ? exampleSeed.abs() % _positiveCraftExamples.length : 0;
+    final altPair = (altIdx != 0 && _positiveCraftExamples.length > altIdx) ? _positiveCraftExamples[altIdx] : null;
 
     final isBeatMode = mode == 'beat_sheet';
     final trackKey = (track['key'] ?? 'upgrade_thrill').toString();
@@ -1285,17 +1625,29 @@ class WebnovelEngine {
     // preserves 100% KV Prefix Cache across continuations and re-rolls.
     final sysSb = StringBuffer();
     if (isBeatMode) {
+      final upAnchor = (_upstreamPlanningRules['chapter_word_anchor'] ?? '默认锚定 2,000~3,000 字/章、每章 2~3 个核心场景/节拍。').toString();
+      final upDialogue = (_upstreamPlanningRules['no_slogan_dialogue'] ?? '只写人物态度转折与信息意图，禁硬预设口号短台词与口头禅。').toString();
+      final upTells = (_upstreamPlanningRules['causal_tell_markers'] ?? '').toString();
       sysSb
         ..writeln('你是职业网文两段式工业化编剧。严禁撰写连贯小说正文！')
-        ..writeln('请仅输出紧扣故事推进、详略得当的结构化章节细纲/节拍骨架，开局直入冲突，不要寒暄。');
+        ..writeln('请仅输出紧扣故事推进、详略得当的结构化章节细纲/节拍骨架（$upAnchor），$upDialogue$upTells开局直入冲突，不要寒暄。');
     } else {
+      final pnPace = (_proseNaturalnessRules['pacing_vs_human_breath'] ?? '无关紧要的过场、背景利索带过，关键冲突与转折写透。').toString();
+      final pnNum = (_proseNaturalnessRules['number_precision'] ?? '精确数字仅留给当前关键资源/账目，无关背景用自然模糊表达。').toString();
+      final pnBridge = (_proseNaturalnessRules['causal_bridge'] ?? '禁剪掉“事件发生→矛盾指向主角”的过渡句。').toString();
+      final pnPov = (_proseNaturalnessRules['pov_anchoring'] ?? '开场与转场绑定当前视角人物现场动作与感官，禁俯拍路人再硬切主角。').toString();
+      final pnTime = (_proseNaturalnessRules['timeline_and_common_sense'] ?? '感官/道具/台词符合当下时间点。').toString();
+      final pnDlg = (_proseNaturalnessRules['natural_dialogue'] ?? '多数台词干净直说，绝不要每句硬加语气助词（一般人物禁强加固定口头禅或小动作）。').toString();
       sysSb
         ..writeln('你是职业网文白金作家，严格按以下规则直接输出小说正文（禁输出标题、前言或任何解释）：')
-        ..writeln('1. 故事推进与行文流畅第一：快速入题、详略得当，过场一笔带过，核心冲突写透；严禁堆砌“半寸/两寸/反复摆弄物件”等无用微细节与“0.00%/零点几”等无意义精确数值。')
-        ..writeln('2. 自然去套壳（关键处利落落笔，禁心理播报与万能比喻）：')
-        ..writeln('   - ${basePair.$1}')
-        ..writeln('   - ${basePair.$2}')
-        ..writeln('3. 节奏与收尾：遵循用户消息中的单段字数上限；句式自然流畅，台词干脆推进剧情，章尾卡在转折/台词/悬念，禁总结升华。');
+        ..writeln('1. 故事推进与六项写作底线：①详略分寸：$pnPace②精确数字克制：$pnNum③因果桥不断层：$pnBridge④视角锚点连贯：$pnPov⑤常识与时间线自洽：$pnTime⑥严禁凑字微动作：禁堆砌“半寸/两寸/反复摆弄物件”等拖节奏细节。')
+        ..writeln('2. 自然去套壳（关键处利落落笔，禁心理播报与万能比喻）：');
+      if (basePair != null) {
+        sysSb
+          ..writeln('   - ${basePair.$1}')
+          ..writeln('   - ${basePair.$2}');
+      }
+      sysSb.writeln('3. 节奏与收尾：遵循用户消息中的单段字数上限；$pnDlg章尾卡在转折/台词/悬念，禁总结升华。');
     }
 
     final queryBlob = '$chapterOutline\n${draftText.length > 800 ? draftText.substring(draftText.length - 800) : draftText}\n$instruction';
@@ -1351,12 +1703,18 @@ class WebnovelEngine {
     if (!isBeatMode && altPair != null) {
       userSb.writeln('【本项目补充去套壳范例】\n- ${altPair.$1}\n- ${altPair.$2}');
     }
+    if (!isBeatMode) {
+      final pnAntiStiff = (_proseNaturalnessRules['anti_stiff_prose'] ?? '描写与修辞克制：比喻同句只留最贴切的一个（禁“像……像……”连打）；删去无具体画面的抽象叠词与过细量词；减少固定关联词复读；非系统面板禁罗列参数清单；同级铺垫一略一详合并。').toString();
+      final pnDlgGround = (_proseNaturalnessRules['dialogue_grounding'] ?? '对话防剧本念白：面对面问答忌连续多段一句一段光秃秃念台词，适时穿插动作神态或场景细节，合并“嗯/啊/是吗/然后呢”水词（短信/弹幕/口号/念信除外）。').toString();
+      final pnFmt = (_proseNaturalnessRules['formatting_hygiene'] ?? '排版与标点底线：慎用破折号“——”；对话加双引号且换人必另起段；全用中文全角标点不夹空格不用特殊装饰符号；忌碎段、文字墙与半句乱分行。').toString();
+      userSb.writeln('【去文风呆板与排版底线】\n- $pnAntiStiff\n- $pnDlgGround\n- $pnFmt');
+    }
     if (project != null) {
       userSb.writeln('【当前作品】《${project.title}》（${project.genre}）');
       if (project.logline.isNotEmpty) userSb.writeln('核心梗：${_clip(project.logline, 400)}');
       if (globalStyleBlk.isNotEmpty) userSb.writeln('\n$globalStyleBlk');
       if (wbStatic.isNotEmpty) userSb.writeln('\n【世界观核心设定（严禁违背）】\n$wbStatic');
-      if (cmStatic.isNotEmpty) userSb.writeln('\n【核心人物卡与口癖（严禁 OOC）】\n$cmStatic');
+      if (cmStatic.isNotEmpty) userSb.writeln('\n【核心人物卡与语气定位（严禁 OOC）】\n$cmStatic');
       if (volumeMemories.isNotEmpty) {
         final recentVms = volumeMemories.length > 4
             ? volumeMemories.sublist(volumeMemories.length - 4)
@@ -1419,8 +1777,8 @@ class WebnovelEngine {
       userSb.writeln(
         '\n【落笔前 3 项底线（最高优先级 | 模式：$mode）】\n'
         '① 故事推进与详略得当（章型：$chapterType）：快速入题不水铺垫，目标约 $targetWords 字（建议 $paraMin~$paraMax 个短段；$pacingLabel）；\n'
-        '② 行文流畅克制无用细节：严禁水“半寸/两寸/反复端茶”微动作与无意义精确小数（如 0.00%），杜绝心理播报与廉价套壳词；\n'
-        '③ 结尾卡在实质剧情转折、爆点台词或悬念画面，禁止总结升华句。',
+        '② 六项底线：无关过场利索带过、关键冲突写透；因果桥不断层、开场锚定当前视角人物（禁俯拍路人再硬切）；感官/道具/台词符合当下时间线（蓄谋设局用反常破绽明示信息差）；非关键背景禁滥用精确数字；禁水微动作；多数台词干净直说，绝不要每句硬加语气助词，既禁电报碎句硬切也禁注水；\n'
+        '③ 结尾卡在实质剧情转折、关键台词或悬念画面，禁止总结升华句。',
       );
     } else {
       userSb.writeln(

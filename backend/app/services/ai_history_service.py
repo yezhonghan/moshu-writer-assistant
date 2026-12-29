@@ -183,3 +183,104 @@ def _row_to_dict(row: Any) -> Dict[str, Any]:
     except Exception:
         d["meta"] = {}
     return d
+
+
+import re
+
+DEFAULT_SNAPSHOT_CAP = 28
+ASSET_SNAPSHOT_FIELDS = ("world_bible", "character_matrix", "total_outline", "volume_outlines", "style_fingerprint")
+CHAPTER_CONTENT_SNAPSHOT_KINDS = ("chapter_snapshot:content", "chapter_prose_snapshot")
+CHAPTER_OUTLINE_SNAPSHOT_KINDS = ("chapter_snapshot:outline", "chapter_outline_snapshot")
+
+
+def compute_char_count(text: str) -> int:
+    return len(re.sub(r"\s+", "", str(text or "")))
+
+
+def _normalize_trigger(trigger: str) -> str:
+    t = str(trigger or "").strip()
+    return t if t in ("首写", "重生成", "润色", "微调", "手存", "恢复前备份") else ("手存" if not t else t[:16])
+
+
+def save_snapshot(*, kind: str, content: str, title: str = "", trigger: str = "手存", project_id: Optional[int] = None, chapter_id: Optional[int] = None, model_name: str = "", new_content: Optional[str] = None, extra_meta: Optional[Dict[str, Any]] = None, max_per_scope: int = DEFAULT_SNAPSHOT_CAP, skip_if_duplicate: bool = True) -> Dict[str, Any]:
+    clean_kind = str(kind or "").strip()
+    if not clean_kind:
+        raise ValueError("kind 不能为空")
+    text = str(content or "")
+    if not text.strip():
+        return {}
+    pid, cid = int(project_id or 0), int(chapter_id or 0)
+    trig = _normalize_trigger(trigger)
+    char_count = compute_char_count(text)
+    char_delta = (compute_char_count(new_content) - char_count) if new_content is not None else 0
+    with db_session() as conn:
+        _ensure_history_table(conn)
+        latest = conn.execute("SELECT content FROM ai_generation_history WHERE kind=? AND project_id=? AND chapter_id=? ORDER BY created_at DESC, id DESC LIMIT 1", (clean_kind, pid, cid)).fetchone()
+        if latest:
+            prev_text = str(latest["content"] or "")
+            if skip_if_duplicate and trig != "手存" and prev_text.strip() == text.strip():
+                return {}
+            if new_content is None:
+                char_delta = char_count - compute_char_count(prev_text)
+    meta: Dict[str, Any] = dict(extra_meta or {})
+    meta.update({"trigger": trig, "char_count": char_count, "char_delta": char_delta})
+    if model_name and str(model_name).strip():
+        meta["model_name"] = str(model_name).strip()[:80]
+    return save_ai_history(kind=clean_kind, content=text, title=title or f"{trig}快照 ({char_count}字)", project_id=pid or None, chapter_id=cid or None, meta=meta, max_per_scope=max(1, min(30, int(max_per_scope or DEFAULT_SNAPSHOT_CAP))))
+
+
+def restore_snapshot(history_id: int) -> Dict[str, Any]:
+    with db_session() as conn:
+        _ensure_history_table(conn)
+        row = conn.execute("SELECT * FROM ai_generation_history WHERE id=?", (int(history_id),)).fetchone()
+        if not row:
+            raise ValueError("快照记录不存在")
+        snap = dict(row)
+    kind, pid, cid, target_text = str(snap.get("kind") or "").strip(), int(snap.get("project_id") or 0), int(snap.get("chapter_id") or 0), str(snap.get("content") or "")
+    now = datetime.now().isoformat(timespec="seconds")
+    backup_item: Dict[str, Any] = {}
+    from .safety_guard_service import ASSET_LABELS, check_chapter_lock_reason, is_field_locked
+    if kind in CHAPTER_CONTENT_SNAPSHOT_KINDS:
+        if cid <= 0: raise ValueError("快照缺少章节 ID")
+        with db_session() as conn:
+            crow = conn.execute("SELECT id, project_id, chapter_num, content, is_locked, outline_locked, content_locked FROM chapters WHERE id=?", (cid,)).fetchone()
+            if not crow: raise ValueError("对应章节不存在")
+            lock_err = check_chapter_lock_reason(crow, ["content"])
+            if lock_err: raise PermissionError(lock_err)
+            pid, cur_text, ch_num = pid or int(crow["project_id"] or 0), str(crow["content"] or ""), int(crow["chapter_num"] or 0)
+        if cur_text.strip() and cur_text.strip() != target_text.strip():
+            backup_item = save_snapshot(kind="chapter_snapshot:content", content=cur_text, title=f"恢复前备份 · 第{ch_num}章正文", trigger="恢复前备份", project_id=pid, chapter_id=cid, new_content=target_text, skip_if_duplicate=False)
+        from .self_rag_service import compute_content_hash
+        wc, ch_hash = compute_char_count(target_text), compute_content_hash(target_text)
+        with db_session() as conn:
+            conn.execute("UPDATE chapters SET content=?, word_count=?, content_hash=?, updated_at=? WHERE id=?", (target_text, wc, ch_hash, now, cid))
+        return {"ok": True, "target_type": "chapter_content", "project_id": pid, "chapter_id": cid, "content": target_text, "word_count": wc, "backup_item": backup_item}
+    if kind in CHAPTER_OUTLINE_SNAPSHOT_KINDS:
+        if cid <= 0: raise ValueError("快照缺少章节 ID")
+        with db_session() as conn:
+            crow = conn.execute("SELECT id, project_id, chapter_num, outline, is_locked, outline_locked, content_locked FROM chapters WHERE id=?", (cid,)).fetchone()
+            if not crow: raise ValueError("对应章节不存在")
+            lock_err = check_chapter_lock_reason(crow, ["outline"])
+            if lock_err: raise PermissionError(lock_err)
+            pid, cur_text, ch_num = pid or int(crow["project_id"] or 0), str(crow["outline"] or ""), int(crow["chapter_num"] or 0)
+        if cur_text.strip() and cur_text.strip() != target_text.strip():
+            backup_item = save_snapshot(kind="chapter_snapshot:outline", content=cur_text, title=f"恢复前备份 · 第{ch_num}章细纲", trigger="恢复前备份", project_id=pid, chapter_id=cid, new_content=target_text, skip_if_duplicate=False)
+        with db_session() as conn:
+            conn.execute("UPDATE chapters SET outline=?, updated_at=? WHERE id=?", (target_text, now, cid))
+        return {"ok": True, "target_type": "chapter_outline", "project_id": pid, "chapter_id": cid, "content": target_text, "backup_item": backup_item}
+    if kind.startswith("asset_snapshot:"):
+        field = kind.split(":", 1)[1].strip()
+        if field not in ASSET_SNAPSHOT_FIELDS: raise ValueError(f"不支持恢复的资产类型: {field}")
+        if pid <= 0: raise ValueError("快照缺少项目 ID")
+        with db_session() as conn:
+            prow = conn.execute(f"SELECT id, {field}, locked_fields_json FROM projects WHERE id=?", (pid,)).fetchone()
+            if not prow: raise ValueError("对应小说项目不存在")
+            if is_field_locked(prow["locked_fields_json"], field):
+                raise PermissionError(f"「{ASSET_LABELS.get(field, field)}」已定稿锁定，禁止恢复覆盖（请先解锁）")
+            cur_text = str(prow[field] or "")
+        if cur_text.strip() and cur_text.strip() != target_text.strip():
+            backup_item = save_snapshot(kind=f"asset_snapshot:{field}", content=cur_text, title=f"恢复前备份 · {field}", trigger="恢复前备份", project_id=pid, new_content=target_text, skip_if_duplicate=False)
+        with db_session() as conn:
+            conn.execute(f"UPDATE projects SET {field}=?, updated_at=? WHERE id=?", (target_text, now, pid))
+        return {"ok": True, "target_type": "asset", "field": field, "project_id": pid, "content": target_text, "backup_item": backup_item}
+    raise ValueError(f"该历史记录类型不支持一键恢复: {kind}")

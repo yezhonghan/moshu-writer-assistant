@@ -2829,8 +2829,16 @@ class TestEvolution40Suite(IsolatedDbTestCase):
             character_matrix="",
             genre="玄幻",
         )
-        self.assertIn("故事推进与行文流畅第一", w_msgs[0]["content"])
-        self.assertIn("详略得当", w_msgs[0]["content"])
+        self.assertIn("故事推进与六项写作底线（最高原则）", w_msgs[0]["content"])
+        self.assertIn("无关紧要的过场、背景、赶路利索带过", w_msgs[0]["content"])
+        self.assertIn("因果桥不断层", w_msgs[0]["content"])
+        self.assertIn("视角锚点连贯", w_msgs[0]["content"])
+        self.assertIn("常识与时间线自洽", w_msgs[0]["content"])
+        self.assertIn("反过犹不及", w_msgs[0]["content"])
+        self.assertNotIn("啊/吧/呢/嘛", w_msgs[0]["content"])
+        self.assertNotIn("十二枚银币", w_msgs[0]["content"])
+        self.assertIn("精确数字克制", w_msgs[0]["content"])
+        self.assertIn("电报碎句硬切", w_msgs[0]["content"])
         b_msgs = build_beat_expand_messages(
             beat={"beat_no": 1, "scene_type": "battle", "goal": "直入冲突", "target_words": 450},
             beat_index=1,
@@ -2844,7 +2852,9 @@ class TestEvolution40Suite(IsolatedDbTestCase):
             benchmark_guide="",
             genre="玄幻",
         )
-        self.assertIn("故事推进与行文流畅第一", b_msgs[0]["content"])
+        self.assertIn("故事推进与详略分寸（最高原则）", b_msgs[0]["content"])
+        self.assertIn("克制精确数字", b_msgs[0]["content"])
+        self.assertIn("电报碎句硬切", b_msgs[0]["content"])
 
     def test_v41_six_tracks_proper_noun_guard_and_scene_beats(self):
         from app.services.moshu_service import (
@@ -3079,7 +3089,8 @@ class TestEvolution40Suite(IsolatedDbTestCase):
     def test_backend_static_system_prompt_purity(self):
         import os, re
         app_dir = os.path.join(os.path.dirname(__file__), "..", "app")
-        allowed_exprs = {"POSITIVE_CRAFT_EXAMPLES[0]", "plastic_example", "platinum_example"}
+        allowed_exprs = {
+            "_pn_pace", "_pn_num", "_pn_bridge", "_pn_pov", "_pn_time", "_pn_dlg", "_bp_pace", "_bp_num", "_bp_dlg","POSITIVE_CRAFT_EXAMPLES[0]", "plastic_example", "platinum_example"}
         fstr_assign_re = re.compile(r'^\s*system(?:_prompt)?\s*=\s*f(["\']{1,3})(.*)', re.DOTALL)
         inline_role_re = re.compile(r'["\']role["\']\s*:\s*["\']system["\'].*?\bf["\']')
         violations = []
@@ -3281,6 +3292,8 @@ class TestEvolution40Suite(IsolatedDbTestCase):
         self.assertIn("验伪得线索并耗费声望", joined)
         self.assertIn("三章一反转", joined)
         self.assertIn("前期降智反派过多", joined)
+        self.assertIn("原型参考（仅抽象性格与功能，禁照搬姓名/原设定）", joined)
+        self.assertIn("世界框架参考（仅抽象层级与约束，禁照搬专名/地图）", joined)
         self.assertNotIn("SHOULD_NOT_BE_READ", joined)
 
     def test_fusion_refine_static_system_and_preserves_fields(self):
@@ -3311,6 +3324,15 @@ class TestEvolution40Suite(IsolatedDbTestCase):
         self.assertEqual(r1["proposals"][0]["risk_audit"], "注意后期节奏")
         self.assertEqual(r1["proposals"][1]["title"], "B")
         self.assertEqual(len(r2["proposals"]), 2)
+
+    def test_fusion_prompts_enforce_originality_dedup_redline(self):
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[1] / "app"
+        mi_src = (root / "services" / "market_intel_service.py").read_text(encoding="utf-8")
+        rag_src = (root / "routers" / "rag.py").read_text(encoding="utf-8")
+        self.assertIn("原创去重/严禁照搬（红线）", mi_src)
+        self.assertGreaterEqual(rag_src.count("原创去重/严禁照搬（红线）"), 2)
+        self.assertIn("并在 risk_audit 中主动排查、标出并改写原方案中可能残留的任何参考书姓名或专名", rag_src)
 
     def test_outline_stage_slice_and_assemble_writer_memory(self):
         import os, tempfile
@@ -3473,3 +3495,41 @@ class TestEvolution40Suite(IsolatedDbTestCase):
         self.assertIn("mode !== 'partial_rewrite' && mode !== 'beat_sheet' && !appendMode", fe_src)
         self.assertNotIn("setChapterOutline((prev) => (prev ? prev + p.content : p.content))", fe_src)
         self.assertIn("setChapterOutline(generated);", fe_src)
+
+    def test_upstream_alignment_and_pacing_budget(self):
+        from pathlib import Path
+        from app.services.moshu_service import (
+            build_asset_messages,
+            build_chapter_outline_messages,
+            build_batch_chapter_outlines_messages,
+            build_director_beat_plan_messages,
+            build_writer_messages,
+            compute_chapter_pacing_budget,
+        )
+        proj = {"title": "测试书", "genre": "玄幻", "logline": "测试核心梗"}
+        vol_msgs = build_asset_messages(proj, "volume_outlines", "")
+        self.assertIn("2,000~3,000 字/章", vol_msgs[1]["content"])
+        self.assertIn("禁硬预设装酷口号台词", vol_msgs[1]["content"])
+        self.assertIn("反常破绽/信息差线索", vol_msgs[1]["content"])
+        ch_msgs = build_chapter_outline_messages(proj, 1, "试探", "")
+        self.assertIn("2~3 个核心场次", ch_msgs[0]["content"])
+        self.assertIn("反常破绽线索", ch_msgs[1]["content"])
+        bt_msgs = build_batch_chapter_outlines_messages(proj, 1, 3, "")
+        self.assertIn("2~3个核心场次", bt_msgs[0]["content"])
+        dir_msgs = build_director_beat_plan_messages(chapter_outline="1. 冲突", target_words=2500, platform_style="qidian_classic", world_bible="", character_matrix="", prev_memory="", volume_memory="", benchmark_guide="", lorebook_text="", ledger_text="", instruction="")
+        self.assertIn("禁硬预设装酷口号短台词", dir_msgs[0]["content"])
+        tight_ov = compute_chapter_pacing_budget(1600, "1. 立危\n2. 压矛盾\n3. 反打\n4. 收获")
+        self.assertEqual(tight_ov["mode"], "偏紧模式")
+        self.assertIn("拆章建议", tight_ov["split_chapter_warning"])
+        bal = compute_chapter_pacing_budget(2500, "1. 冲突\n2. 反打\n3. 落袋")
+        self.assertEqual(bal["mode"], "均衡模式")
+        exp = compute_chapter_pacing_budget(3600, "1. 冲突\n2. 博弈")
+        self.assertEqual(exp["mode"], "偏宽模式")
+        m1 = build_writer_messages("expand_outline", "qidian_classic", "balance", 1600, "", "", "", "1. A\n2. B\n3. C\n4. D", [], "", "", genre="玄幻")
+        m2 = build_writer_messages("expand_outline", "qidian_classic", "balance", 3600, "", "", "", "1. A\n2. B", [], "", "", genre="玄幻")
+        self.assertEqual(m1[0]["content"], m2[0]["content"])
+        self.assertIn("【本章字数与节奏预算】", m1[1]["content"])
+        self.assertIn("拆章建议", m1[1]["content"])
+        self.assertIn("偏宽模式", m2[1]["content"])
+        root = Path(__file__).resolve().parents[2]
+        self.assertEqual((root / "shared" / "engine_rules.json").read_bytes(), (root / "mobile_app" / "assets" / "engine_rules.json").read_bytes())

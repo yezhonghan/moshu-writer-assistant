@@ -127,6 +127,12 @@ class LlmClientService {
     return _hybridQwenTokens.any((t) => low.contains(t));
   }
 
+  static bool isDashScopeWebSearchSupported(String baseUrl, String model) {
+    final baseLow = baseUrl.trim().toLowerCase();
+    final modelLow = model.trim().toLowerCase();
+    return baseLow.contains('dashscope') || modelLow.contains('qwen');
+  }
+
   static ({Map<String, dynamic>? extraParams, bool? thinkingActive}) resolveThinkingControl(
     AppSettings settings,
     String tier,
@@ -305,6 +311,7 @@ class LlmClientService {
     bool stripThink = true,
     String scene = '',
     String sceneDetail = '',
+    bool enableWebSearch = false,
   }) async {
     final cfg = resolveTier(settings, tier);
     if (cfg.baseUrl.isEmpty || cfg.apiKey.isEmpty || cfg.model.isEmpty) {
@@ -321,11 +328,14 @@ class LlmClientService {
         : (_isReasoningModel(cfg.model, thinkingOverride: thinkCtrl.thinkingActive)
             ? (maxTokens * 2 < 2400 ? 2400 : maxTokens * 2)
             : maxTokens);
+    final useDashScopeSearch = enableWebSearch && isDashScopeWebSearchSupported(cfg.baseUrl, cfg.model);
     final payloadMap = <String, dynamic>{
       'model': cfg.model,
       'messages': messages,
       'temperature': temperature,
       'stream': false,
+      if (useDashScopeSearch) 'enable_search': true,
+      if (useDashScopeSearch) 'search_options': {'search_strategy': 'standard', 'enable_source': true},
       if (effMax != null) 'max_tokens': effMax,
       if (frequencyPenalty != null) 'frequency_penalty': frequencyPenalty,
       if (presencePenalty != null) 'presence_penalty': presencePenalty,
@@ -345,6 +355,12 @@ class LlmClientService {
             break;
           }
           final errLow = res.body.toLowerCase();
+          if ((payloadMap.containsKey('enable_search') || payloadMap.containsKey('search_options')) &&
+              (res.statusCode == 400 || errLow.contains('enable_search') || errLow.contains('search_options') || errLow.contains('unknown parameter') || errLow.contains('unrecognized') || errLow.contains('unsupported'))) {
+            payloadMap.remove('enable_search');
+            payloadMap.remove('search_options');
+            continue;
+          }
           if ((payloadMap.containsKey('thinking') || payloadMap.containsKey('enable_thinking')) &&
               (res.statusCode == 400 || errLow.contains('thinking') || errLow.contains('unknown parameter') || errLow.contains('unrecognized'))) {
             payloadMap.remove('thinking');
@@ -446,6 +462,7 @@ class LlmClientService {
     bool stripThink = true,
     String scene = '',
     String sceneDetail = '',
+    bool enableWebSearch = false,
   }) async* {
     final cfg = resolveTier(settings, tier);
     if (cfg.baseUrl.isEmpty || cfg.apiKey.isEmpty || cfg.model.isEmpty) {
@@ -458,11 +475,14 @@ class LlmClientService {
         : (_isReasoningModel(cfg.model, thinkingOverride: thinkCtrl.thinkingActive)
             ? (maxTokens * 2 < 2400 ? 2400 : maxTokens * 2)
             : maxTokens);
+    final useDashScopeSearch = enableWebSearch && isDashScopeWebSearchSupported(cfg.baseUrl, cfg.model);
     final payloadMap = <String, dynamic>{
       'model': cfg.model,
       'messages': messages,
       'temperature': temperature,
       'stream': true,
+      if (useDashScopeSearch) 'enable_search': true,
+      if (useDashScopeSearch) 'search_options': {'search_strategy': 'standard', 'enable_source': true},
       'stream_options': {'include_usage': true},
       if (effMax != null) 'max_tokens': effMax,
       if (frequencyPenalty != null) 'frequency_penalty': frequencyPenalty,
@@ -495,6 +515,12 @@ class LlmClientService {
             }
             final errBody = await resp.stream.bytesToString();
             final errLow = errBody.toLowerCase();
+            if ((payloadMap.containsKey('enable_search') || payloadMap.containsKey('search_options')) &&
+                (resp.statusCode == 400 || errLow.contains('enable_search') || errLow.contains('search_options') || errLow.contains('unknown parameter') || errLow.contains('unrecognized') || errLow.contains('unsupported'))) {
+              payloadMap.remove('enable_search');
+              payloadMap.remove('search_options');
+              continue;
+            }
             if ((payloadMap.containsKey('thinking') || payloadMap.containsKey('enable_thinking')) &&
                 (resp.statusCode == 400 || errLow.contains('thinking') || errLow.contains('unknown parameter') || errLow.contains('unrecognized'))) {
               payloadMap.remove('thinking');

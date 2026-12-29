@@ -622,7 +622,7 @@ def apply_core_sync_payload(
             existing = conn.execute(
                 """
                 SELECT id, genre, logline, outline_style, world_bible, character_matrix,
-                       total_outline, volume_outlines, style_fingerprint, benchmark_report_id, updated_at
+                       total_outline, volume_outlines, style_fingerprint, benchmark_report_id, locked_fields_json, dirty_fields_json, updated_at
                 FROM projects WHERE title = ?
                 """,
                 (title,),
@@ -633,9 +633,9 @@ def apply_core_sync_payload(
                     INSERT INTO projects (
                         title, genre, logline, outline_style, world_bible,
                         character_matrix, total_outline, volume_outlines,
-                        style_fingerprint, benchmark_report_id, created_at, updated_at
+                        style_fingerprint, benchmark_report_id, locked_fields_json, dirty_fields_json, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         title,
@@ -648,6 +648,8 @@ def apply_core_sync_payload(
                         str(p.get("volume_outlines", "")),
                         str(p.get("style_fingerprint", "")),
                         int(p.get("benchmark_report_id") or 0),
+                        str(p.get("locked_fields_json") or "[]"),
+                        str(p.get("dirty_fields_json") or "{}"),
                         str(p.get("created_at", now)),
                         in_proj_updated,
                     ),
@@ -662,7 +664,7 @@ def apply_core_sync_payload(
                         UPDATE projects
                         SET genre=?, logline=?, outline_style=?, world_bible=?,
                             character_matrix=?, total_outline=?, volume_outlines=?,
-                            style_fingerprint=?, benchmark_report_id=?, updated_at=?
+                            style_fingerprint=?, benchmark_report_id=?, locked_fields_json=?, dirty_fields_json=?, updated_at=?
                         WHERE id=?
                         """,
                         (
@@ -675,6 +677,8 @@ def apply_core_sync_payload(
                             str(p.get("volume_outlines", "")),
                             str(p.get("style_fingerprint", "")),
                             int(p.get("benchmark_report_id") or 0),
+                            str(p.get("locked_fields_json") or "[]"),
+                            str(p.get("dirty_fields_json") or "{}"),
                             in_proj_updated,
                             pid,
                         ),
@@ -723,7 +727,8 @@ def apply_core_sync_payload(
                 in_hash = str(c.get("content_hash") or "") or compute_content_hash(in_content)
                 ex_ch = conn.execute(
                     """
-                    SELECT id, title, outline, content, summary, story_day, story_location, content_hash, updated_at
+                    SELECT id, title, outline, content, summary, story_day, story_location, content_hash,
+                           is_locked, outline_locked, content_locked, dirty_flag, dirty_reason, dirty_source, dirty_updated_at, updated_at
                     FROM chapters WHERE project_id=? AND chapter_num=?
                     """,
                     (pid, c_num),
@@ -734,9 +739,10 @@ def apply_core_sync_payload(
                         """
                         INSERT INTO chapters (
                             project_id, chapter_num, title, outline, content,
-                            summary, story_day, story_location, content_hash, word_count, updated_at
+                            summary, story_day, story_location, content_hash, word_count,
+                            is_locked, outline_locked, content_locked, dirty_flag, dirty_reason, dirty_source, dirty_updated_at, updated_at
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             pid,
@@ -749,6 +755,13 @@ def apply_core_sync_payload(
                             in_loc,
                             in_hash,
                             in_wc,
+                            int(c.get("is_locked") or 0),
+                            int(c.get("outline_locked") or 0),
+                            int(c.get("content_locked") or 0),
+                            int(c.get("dirty_flag") or 0),
+                            str(c.get("dirty_reason") or ""),
+                            str(c.get("dirty_source") or ""),
+                            str(c.get("dirty_updated_at") or ""),
                             in_ch_updated,
                         ),
                     )
@@ -764,6 +777,12 @@ def apply_core_sync_payload(
                         and str(ex_ch["summary"] or "") == in_summary
                         and str(ex_ch["story_day"] or "") == in_day
                         and str(ex_ch["story_location"] or "") == in_loc
+                        and int(ex_ch["is_locked"] or 0) == int(c.get("is_locked") or 0)
+                        and int(ex_ch["outline_locked"] or 0) == int(c.get("outline_locked") or 0)
+                        and int(ex_ch["content_locked"] or 0) == int(c.get("content_locked") or 0)
+                        and int(ex_ch["dirty_flag"] or 0) == int(c.get("dirty_flag") or 0)
+                        and str(ex_ch["dirty_reason"] or "") == str(c.get("dirty_reason") or "")
+                        and str(ex_ch["dirty_source"] or "") == str(c.get("dirty_source") or "")
                     )
                     if local_hash == in_hash and same_meta:
                         counts["chapters_unchanged_count"] += 1
@@ -777,7 +796,7 @@ def apply_core_sync_payload(
                             conn.execute(
                                 """
                                 UPDATE chapters
-                                SET title=?, outline=?, content=?, summary=?, story_day=?, story_location=?, content_hash=?, word_count=?, updated_at=?
+                                SET title=?, outline=?, content=?, summary=?, story_day=?, story_location=?, content_hash=?, word_count=?, is_locked=?, outline_locked=?, content_locked=?, dirty_flag=?, dirty_reason=?, dirty_source=?, dirty_updated_at=?, updated_at=?
                                 WHERE id=?
                                 """,
                                 (
@@ -789,6 +808,13 @@ def apply_core_sync_payload(
                                     in_loc,
                                     in_hash,
                                     in_wc,
+                                    int(c.get('is_locked') or 0),
+                                    int(c.get('outline_locked') or 0),
+                                    int(c.get('content_locked') or 0),
+                                    int(c.get('dirty_flag') or 0),
+                                    str(c.get('dirty_reason') or ''),
+                                    str(c.get('dirty_source') or ''),
+                                    str(c.get('dirty_updated_at') or ''),
                                     in_ch_updated,
                                     chid,
                                 ),
@@ -805,7 +831,7 @@ def apply_core_sync_payload(
                             conn.execute(
                                 """
                                 UPDATE chapters
-                                SET title=?, outline=?, content=?, summary=?, story_day=?, story_location=?, content_hash=?, word_count=?, updated_at=?
+                                SET title=?, outline=?, content=?, summary=?, story_day=?, story_location=?, content_hash=?, word_count=?, is_locked=?, outline_locked=?, content_locked=?, dirty_flag=?, dirty_reason=?, dirty_source=?, dirty_updated_at=?, updated_at=?
                                 WHERE id=?
                                 """,
                                 (
@@ -817,6 +843,13 @@ def apply_core_sync_payload(
                                     in_loc or str(ex_ch["story_location"] or ""),
                                     in_hash if in_content else local_hash,
                                     in_wc if in_content else len(local_content.replace(" ", "").replace("\n", "")),
+                                    int(c.get('is_locked') or 0),
+                                    int(c.get('outline_locked') or 0),
+                                    int(c.get('content_locked') or 0),
+                                    int(c.get('dirty_flag') or 0),
+                                    str(c.get('dirty_reason') or ''),
+                                    str(c.get('dirty_source') or ''),
+                                    str(c.get('dirty_updated_at') or ''),
                                     in_ch_updated,
                                     chid,
                                 ),
@@ -900,9 +933,9 @@ def apply_core_sync_payload(
                             INSERT INTO entities (
                                 project_id, name, aliases, category, status,
                                 trigger_keywords, description, last_updated_chapter,
-                                effective_chapter, updated_at
+                                effective_chapter, is_archived, is_locked, dirty_flag, dirty_reason, dirty_source, dirty_updated_at, updated_at
                             )
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 pid,
@@ -914,6 +947,12 @@ def apply_core_sync_payload(
                                 str(ent.get("description", "")),
                                 int(ent.get("last_updated_chapter", 0)),
                                 int(ent.get("effective_chapter", 0)),
+                                int(ent.get("is_archived") or 0),
+                                int(ent.get("is_locked") or 0),
+                                int(ent.get("dirty_flag") or 0),
+                                str(ent.get("dirty_reason") or ""),
+                                str(ent.get("dirty_source") or ""),
+                                str(ent.get("dirty_updated_at") or ""),
                                 in_ent_upd,
                             ),
                         )
@@ -925,7 +964,7 @@ def apply_core_sync_payload(
                                 """
                                 UPDATE entities
                                 SET aliases=?, category=?, status=?, trigger_keywords=?, description=?,
-                                    last_updated_chapter=?, effective_chapter=?, updated_at=?
+                                    last_updated_chapter=?, effective_chapter=?, is_archived=?, is_locked=?, dirty_flag=?, dirty_reason=?, dirty_source=?, dirty_updated_at=?, updated_at=?
                                 WHERE id=?
                                 """,
                                 (
@@ -936,6 +975,12 @@ def apply_core_sync_payload(
                                     str(ent.get("description", "")),
                                     int(ent.get("last_updated_chapter", 0)),
                                     int(ent.get("effective_chapter", 0)),
+                                    int(ent.get("is_archived") or 0),
+                                    int(ent.get("is_locked") or 0),
+                                    int(ent.get("dirty_flag") or 0),
+                                    str(ent.get("dirty_reason") or ""),
+                                    str(ent.get("dirty_source") or ""),
+                                    str(ent.get("dirty_updated_at") or ""),
                                     in_ent_upd,
                                     ex_ent["id"],
                                 ),
@@ -2616,20 +2661,28 @@ async def auto_push_to_cloud_on_shutdown(timeout_sec: float = 18.0) -> Dict[str,
         pull_budget = min(8.0, max(3.0, timeout_sec * 0.45))
         try:
             await asyncio.wait_for(_pull_all_unlocked(cfg), timeout=pull_budget)
+        except asyncio.CancelledError:
+            logger.info("Shutdown auto cloud sync pre-pull cancelled during exit")
+            return {"skipped": True, "reason": "cancelled"}
         except Exception as pull_exc:
             if not _is_cloud_object_missing_error(pull_exc):
+                detail = f"{type(pull_exc).__name__}: {pull_exc}" if str(pull_exc) else f"{repr(pull_exc)} (timeout={pull_budget:.1f}s)" if isinstance(pull_exc, (TimeoutError, asyncio.TimeoutError)) else repr(pull_exc)
                 logger.warning(
                     "Shutdown auto cloud sync aborted because pre-pull failed (protecting cloud from overwrite): %s",
-                    pull_exc,
+                    detail,
                 )
-                return {"ok": False, "skipped_push": True, "error": str(pull_exc)}
+                return {"ok": False, "skipped_push": True, "error": detail}
 
         push_budget = max(5.0, timeout_sec - pull_budget)
         try:
             res = await asyncio.wait_for(_push_all_unlocked(cfg), timeout=push_budget)
             logger.info("Shutdown auto cloud sync push completed: %s", res)
             return {"ok": True, **res}
+        except asyncio.CancelledError:
+            logger.info("Shutdown auto cloud sync push cancelled during exit")
+            return {"skipped": True, "reason": "cancelled"}
         except Exception as exc:
-            logger.warning("Shutdown auto cloud sync push failed: %s", exc)
-            return {"ok": False, "error": str(exc)}
+            detail = f"{type(exc).__name__}: {exc}" if str(exc) else f"{repr(exc)} (timeout={push_budget:.1f}s)" if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) else repr(exc)
+            logger.warning("Shutdown auto cloud sync push failed: %s", detail)
+            return {"ok": False, "error": detail}
 

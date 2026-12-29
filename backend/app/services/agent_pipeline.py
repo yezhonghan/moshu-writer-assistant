@@ -296,7 +296,7 @@ def _format_style_telemetry(de_ai_rep: Dict[str, Any]) -> str:
     if de_ai_rep.get("psych_tell_hits"):
         phits = ", ".join(str(h.get("match")) for h in de_ai_rep["psych_tell_hits"][:4])
         lines.append(f"- 命中抽象心理直述：{phits}")
-    for sw in (de_ai_rep.get("structural_warnings") or [])[:3]:
+    for sw in (de_ai_rep.get("structural_warnings") or [])[:5]:
         lines.append(f"- 结构隐患：{sw}")
     if de_ai_rep.get("ending_warnings"):
         lines.append("- 章尾警告：检测到总结/升华套话尾巴")
@@ -508,8 +508,8 @@ async def run_director_pipeline(
                 "role": "user",
                 "content": f"""请结合当前赛道（{track['label']}）与赛道标准（{track['craft_rule']}），分别以三位读者视角给文末【待审正文】打分（0-100）并给出客观评价：
 1. 老白追更党（看重期待感、主角人味与讨喜度、题材核心看点是否兑现——如脑洞奇观/词条反馈或热血情绪张力，以及追更钩子吸引力）
-2. 细节考据党（看重场景自然可信、详略得当、对话不塑料、无廉价AI套壳与微距凑字动作，同时允许贴合题材的内心吐槽与热血蓄势）
-3. 试读编辑（看重符合当前平台的段落呼吸感、句长错落感、鲜活声音与章尾定格张力）
+2. 细节考据党（看重场景自然可信、详略得当、对话不塑料、无廉价AI套壳/叠用比喻/抽象叠词/关联词复读/非面板参数清单/排比短句/光秃短对话堆砌及微距凑字动作，同时允许贴合题材的内心吐槽与热血蓄势）
+3. 试读编辑（看重符合当前平台的段落呼吸感、句长错落感、鲜活声音、章尾定格张力，以及无破折号滥用/缺引号混段/乱分行/碎段等排版隐患）
 
 {f'【本书目标文风规范参考】\n{style_fingerprint[:900]}\n' if style_fingerprint else ''}返回严格 JSON：
 {{
@@ -538,7 +538,7 @@ async def run_director_pipeline(
             },
             {
                 "role": "user",
-                "content": f"""对照人物卡中的语言风格与口癖，检查文末【待审正文】中的人物对话是否 OOC 或同质化。
+                "content": f"""对照人物卡中的自然语气、分寸与称呼（一般人物勿强加口癖或习惯性小动作），检查文末【待审正文】中的人物对话是否 OOC 或同质化。
 返回严格 JSON：
 {{"voice_score": 0-100整数, "ooc_warnings": [{{"character": "角色名", "line": "问题台词", "reason": "OOC原因与改写建议"}}]}}
 
@@ -690,7 +690,7 @@ async def run_director_pipeline(
             feedback_lines.append(f"- [{rc.get('persona', '读者')} {rc.get('score', '')}分] {rc.get('comment', '')}")
         for vw in ooc_warnings[:6]:
             feedback_lines.append(f"- [台词OOC:{vw.get('character', '')}] {vw.get('line', '')} -> {vw.get('reason', '')}")
-        for sw in (pre_de_ai.get("structural_warnings") or [])[:3]:
+        for sw in (pre_de_ai.get("structural_warnings") or [])[:5]:
             feedback_lines.append(f"- [文体结构] {sw}")
 
         if feedback_lines:
@@ -702,7 +702,7 @@ async def run_director_pipeline(
             if graph_context:
                 context_hint += f"\n【关键设定与图谱约束（严禁违背）】\n{graph_context[:1200]}\n"
             if character_matrix:
-                context_hint += f"\n【人物口癖参考】\n{character_matrix[:1000]}\n"
+                context_hint += f"\n【人物自然语气与称呼参考（一般人物勿强加口癖或习惯性小动作）】\n{character_matrix[:1000]}\n"
             if style_fingerprint:
                 context_hint += f"\n【文风规范】\n{style_fingerprint[:600]}\n"
 
@@ -711,7 +711,7 @@ async def run_director_pipeline(
                 {
                     "role": "system",
                     "content": (
-                        "你是白金级网文精修主笔。禁止重写整章！请针对审稿团指出的具体毒点、逻辑漏洞、OOC 台词、抽象心理直述和 AI 味句子，"
+                        "你是白金级网文精修主笔。禁止重写整章！请针对审稿团指出的具体毒点、逻辑漏洞、OOC 台词、抽象心理直述、叠用比喻/关联词复读/排比短句/光秃短对话、排版标点错漏和 AI 味句子，"
                         "输出 2~8 条**互不重叠的精准局部替换补丁**，只修改有问题的原句或原段，最大程度保留作者原有的高光笔法与篇幅。严禁把轻喜剧吐槽、鲜活损友互怼或热血蓄势句式修平为冷面监控腔，也严禁借“细节感”硬塞反复端茶/前踏半寸等微距凑字动作或无意义精密小数。\n"
                         "严格返回 JSON 对象：\n"
                         '{"patches":[{"issue_type":"logic|ooc|pacing|de_ai","original_excerpt":"原文中一字不差的原句或原段","revised_excerpt":"精修替换后的高质量文本","reason":"修改原因（20字以内）"}]}'
