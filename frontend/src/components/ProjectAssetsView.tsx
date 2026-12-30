@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { GuidedCreationWizard } from './GuidedCreationWizard';
 import { buildOutlineVolumeGroups, findStageForChapter, flattenStages, type OutlineDeepLink, type OutlineStage } from '../utils/outlineStages';
 import {
   Activity,
@@ -42,8 +43,10 @@ import {
   Users,
   Wand2,
   X,
+  Zap,
 } from 'lucide-react';
-import { ApiError, aiHistoryApi, api, graphApi, guardApi, proApi, sceneApi, streamSSE, trendsApi, v4Api } from '../api';
+import { ApiError, aiHistoryApi, api, graphApi, guardApi, invalidateProjectCache, peekApiCache, proApi, sceneApi, streamSSE, trendsApi, v4Api } from '../api';
+import { formatLiveSpeedBadge, type LiveSpeedSnapshot } from '../utils/streamSpeed';
 import {
   clearGachaBgError,
   consumeGachaBgToast,
@@ -216,8 +219,16 @@ function mergeFreshProjectState(
 }
 
 export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWriter, outlineDeepLink, onConsumeOutlineDeepLink }: Props) {
-  const [projects, setProjects] = useState<NovelProject[]>([]);
-  const [project, setProject] = useState<NovelProject | null>(null);
+  const [projects, setProjects] = useState<NovelProject[]>(
+    () => peekApiCache<NovelProject[]>('projects:list', 60_000)?.data || []
+  );
+  const [project, setProject] = useState<NovelProject | null>(() => {
+    if (!activeProjectId) return null;
+    const meta = peekApiCache<NovelProject>(`proj:${activeProjectId}:meta`, 60_000)?.data;
+    if (!meta) return null;
+    const chs = peekApiCache<Chapter[]>(`proj:${activeProjectId}:chapters:meta`, 60_000)?.data;
+    return { ...meta, chapters: chs || meta.chapters || [] };
+  });
   const [tab, setTab] = useState<AssetTab>('world_bible');
   const [extraInstruction, setExtraInstruction] = useState('');
   const [showInstrModal, setShowInstrModal] = useState(false);
@@ -226,6 +237,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
   const [activeStyleScene, setActiveStyleScene] = useState<StyleSceneKey>('global');
   const [styleStreamRaw, setStyleStreamRaw] = useState('');
   const [generating, setGenerating] = useState(false);
+  const [liveAssetSpeed, setLiveAssetSpeed] = useState<LiveSpeedSnapshot | null>(null);
   const [activeStageId, setActiveStageId] = useState<string | null>(null);
   const [batchGenerating, setBatchGenerating] = useState(false);
   const [batchOverwriteExisting, setBatchOverwriteExisting] = useState(false);
@@ -265,7 +277,6 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
       }
     };
     const unsubscribe = subscribeGachaBg(syncFromBg);
-    refreshGachaBgHistory();
     return unsubscribe;
   }, []);
 
@@ -455,6 +466,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
   const [relEffCh, setRelEffCh] = useState(0);
   const [showGraphModal, setShowGraphModal] = useState(false);
   const [graphChapterNum, setGraphChapterNum] = useState<number>(9999);
+  const [showDiagChapters, setShowDiagChapters] = useState<boolean>(false);
   const [graphNodes, setGraphNodes] = useState<LorebookEntity[]>([]);
   const [graphEdges, setGraphEdges] = useState<EntityRelation[]>([]);
   const [graphLoading, setGraphLoading] = useState(false);
@@ -481,6 +493,10 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
   const [txReason, setTxReason] = useState('');
   const [analytics, setAnalytics] = useState<StoryAnalytics | null>(null);
   const [pacingWave, setPacingWave] = useState<PacingWaveReport | null>(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const analyticsReqSeqRef = useRef(0);
+  const analyticsLoadedPidRef = useRef<number | null>(null);
+  const lastProjectFetchRef = useRef<{ id: number; at: number } | null>(null);
   const [foreshadowDashboard, setForeshadowDashboard] = useState<ForeshadowDashboard | null>(null);
 
   // V4.0 Author Style Clone Exemplars & Character Voices
@@ -500,6 +516,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
 
   // 5-Step Onboarding Wizard
   const [showWizard, setShowWizard] = useState(false);
+  const [showGuidedWizard, setShowGuidedWizard] = useState(false);
   const [wizStep, setWizStep] = useState(1);
   const [wizTitle, setWizTitle] = useState('');
   const [wizGenre, setWizGenre] = useState('玄幻');
@@ -620,7 +637,79 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
     globalToast.success(msg);
   };
 
+  const hydrateProjectFromCache = useCallback((id: number): { hasMeta: boolean; allFresh: boolean } => {
+    const metaHit = peekApiCache<NovelProject>(`proj:${id}:meta`, 60_000);
+    if (!metaHit) return { hasMeta: false, allFresh: false };
+    const chHit = peekApiCache<Chapter[]>(`proj:${id}:chapters:meta`, 60_000);
+    const entHit = peekApiCache<LorebookEntity[]>(`proj:${id}:entities:all`, 60_000);
+    const radarHit = peekApiCache<PacingRadar>(`proj:${id}:radar`, 60_000);
+    const graphHit = peekApiCache<{ nodes: LorebookEntity[]; edges: EntityRelation[] }>(`proj:${id}:graph:9999`, 60_000);
+    const ledgerHit = peekApiCache<LedgerItem[]>(`proj:${id}:ledger`, 60_000);
+    const txHit = peekApiCache<LedgerTransaction[]>(`proj:${id}:ledger:tx:80`, 60_000);
+    const fsHit = peekApiCache<ForeshadowDashboard | null>(`proj:${id}:foreshadow`, 60_000);
+    const exHit = peekApiCache<AuthorExemplar[]>(`proj:${id}:exemplars`, 60_000);
+    const vcHit = peekApiCache<CharacterVoice[]>(`proj:${id}:voices`, 60_000);
+    const guardHit = peekApiCache<GuardStatus>(`proj:${id}:guard`, 30_000);
+    const anHit = peekApiCache<StoryAnalytics | null>(`proj:${id}:analytics`, 60_000);
+    const pwHit = peekApiCache<PacingWaveReport | null>(`proj:${id}:pacing_wave`, 60_000);
+    const chapters = chHit?.data || metaHit.data.chapters || [];
+    const detail: NovelProject = { ...metaHit.data, chapters };
+    setProject(detail);
+    if (entHit) setEntities(entHit.data);
+    if (radarHit) setRadar(radarHit.data);
+    if (graphHit) {
+      setRelations(graphHit.data.edges);
+      setGraphNodes(graphHit.data.nodes);
+      setGraphEdges(graphHit.data.edges);
+    }
+    if (ledgerHit) setLedger(ledgerHit.data);
+    if (txHit) setLedgerTxs(txHit.data);
+    if (fsHit) setForeshadowDashboard(fsHit.data);
+    if (exHit) setAuthorExemplars(exHit.data);
+    if (vcHit) setCharVoices(vcHit.data);
+    if (guardHit) setGuardStatus(guardHit.data);
+    if (anHit && pwHit) {
+      setAnalytics(anHit.data);
+      setPacingWave(pwHit.data);
+      analyticsLoadedPidRef.current = id;
+    } else {
+      analyticsLoadedPidRef.current = null;
+    }
+    setAnalyticsLoading(false);
+    setDirtyTabs({});
+    setNewChNum(chapters.length > 0 ? chapters[chapters.length - 1].chapter_num + 1 : 1);
+    setSelectedChapterIds((prev) => {
+      const alive = new Set(chapters.map((c) => c.id));
+      return prev.filter((cid) => alive.has(cid));
+    });
+    setSelectedChapter((prev) => {
+      if (chapters.length === 0) return null;
+      if (!prev) return chapters[0];
+      return chapters.find((c) => c.id === prev.id) || chapters[0];
+    });
+    lastProjectFetchRef.current = { id, at: Date.now() };
+    const allFresh = Boolean(
+      metaHit.fresh &&
+      chHit?.fresh &&
+      entHit?.fresh &&
+      radarHit?.fresh &&
+      graphHit?.fresh &&
+      ledgerHit?.fresh &&
+      txHit?.fresh &&
+      fsHit?.fresh &&
+      exHit?.fresh &&
+      vcHit?.fresh
+    );
+    return { hasMeta: true, allFresh };
+  }, []);
+
   const loadProjects = async () => {
+    const cachedList = peekApiCache<NovelProject[]>('projects:list', 60_000);
+    if (cachedList?.data?.length) {
+      setProjects(cachedList.data);
+      if (!activeProjectId) onSelectProject(cachedList.data[0].id);
+      if (cachedList.fresh) return;
+    }
     const list = await api.listProjects();
     setProjects(list);
     if (!activeProjectId && list.length > 0) {
@@ -629,6 +718,8 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
   };
 
   const loadProjectDetail = async (id: number) => {
+    const cached = hydrateProjectFromCache(id);
+    if (cached.allFresh) return;
     const seq = ++projectReqSeqRef.current;
     const [
       detail,
@@ -636,26 +727,28 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
       radarData,
       graphData,
       ledgerData,
-      analyticsData,
       txList,
-      waveData,
       fsData,
       exemplarList,
       voiceList,
     ] = await Promise.all([
-      api.getProject(id),
+      Promise.all([api.getProject(id, { includeChapters: false }), api.getProjectChaptersMeta(id)]).then(([p, chs]) => ({ ...p, chapters: chs })),
       api.listEntities(id),
       api.getPacingRadar(id),
       graphApi.getGraph(id),
       proApi.listLedger(id),
-      proApi.getAnalytics(id),
       v4Api.listLedgerTransactions(id).catch(() => []),
-      v4Api.getPacingWave(id).catch(() => null),
       v4Api.getForeshadowDashboard(id).catch(() => null),
       v4Api.listAuthorExemplars(id).catch(() => []),
       v4Api.listCharacterVoices(id).catch(() => []),
     ]);
     if (!mountedRef.current || projectReqSeqRef.current !== seq) return;
+    lastProjectFetchRef.current = { id, at: Date.now() };
+    analyticsLoadedPidRef.current = null;
+    analyticsReqSeqRef.current += 1;
+    setAnalytics(null);
+    setPacingWave(null);
+    setAnalyticsLoading(false);
     setProject(detail);
     setEntities(entList);
     setRadar(radarData);
@@ -664,8 +757,6 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
     setGraphEdges(graphData.edges);
     setLedger(ledgerData);
     setLedgerTxs(txList);
-    setAnalytics(analyticsData);
-    setPacingWave(waveData);
     setForeshadowDashboard(fsData);
     setAuthorExemplars(exemplarList);
     setCharVoices(voiceList);
@@ -682,6 +773,30 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
       return chapters.find((c) => c.id === prev.id) || chapters[0];
     });
   };
+
+  const ensureChapterDetailLoaded = (ch: Chapter | null | undefined, pidOverride?: number) => {
+    const pid = pidOverride ?? project?.id;
+    if (!pid || !ch) return;
+    const mf = ch as { has_content?: boolean; has_outline?: boolean; has_summary?: boolean };
+    const needsDetail = Boolean(
+      (mf.has_content && ch.content === undefined) ||
+      (mf.has_outline && ch.outline === undefined) ||
+      (mf.has_summary && ch.summary === undefined)
+    );
+    if (!needsDetail) return;
+    api.getChapterDetail(pid, ch.id).then((full) => {
+      if (!mountedRef.current) return;
+      setSelectedChapter((prev) => (prev?.id === full.id ? { ...prev, ...full } : prev));
+      setProject((prev) => {
+        if (!prev || prev.id !== pid || !Array.isArray(prev.chapters)) return prev;
+        return { ...prev, chapters: prev.chapters.map((x) => (x.id === full.id ? { ...x, ...full } : x)) };
+      });
+    }).catch(() => {});
+  };
+
+  useEffect(() => {
+    if (project?.id && selectedChapter) ensureChapterDetailLoaded(selectedChapter, project.id);
+  }, [project?.id, selectedChapter?.id]);
 
   const openWizardRef = useRef(openWizard);
   openWizardRef.current = openWizard;
@@ -755,6 +870,8 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
       setAssetSnapshots([]);
       return;
     }
+    // Guard against stale snapshot fetch while switching activeProjectId -> project state catches up
+    if (activeProjectId && project.id !== activeProjectId) return;
     const pid = project.id;
     const curTab = tab;
     void refreshAssetSnapshots(pid, curTab);
@@ -762,10 +879,13 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
     const isAssetTab = ["world_bible", "character_matrix", "total_outline", "volume_outlines", "style_fingerprint"].includes(curTab);
     if (!isAssetTab && curTab !== "chapters") return;
     const assetKey = isAssetTab ? (curTab as "world_bible" | "character_matrix" | "total_outline" | "volume_outlines" | "style_fingerprint") : null;
+    const lastFetch = lastProjectFetchRef.current;
+    if (lastFetch && lastFetch.id === pid && Date.now() - lastFetch.at < 30000) return;
     let cancelled = false;
     const chaptersSig = (chs?: Chapter[]) =>
       (chs || []).map((c) => `${c.id}:${c.chapter_num}:${c.title}:${c.updated_at}:${(c.outline || "").length}:${c.word_count}:${c.dirty_flag || 0}`).join("|");
-    api.getProject(pid).then((fresh) => {
+    Promise.all([api.getProject(pid, { includeChapters: false }), api.getProjectChaptersMeta(pid)]).then(([p, chs]) => ({ ...p, chapters: chs })).then((fresh) => {
+      lastProjectFetchRef.current = { id: pid, at: Date.now() };
       if (cancelled || !mountedRef.current) return;
       setProject((prev) => {
         if (!prev || prev.id !== pid) return prev;
@@ -794,12 +914,19 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
       });
     }).catch(() => {});
     return () => { cancelled = true; };
-  }, [project?.id, tab, refreshAssetSnapshots, generating, refiningAsset, dirtyTabs]);
+  }, [activeProjectId, project?.id, tab, refreshAssetSnapshots, generating, refiningAsset, dirtyTabs]);
 
   useEffect(() => {
     if (activeProjectId) {
-      setAuditResult('');
-      setActiveAuditHistId(null);
+      const audHit = peekApiCache<{ items: AiGenerationHistoryItem[] }>(`aihist:${activeProjectId}:world_audit:20`, 30_000);
+      if (audHit?.data?.items?.length) {
+        setAuditHistory(audHit.data.items);
+        setAuditResult(audHit.data.items[0].content);
+        setActiveAuditHistId(audHit.data.items[0].id);
+      } else {
+        setAuditResult('');
+        setActiveAuditHistId(null);
+      }
       setDirtyTabs({});
       setSelectedGraphNodeId(null);
       loadProjectDetail(activeProjectId).catch(() => {});
@@ -813,6 +940,35 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
       setDirtyTabs({});
     }
   }, [activeProjectId, loadProjectAiHistories]);
+
+  useEffect(() => {
+    if (tab !== 'analytics' || !project?.id) return;
+    const pid = project.id;
+    if (analyticsLoadedPidRef.current === pid) return;
+    const anHit = peekApiCache<StoryAnalytics | null>(`proj:${pid}:analytics`, 60_000);
+    const pwHit = peekApiCache<PacingWaveReport | null>(`proj:${pid}:pacing_wave`, 60_000);
+    if (anHit && pwHit) {
+      setAnalytics(anHit.data);
+      setPacingWave(pwHit.data);
+      analyticsLoadedPidRef.current = pid;
+      setAnalyticsLoading(false);
+      if (anHit.fresh && pwHit.fresh) return;
+    }
+    const seq = ++analyticsReqSeqRef.current;
+    if (!anHit || !pwHit) setAnalyticsLoading(true);
+    Promise.all([
+      proApi.getAnalytics(pid).catch(() => null),
+      v4Api.getPacingWave(pid).catch(() => null),
+    ]).then(([analyticsData, waveData]) => {
+      if (!mountedRef.current || analyticsReqSeqRef.current !== seq) return;
+      setAnalytics(analyticsData);
+      setPacingWave(waveData);
+      analyticsLoadedPidRef.current = pid;
+    }).finally(() => {
+      if (!mountedRef.current || analyticsReqSeqRef.current !== seq) return;
+      setAnalyticsLoading(false);
+    });
+  }, [tab, project?.id]);
 
   const handleCreateProject = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -892,11 +1048,12 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
 
   useEffect(() => {
     if (project?.id) {
+      if (activeProjectId && project.id !== activeProjectId) return;
       void refreshGuardStatus(project.id);
     } else {
       setGuardStatus(null);
     }
-  }, [project?.id, refreshGuardStatus]);
+  }, [activeProjectId, project?.id, refreshGuardStatus]);
 
   const handleToggleAssetLock = useCallback(
     async (field: string) => {
@@ -1142,6 +1299,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
       if (webSearchOptIn) {
         body.enable_web_search = true;
       }
+      setLiveAssetSpeed(null);
       await streamSSE(
         `/api/projects/${targetPid}/generate-asset`,
         body,
@@ -1157,6 +1315,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
           void refreshGuardStatus(targetPid);
           let toastMsg = '生成完成并已自动保存 + 同步 Markdown';
           try {
+            invalidateProjectCache(targetPid);
             const fresh = await api.getProject(targetPid);
             if (mountedRef.current) {
               setProject((prev) => (prev && prev.id === targetPid ? mergeFreshProjectState(prev, fresh, { assetKey: targetTab, assetFallback: full }) : prev));
@@ -1169,6 +1328,10 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
             }
           } catch {}
           showToast(toastMsg);
+        },
+        undefined,
+        (snap) => {
+          if (mountedRef.current) setLiveAssetSpeed(snap);
         }
       );
       if (!doneFired) {
@@ -1192,6 +1355,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
       void refreshAssetSnapshots(targetPid, targetTab);
     } finally {
       setGenerating(false);
+      setLiveAssetSpeed(null);
     }
   };
 
@@ -1199,6 +1363,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
     if (!project) return;
     setGenerating(true);
     setAuditResult('');
+    setLiveAssetSpeed(null);
     try {
       await streamSSE(
         `/api/projects/${project.id}/audit-world`,
@@ -1206,12 +1371,17 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
         (token) => setAuditResult((prev) => prev + token),
         async () => {
           await loadProjectAiHistories(project.id, 'world_audit');
+        },
+        undefined,
+        (snap) => {
+          if (mountedRef.current) setLiveAssetSpeed(snap);
         }
       );
     } catch (err) {
       showToast(`排雷失败：${(err as Error).message}`);
     } finally {
       setGenerating(false);
+      setLiveAssetSpeed(null);
     }
   };
 
@@ -1221,6 +1391,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
       return;
     }
     setGenerating(true);
+    setLiveAssetSpeed(null);
     const target = styleExtractTarget;
     if (target !== 'all') {
       setActiveStyleScene(target);
@@ -1247,14 +1418,20 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
         },
         async () => {
           setStyleStreamRaw('');
+          invalidateProjectCache(project.id);
           await loadProjectDetail(project.id);
           showToast(target === 'all' ? '全场景文风指纹已拆解并保存！' : '指定场景文风指纹已提取并保存！');
+        },
+        undefined,
+        (snap) => {
+          if (mountedRef.current) setLiveAssetSpeed(snap);
         }
       );
     } catch (err) {
       showToast(`提取失败：${(err as Error).message}`);
     } finally {
       setGenerating(false);
+      setLiveAssetSpeed(null);
     }
   };
 
@@ -1695,6 +1872,12 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                     },
                   },
                   {
+                    title: '向导式开新书（推荐）',
+                    desc: '灵感卡片起步 → 两轮追问选择题 → 锁卡蓝图生成 → 前3章细纲衔接 → 直达写作台第一章。',
+                    icon: Sparkles,
+                    onClick: () => setShowGuidedWizard(true),
+                  },
+                  {
                     title: '5步从零开新书',
                     desc: '卖点定位 → 世界观 → 人物网 → 天地总纲 → 黄金三章，每步支持手改或对话微调。',
                     icon: Wand2,
@@ -1769,6 +1952,17 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                       onMouseLeave={() => setProjectActionsOpen(false)}
                       className="absolute right-0 mt-1.5 w-48 rounded-xl border border-slate-800 bg-slate-900 p-1.5 shadow-2xl z-30 space-y-0.5"
                     >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setProjectActionsOpen(false);
+                          setShowGuidedWizard(true);
+                        }}
+                        className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800 cursor-pointer"
+                      >
+                        <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                        向导式开新书
+                      </button>
                       <button
                         type="button"
                         onClick={async () => {
@@ -2172,8 +2366,8 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                 <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 space-y-3">
                   <div className="text-xs font-semibold text-slate-200">各章字数、爽点密度与去 AI 味健康度</div>
                   <div className="space-y-2.5">
-                    {analytics.chapter_stats.map((cs) => (
-                      <div key={cs.chapter_num} className="grid grid-cols-12 items-center gap-3 text-xs">
+                    {analytics.chapter_stats.map((cs, idx) => (
+                      <div key={`${(cs as { id?: number }).id ?? cs.chapter_num}-${idx}`} className="grid grid-cols-12 items-center gap-3 text-xs">
                         <div className="col-span-3 truncate text-slate-200 font-medium">
                           第{cs.chapter_num}章 {cs.title}
                         </div>
@@ -3276,13 +3470,19 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                 })()}
 
                 {generating && (
-                  <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900 px-3.5 py-2 text-xs text-slate-300 shrink-0">
-                    <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900 px-3.5 py-2 text-xs text-slate-300 shrink-0">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-300" />
                       <span>
                         正在后台流式生成「{ASSET_META[wizGeneratingField || tab]?.label || ASSET_META[tab as keyof typeof ASSET_META].label}」
                         （已生成 {(project[wizGeneratingField || tab] || '').length} 字）...
                       </span>
+                      {liveAssetSpeed && (
+                        <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-mono text-emerald-300">
+                          <Zap className="w-3 h-3 shrink-0" />
+                          {formatLiveSpeedBadge(liveAssetSpeed)}
+                        </span>
+                      )}
                     </div>
                     {wizProjId === project.id && (
                       <button
@@ -3583,7 +3783,9 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                     </div>
                   )}
                   {(project.chapters || []).length > 0 && (
-                    <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-[11px]">
+                    <details className="rounded-lg border border-slate-800 bg-slate-900 text-[11px]">
+                      <summary className="cursor-pointer select-none px-2.5 py-1.5 text-slate-300 hover:text-slate-100 flex items-center justify-between"><span>批量与维护</span><span className="text-[10px] text-slate-500">{selectedChapterIds.length > 0 ? `已选 ${selectedChapterIds.length} 章` : "展开"}</span></summary>
+                      <div className="flex items-center justify-between gap-2 border-t border-slate-800 px-2.5 py-1.5">
                       <div className="flex items-center gap-2 min-w-0">
                         <button
                           type="button"
@@ -3614,16 +3816,35 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                         {clearingOutlines ? <Loader2 className="w-3 h-3 animate-spin" /> : <Trash2 className="w-3 h-3" />}
                         批量清除
                       </button>
-                    </div>
+                      </div>
+                    </details>
                   )}
                   <div className="space-y-1.5">
-                    {(project.chapters || []).map((ch) => {
+                    {(() => {
+                      const allChs = project.chapters || [];
+                      const diagCount = allChs.filter((c) => c.chapter_num === 999).length;
+                      const visibleChs = showDiagChapters ? allChs : allChs.filter((c) => c.chapter_num !== 999);
+                      return (
+                        <>
+                          {diagCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setShowDiagChapters((v) => !v)}
+                              className="w-full rounded-lg border border-slate-800 bg-slate-900/60 px-2.5 py-1.5 text-left text-[11px] text-slate-300 hover:bg-slate-900 hover:border-slate-700 transition cursor-pointer"
+                            >
+                              {showDiagChapters ? `收起诊断记录 (${diagCount})` : `展开诊断记录 (${diagCount})`}
+                            </button>
+                          )}
+                          {visibleChs.map((ch) => {
                       const active = selectedChapter?.id === ch.id;
                       const checked = selectedChapterIds.includes(ch.id);
                       return (
                         <div
                           key={ch.id}
-                          onClick={() => setSelectedChapter(ch)}
+                          onClick={() => {
+                            setSelectedChapter(ch);
+                            ensureChapterDetailLoaded(ch, project?.id);
+                          }}
                           className={`rounded-xl border p-3 cursor-pointer text-xs transition ${
                             active
                               ? 'border-slate-500 bg-slate-900 shadow-xs'
@@ -3661,6 +3882,9 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                         </div>
                       );
                     })}
+                        </>
+                      );
+                    })()}
                   </div>
                 </div>
                 <div
@@ -4129,6 +4353,29 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
         </ModalShell>
       )}
 
+      <GuidedCreationWizard
+        open={showGuidedWizard}
+        onClose={(draftProjectId) => {
+          setShowGuidedWizard(false);
+          if (draftProjectId) {
+            onSelectProject(draftProjectId);
+            void loadProjects();
+          }
+        }}
+        onCreated={(created, openChapterOne) => {
+          setShowGuidedWizard(false);
+          onSelectProject(created.id);
+          void loadProjects();
+          if (openChapterOne && onJumpToWriter) {
+            const ch1 = (created.chapters || []).find((c: { id: number; chapter_num: number }) => c.chapter_num === 1) || (created.chapters || [])[0];
+            if (ch1) {
+              onJumpToWriter(created.id, ch1.id);
+            }
+          }
+        }}
+        showToast={showToast}
+      />
+
       {/* 5-Step Onboarding Wizard Modal */}
       {showWizard && (
         <ModalShell
@@ -4291,6 +4538,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                       setProject((prev) => (prev && prev.id === targetProjId ? { ...prev, [field]: '' } : prev));
                       try {
                         let acc = '';
+                        setLiveAssetSpeed(null);
                         await streamSSE(
                           `/api/projects/${targetProjId}/generate-asset`,
                           wizWebSearch ? { asset_type: field, extra_instruction: '', enable_web_search: true } : { asset_type: field, extra_instruction: '' },
@@ -4302,7 +4550,12 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                           async (full) => {
                             setWizContent(full);
                             setProject((prev) => (prev && prev.id === targetProjId ? { ...prev, [field]: full } : prev));
+                            invalidateProjectCache(targetProjId);
                             await loadProjectDetail(targetProjId);
+                          },
+                          undefined,
+                          (snap) => {
+                            if (mountedRef.current) setLiveAssetSpeed(snap);
                           }
                         );
                         setWizLog('生成完成！你可以直接在下方修改，或用底部 AI 对话框定向调整，满意后再点「保存并进入下一步」。');
@@ -4311,6 +4564,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                       } finally {
                         setGenerating(false);
                         setWizGeneratingField(null);
+                        setLiveAssetSpeed(null);
                       }
                     }}
                     disabled={generating}
@@ -4340,7 +4594,17 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                   </label>
                 </div>
 
-                {wizLog && <div className="rounded bg-slate-950 px-3 py-1.5 text-xs text-emerald-400 shrink-0">{wizLog}</div>}
+                {(wizLog || (generating && liveAssetSpeed)) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded bg-slate-950 px-3 py-1.5 text-xs text-emerald-400 shrink-0">
+                    <span>{wizLog}</span>
+                    {generating && liveAssetSpeed && (
+                      <span className="inline-flex items-center gap-1 font-mono text-[11px] text-emerald-300">
+                        <Zap className="w-3 h-3 shrink-0" />
+                        {formatLiveSpeedBadge(liveAssetSpeed)}
+                      </span>
+                    )}
+                  </div>
+                )}
 
                 <textarea
                   value={wizContent}
@@ -4370,6 +4634,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                       setTab(field);
                       try {
                         let acc = '';
+                        setLiveAssetSpeed(null);
                         await streamSSE(
                           `/api/projects/${targetProjId}/revise-asset`,
                           wizWebSearch
@@ -4383,7 +4648,12 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                           async (full) => {
                             setWizContent(full);
                             setProject((prev) => (prev && prev.id === targetProjId ? { ...prev, [field]: full } : prev));
+                            invalidateProjectCache(targetProjId);
                             await loadProjectDetail(targetProjId);
+                          },
+                          undefined,
+                          (snap) => {
+                            if (mountedRef.current) setLiveAssetSpeed(snap);
                           }
                         );
                         setWizChatInput('');
@@ -4393,6 +4663,7 @@ export function ProjectAssetsView({ activeProjectId, onSelectProject, onJumpToWr
                       } finally {
                         setGenerating(false);
                         setWizGeneratingField(null);
+                        setLiveAssetSpeed(null);
                       }
                     }}
                     className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-700 hover:text-slate-100 disabled:opacity-40 transition cursor-pointer"

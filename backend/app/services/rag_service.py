@@ -112,12 +112,25 @@ STRUCTURAL_PATTERN_RULES: List[Tuple[str, Tuple[str, ...]]] = [
 ]
 
 # Register domain compound terms into jieba so RAG 3.0 structural fingerprints are never split into broken fragments
-for _term in (
-    [p[0] for p in STRUCTURAL_PATTERN_RULES]
-    + AVAILABLE_TAGS
-    + ["信息差", "金手指", "情绪价值", "断章钩子", "爽点爆发", "先抑后扬"]
-):
-    jieba.add_word(_term, freq=100000)
+_jieba_init_lock = threading.Lock()
+_jieba_initialized = False
+
+
+def _ensure_jieba_ready() -> None:
+    """Lazily initialize jieba dict and register domain terms on first tokenization call."""
+    global _jieba_initialized
+    if _jieba_initialized:
+        return
+    with _jieba_init_lock:
+        if _jieba_initialized:
+            return
+        for _term in (
+            [p[0] for p in STRUCTURAL_PATTERN_RULES]
+            + AVAILABLE_TAGS
+            + ["信息差", "金手指", "情绪价值", "断章钩子", "爽点爆发", "先抑后扬"]
+        ):
+            jieba.add_word(_term, freq=100000)
+        _jieba_initialized = True
 
 
 def detect_structural_patterns(text: str) -> List[str]:
@@ -404,6 +417,7 @@ def analyze_chunk_local(text: str) -> Dict[str, Any]:
     # 现改用 jieba.posseg：统计动词词性（flag 以 'v' 开头）的词语数，并额外计入
     # "动词 + 动词/趋向补语"构成的二元动作短语，再按百字归一化并换算回旧量纲。
     try:
+        _ensure_jieba_ready()
         pos_tokens = [(w.word, w.flag) for w in pseg.cut(text)]
         verb_hits = sum(1 for _word, flag in pos_tokens if flag.startswith("v"))
         bigram_hits = sum(
@@ -476,6 +490,7 @@ def analyze_chunk_local(text: str) -> Dict[str, Any]:
 
 
 def tokenize_zh(text: str) -> str:
+    _ensure_jieba_ready()
     words = [w.strip() for w in jieba.cut_for_search(text) if len(w.strip()) > 0]
     return " ".join(words)
 
@@ -1190,6 +1205,7 @@ ZH_STOPWORDS = {
 
 
 def _extract_core_and_syn_tokens(query: str, expand_query: bool = True) -> Tuple[List[str], List[str]]:
+    _ensure_jieba_ready()
     raw_tokens = [w.strip() for w in jieba.cut_for_search(query) if len(w.strip()) > 1]
     core_tokens = [t for t in raw_tokens if t not in ZH_STOPWORDS]
     if not core_tokens:
@@ -1350,6 +1366,8 @@ def _fts_ranked_candidates(
     # Querying them as quoted phrases never matches the tokenized index. Tokenize
     # them with the same segmenter before querying so synonym recall actually fires.
     tokenized_syn: List[str] = []
+    if clean_syn:
+        _ensure_jieba_ready()
     for syn in clean_syn:
         for w in jieba.cut_for_search(syn):
             w = w.strip()

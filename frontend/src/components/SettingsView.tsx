@@ -37,6 +37,8 @@ const PROVIDER_PRESETS = [
   { label: '通义 Qwen-Flash', url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-flash' },
   { label: 'Kimi Moonshot', url: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-32k' },
   { label: '智谱 GLM-4', url: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-plus' },
+  { label: '本地 llama.cpp (Qwen3.6-35B-A3B · 110 tok/s)', url: 'http://127.0.0.1:8080/v1', model: 'qwen3.5-35b-a3b' },
+  { label: '本地 Ollama (Qwen2.5-14B)', url: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' },
 ];
 
 const THINKING_MODE_OPTIONS: { value: ThinkingMode; label: string }[] = [
@@ -109,6 +111,8 @@ export function SettingsView({ initialSection = 'all' }: SettingsViewProps) {
   const [modelDirty, setModelDirty] = useState(false);
   const [storageDirty, setStorageDirty] = useState(false);
   const [usageReloadKey, setUsageReloadKey] = useState(0);
+  const [localModels, setLocalModels] = useState<{ name: string; size_gb: number; parameter_size: string }[]>([]);
+  const [probingLocal, setProbingLocal] = useState(false);
 
   const mountedRef = useRef(true);
   const userEditedModelRef = useRef(false);
@@ -444,7 +448,37 @@ export function SettingsView({ initialSection = 'all' }: SettingsViewProps) {
                     />
                   </div>
                   <div>
-                    <label className="block text-xs text-slate-400 mb-1.5">模型名称 (Model)</label>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="text-xs text-slate-400">模型名称 (Model)</label>
+                      <button
+                        type="button"
+                        disabled={probingLocal}
+                        onClick={async () => {
+                          setProbingLocal(true);
+                          try {
+                            const urlToProbe = (form.llm_base_url || '').includes('127.0.0.1') || (form.llm_base_url || '').includes('localhost')
+                              ? (form.llm_base_url || 'http://127.0.0.1:11434/v1')
+                              : 'http://127.0.0.1:11434/v1';
+                            const res = await api.getLocalModels(urlToProbe);
+                            setLocalModels(res.models || []);
+                            if ((res.models || []).length > 0) {
+                              patchForm({ llm_base_url: res.base_url, llm_model: res.models[0].name });
+                              globalToast.success(`识别到 ${res.models.length} 个本地模型，点击下方标签即可切换`);
+                            } else {
+                              globalToast.error('未检测到本地模型，请确认 Ollama 服务已运行');
+                            }
+                          } catch (err) {
+                            globalToast.error(`探测本地模型失败：${(err as Error).message}`);
+                          } finally {
+                            setProbingLocal(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded border border-slate-800 bg-slate-950 px-2 py-0.5 text-[10.5px] text-sky-300 hover:border-sky-500/40 disabled:opacity-50 cursor-pointer"
+                      >
+                        {probingLocal ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <Server className="w-2.5 h-2.5" />}
+                        探测本机模型
+                      </button>
+                    </div>
                     <input
                       type="text"
                       value={form.llm_model || ''}
@@ -452,19 +486,37 @@ export function SettingsView({ initialSection = 'all' }: SettingsViewProps) {
                       placeholder="deepseek-chat"
                       className="w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 font-mono"
                     />
+                    {localModels.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 mt-1.5">
+                        {localModels.map((lm) => (
+                          <button
+                            key={lm.name}
+                            type="button"
+                            onClick={() => patchForm({ llm_base_url: (form.llm_base_url || '').trim() || 'http://127.0.0.1:11434/v1', llm_model: lm.name })}
+                            className={`rounded border px-2 py-0.5 text-[10.5px] font-mono transition cursor-pointer ${
+                              form.llm_model === lm.name
+                                ? 'border-sky-500/60 bg-sky-500/15 text-sky-200'
+                                : 'border-slate-800 bg-slate-950 text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {lm.name}{lm.size_gb > 0 ? ` (${lm.size_gb}G)` : ''}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                   <div>
-                    <label className="block text-xs text-slate-400 mb-1.5">API Key</label>
+                    <label className="block text-xs text-slate-400 mb-1.5">API Key（本地 Ollama 可留空）</label>
                     <div className="relative">
                       <KeyRound className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                       <input
                         type={revealed.writer ? 'text' : 'password'}
                         value={form.llm_api_key || ''}
                         onChange={(e) => patchForm({ llm_api_key: e.target.value })}
-                        placeholder="sk-..."
+                        placeholder="sk-...（本地推理可留空）"
                         className="w-full rounded-lg border border-slate-800 bg-slate-950 pl-9 pr-9 py-2 text-xs text-slate-100 placeholder:text-slate-500 font-mono"
                       />
                       <button

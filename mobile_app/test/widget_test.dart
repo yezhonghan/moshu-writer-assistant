@@ -3348,6 +3348,6 @@ void main() {
     );
     expect(sysMsgs.first['content']!.length, lessThan(900));
     expect(sysMsgs.last['content'], contains('去文风呆板与排版底线'));
-    expect(sysMsgs.last['content'], contains('比喻同句只留最贴切的一个'));
+    expect(sysMsgs.last['content'], contains('相邻2~3句或2~3段内严禁连续使用比喻'));
   });
 }

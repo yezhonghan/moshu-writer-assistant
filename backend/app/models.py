@@ -162,6 +162,7 @@ class WriterGenerateRequest(BaseModel):
     include_lorebook: bool = Field(default=True)
     custom_beats: Optional[List[Dict[str, Any]]] = None
     auto_de_ai_gate: bool = Field(default=True)
+    balance_paragraphs: Optional[bool] = True
 
 
 class WriterBeatPlanRequest(BaseModel):
@@ -298,6 +299,11 @@ class FormulaExtractRequest(BaseModel):
 
 class DeAiCheckRequest(BaseModel):
     text: str = Field(..., min_length=1)
+    world_bible: Optional[str] = None
+    ch_num: int = 1
+    title: Optional[str] = None
+    recent_titles: Optional[List[str]] = None
+    canon_names: Optional[List[str]] = None
 
 
 class DeAiRewriteRequest(BaseModel):

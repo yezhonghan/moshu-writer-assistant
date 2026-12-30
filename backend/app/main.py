@@ -7,6 +7,7 @@ import sys
 import time
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -56,6 +57,18 @@ async def _warmup_browser_on_startup() -> None:
         return
     except Exception:
         logger.warning("Browser warmup on startup failed", exc_info=True)
+
+
+def _warmup_sqlite_cache() -> None:
+    try:
+        from .database import db_session
+        with db_session() as conn:
+            conn.execute('SELECT id, title FROM projects ORDER BY updated_at DESC LIMIT 10').fetchall()
+            conn.execute('SELECT id, platform FROM rank_lists ORDER BY id DESC LIMIT 20').fetchall()
+            conn.execute('SELECT list_id, COUNT(*) FROM rank_items WHERE list_id IN (SELECT id FROM rank_lists ORDER BY id DESC LIMIT 20) GROUP BY list_id').fetchall()
+            conn.execute('SELECT id, status FROM book_deconstruct_reports ORDER BY updated_at DESC LIMIT 50').fetchall()
+    except Exception:
+        pass
 
 
 @asynccontextmanager
@@ -115,6 +128,8 @@ async def lifespan(app: FastAPI):
     from .services.cloud_sync_service import auto_pull_from_cloud_on_startup
 
     startup_cloud_pull_task = asyncio.create_task(auto_pull_from_cloud_on_startup(timeout_sec=15.0))
+    import threading
+    threading.Thread(target=_warmup_sqlite_cache, daemon=True, name="sqlite-warmup").start()
     warmup_task = asyncio.create_task(_warmup_browser_on_startup())
     sync_task = asyncio.create_task(_daily_category_sync_loop())
     from .services.book_drought_service import (
@@ -197,6 +212,8 @@ app = FastAPI(
 _TRUSTED_ORIGIN_RE = re.compile(
     r"^https?://(localhost|127\.0\.0\.1|\[::1\]|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3})(:\d+)?$|^null$"
 )
+
+app.add_middleware(GZipMiddleware, minimum_size=512)
 
 app.add_middleware(
     CORSMiddleware,

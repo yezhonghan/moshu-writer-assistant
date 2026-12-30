@@ -194,6 +194,8 @@ def list_tasks(
     status: str = "all",
     task_type: str = "all",
     limit: int = 50,
+    offset: int = 0,
+    include_result: bool = False,
 ) -> List[Dict[str, Any]]:
     clauses: List[str] = []
     params: List[Any] = []
@@ -205,23 +207,30 @@ def list_tasks(
         params.append(task_type)
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     params.append(max(1, min(200, int(limit))))
+    params.append(max(0, int(offset)))
     with db_session() as conn:
         rows = conn.execute(
             f"""
             SELECT * FROM background_tasks
             {where_sql}
             ORDER BY CASE WHEN status IN ('running', 'queued') THEN 0 ELSE 1 END ASC, updated_at DESC
-            LIMIT ?
+            LIMIT ? OFFSET ?
             """,
             params,
         ).fetchall()
     out: List[Dict[str, Any]] = []
     for r in rows:
         d = dict(r)
-        try:
-            d["result"] = json.loads(d["result_json"]) if d.get("result_json") else None
-        except Exception:
+        raw_res = d.pop("result_json", None)
+        if include_result:
+            d["result_json"] = raw_res
+            try:
+                d["result"] = json.loads(raw_res) if raw_res else None
+            except Exception:
+                d["result"] = None
+        else:
             d["result"] = None
+            d["has_result"] = bool(raw_res)
         out.append(d)
     return out
 

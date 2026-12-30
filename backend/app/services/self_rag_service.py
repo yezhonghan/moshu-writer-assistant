@@ -607,6 +607,11 @@ def find_and_replace_across_project(
 def format_for_platform(text: str, platform: str = "qidian") -> Dict[str, Any]:
     """Clean & format manuscript for direct paste into Qidian / Fanqie / Feilu author backend."""
     raw = (text or "").replace("\r\n", "\n")
+    try:
+        from .moshu_service import normalize_dialogue_quotes
+        raw = normalize_dialogue_quotes(raw)
+    except Exception:
+        pass
     # Strip stray markdown markers (**bold**, ## headings, code fences) and decorative symbols
     cleaned = re.sub(r"^#{1,6}\s*", "", raw, flags=re.MULTILINE)
     cleaned = cleaned.replace("**", "").replace("__", "").replace("```", "")

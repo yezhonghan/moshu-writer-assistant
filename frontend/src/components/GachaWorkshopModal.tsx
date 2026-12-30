@@ -53,9 +53,9 @@ export function clearGachaBgError() {
   emitGachaBgChange();
 }
 
-export async function refreshGachaBgHistory() {
+export async function refreshGachaBgHistory(force = false) {
   try {
-    const list = await api.listGachaHistory();
+    const list = await api.listGachaHistory(force, 20, 0);
     gachaBgState.history = list;
     emitGachaBgChange();
   } catch {
@@ -147,6 +147,8 @@ export function GachaWorkshopModal({ onClose, onCreatedProject, onOpenWizard }: 
   const [gachaResults, setGachaResults] = useState<GachaProposal[]>(gachaBgState.results);
   const [gachaHistory, setGachaHistory] = useState<GachaHistoryRecord[]>(gachaBgState.history);
   const [showGachaHistory, setShowGachaHistory] = useState(false);
+  const [gachaHistoryHasMore, setGachaHistoryHasMore] = useState(false);
+  const [loadingMoreHistory, setLoadingMoreHistory] = useState(false);
   const [gachaSelectedIdxs, setGachaSelectedIdxs] = useState<number[]>(gachaBgState.selectedIdxs);
   const [gachaRefineInput, setGachaRefineInput] = useState('');
   const [gachaRefining, setGachaRefining] = useState(gachaBgState.refining);
@@ -159,7 +161,7 @@ export function GachaWorkshopModal({ onClose, onCreatedProject, onOpenWizard }: 
       setGachaRefining(gachaBgState.refining);
       setGachaResults(gachaBgState.results);
       setGachaSelectedIdxs(gachaBgState.selectedIdxs);
-      setGachaHistory(gachaBgState.history);
+      setGachaHistory(gachaBgState.history); setGachaHistoryHasMore(gachaBgState.history.length >= 20);
       setGachaError(gachaBgState.error);
     };
     const unsubscribe = subscribeGachaBg(sync);
@@ -213,7 +215,7 @@ export function GachaWorkshopModal({ onClose, onCreatedProject, onOpenWizard }: 
                 <span>历史抽卡与微调记录（点击即可恢复方案）</span>
                 <button
                   type="button"
-                  onClick={() => api.listGachaHistory().then(setGachaHistory).catch(() => {})}
+                  onClick={() => api.listGachaHistory(true, 20, 0).then((rows) => { setGachaHistory(rows); setGachaHistoryHasMore(rows.length >= 20); }).catch(() => {})}
                   className="text-[11px] text-slate-400 hover:text-slate-100 cursor-pointer"
                 >
                   刷新
@@ -262,6 +264,30 @@ export function GachaWorkshopModal({ onClose, onCreatedProject, onOpenWizard }: 
                       </button>
                     </div>
                   ))}
+                  {gachaHistoryHasMore && (
+                    <button
+                      type="button"
+                      disabled={loadingMoreHistory}
+                      onClick={async () => {
+                        setLoadingMoreHistory(true);
+                        try {
+                          const more = await api.listGachaHistory(true, 20, gachaHistory.length);
+                          setGachaHistory((prev) => {
+                            const seen = new Set(prev.map((x) => x.id));
+                            return [...prev, ...more.filter((x) => !seen.has(x.id))];
+                          });
+                          setGachaHistoryHasMore(more.length >= 20);
+                        } catch {
+                          // ignore transient error
+                        } finally {
+                          setLoadingMoreHistory(false);
+                        }
+                      }}
+                      className="w-full rounded-lg border border-slate-800 bg-slate-900/70 py-1.5 text-[11px] text-slate-300 hover:bg-slate-800 hover:text-slate-100 disabled:opacity-50 transition cursor-pointer"
+                    >
+                      {loadingMoreHistory ? '加载中...' : '加载更多'}
+                    </button>
+                  )}
                 </div>
               )}
             </div>

@@ -14,6 +14,7 @@ from ..services.llm_service import (
     get_api_embeddings,
     get_llm_metrics_summary,
     invalidate_settings_cache,
+    is_local_llm_url,
     load_llm_pricing_rules,
     load_settings,
     reset_llm_pricing_rules,
@@ -201,6 +202,54 @@ async def test_llm_connection(payload: Optional[TestConnectionRequest] = None):
     if not res["ok"]:
         raise HTTPException(status_code=400, detail=res["reply"])
     return res
+
+
+@router.get("/local-models")
+async def discover_local_models(base_url: str = "http://127.0.0.1:11434/v1"):
+    """Discover locally installed models from Ollama (/api/tags) or OpenAI-compatible local endpoints."""
+    from urllib.parse import urlparse
+    import httpx
+
+    target = (base_url or "http://127.0.0.1:11434/v1").strip().rstrip("/")
+    if not is_local_llm_url(target):
+        raise HTTPException(status_code=400, detail="仅允许探测本机或局域网内的本地推理地址")
+
+    parsed = urlparse(target if "://" in target else f"http://{target}")
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    found: list[dict] = []
+    seen: set[str] = set()
+    async with httpx.AsyncClient(timeout=2.5, trust_env=False) as hc:
+        try:
+            r = await hc.get(f"{origin}/api/tags")
+            if r.status_code == 200:
+                data = r.json()
+                for m in data.get("models") or []:
+                    name = str(m.get("name") or m.get("model") or "").strip()
+                    if not name or name in seen:
+                        continue
+                    seen.add(name)
+                    details = m.get("details") if isinstance(m.get("details"), dict) else {}
+                    found.append({
+                        "name": name,
+                        "size_gb": round(float(m.get("size") or 0) / (1024 ** 3), 1),
+                        "parameter_size": str(details.get("parameter_size") or ""),
+                        "quantization": str(details.get("quantization_level") or ""),
+                    })
+        except Exception:
+            pass
+        if not found:
+            try:
+                v1_base = target if target.endswith("/v1") else f"{origin}/v1"
+                r2 = await hc.get(f"{v1_base}/models")
+                if r2.status_code == 200:
+                    for m in (r2.json().get("data") or []):
+                        name = str(m.get("id") or "").strip()
+                        if name and name not in seen:
+                            seen.add(name)
+                            found.append({"name": name, "size_gb": 0, "parameter_size": "", "quantization": ""})
+            except Exception:
+                pass
+    return {"ok": True, "base_url": target, "models": found}
 
 
 class StorageConfigUpdate(BaseModel):

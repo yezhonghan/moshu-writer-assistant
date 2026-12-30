@@ -1,3 +1,4 @@
+import { LiveSpeedTracker, type LiveSpeedSnapshot } from './utils/streamSpeed';
 import type {
   AppSettings,
   BatchChapterOutlineResult,
@@ -68,6 +69,56 @@ export class ApiError extends Error {
   }
 }
 
+const _memGetCache = new Map<string, { ts: number; data: unknown }>();
+const _memGetInFlight = new Map<string, Promise<unknown>>();
+function _cachedGet<T>(key: string, ttlMs: number, loader: () => Promise<T>): Promise<T> {
+  const hit = _memGetCache.get(key);
+  if (hit && Date.now() - hit.ts < ttlMs) {
+    return Promise.resolve(hit.data as T);
+  }
+  const inflight = _memGetInFlight.get(key);
+  if (inflight) return inflight as Promise<T>;
+  const p = loader()
+    .then((data) => {
+      _memGetCache.set(key, { ts: Date.now(), data });
+      return data;
+    })
+    .finally(() => {
+      _memGetInFlight.delete(key);
+    });
+  _memGetInFlight.set(key, p);
+  return p;
+}
+export function peekApiCache<T>(key: string, ttlMs = 60_000): { data: T; fresh: boolean } | null {
+  const hit = _memGetCache.get(key);
+  if (!hit) return null;
+  return { data: hit.data as T, fresh: Date.now() - hit.ts < ttlMs };
+}
+export function setApiCache<T>(key: string, data: T): void {
+  _memGetCache.set(key, { ts: Date.now(), data });
+}
+export function invalidateApiCache(prefix?: string) {
+  if (!prefix) {
+    _memGetCache.clear();
+    return;
+  }
+  for (const k of [..._memGetCache.keys()]) {
+    if (k.startsWith(prefix)) _memGetCache.delete(k);
+  }
+}
+export function invalidateProjectCache(projectId?: number) {
+  invalidateApiCache('projects:list');
+  if (projectId === undefined) {
+    invalidateApiCache('proj:');
+    invalidateApiCache('aihist:');
+    invalidateApiCache('ch:');
+    return;
+  }
+  invalidateApiCache(`proj:${projectId}:`);
+  invalidateApiCache(`aihist:${projectId}:`);
+  invalidateApiCache(`ch:${projectId}:`);
+}
+
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     headers: { 'Content-Type': 'application/json', ...(options?.headers || {}) },
@@ -92,8 +143,17 @@ export async function streamSSE(
   body: unknown,
   onToken: (token: string) => void,
   onDone?: (fullText: string) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onProgress?: (snap: LiveSpeedSnapshot) => void
 ): Promise<string> {
+  const tracker = new LiveSpeedTracker();
+  const ticker = onProgress
+    ? window.setInterval(() => {
+        onProgress(tracker.snapshot());
+      }, 250)
+    : null;
+  if (onProgress) onProgress(tracker.snapshot('waiting'));
+
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -101,12 +161,16 @@ export async function streamSSE(
     signal,
   });
   if (!res.ok) {
+    if (ticker !== null) window.clearInterval(ticker);
     const err = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(err.detail || res.statusText);
   }
 
   const reader = res.body?.getReader();
-  if (!reader) throw new Error('浏览器不支持流式响应');
+  if (!reader) {
+    if (ticker !== null) window.clearInterval(ticker);
+    throw new Error('浏览器不支持流式响应');
+  }
 
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
@@ -128,8 +192,10 @@ export async function streamSSE(
         if (payload.type === 'token') {
           full += payload.content;
           onToken(payload.content);
+          onProgress?.(tracker.onToken(payload.content || ''));
         } else if (payload.type === 'done') {
           full = payload.content ?? full;
+          onProgress?.(tracker.finish(full.replace(/\s+/g, '').length));
           onDone?.(full);
         } else if (payload.type === 'error') {
           throw new Error(payload.detail || '生成失败');
@@ -143,8 +209,10 @@ export async function streamSSE(
         if (payload.type === "token") {
           full += payload.content;
           onToken(payload.content);
+          onProgress?.(tracker.onToken(payload.content || ''));
         } else if (payload.type === "done") {
           full = payload.content ?? full;
+          onProgress?.(tracker.finish(full.replace(/\s+/g, '').length));
           onDone?.(full);
         } else if (payload.type === "error") {
           throw new Error(payload.detail || "生成失败");
@@ -154,6 +222,7 @@ export async function streamSSE(
     completed = true;
     return full;
   } finally {
+    if (ticker !== null) window.clearInterval(ticker);
     if (!completed) {
       await reader.cancel().catch(() => {});
     }
@@ -177,6 +246,12 @@ export const api = {
       model?: string;
       results?: Record<string, { ok: boolean; model: string; reply: string }>;
     }>('/api/settings/test', { method: 'POST', body: JSON.stringify({ tier }) }),
+  getLocalModels: (baseUrl = 'http://127.0.0.1:11434/v1') =>
+    request<{
+      ok: boolean;
+      base_url: string;
+      models: { name: string; size_gb: number; parameter_size: string; quantization: string }[];
+    }>(`/api/settings/local-models?base_url=${encodeURIComponent(baseUrl)}`),
   getLlmMetrics: (limitOrParams: number | LlmMetricsQueryParams = 100) => {
     const params: LlmMetricsQueryParams =
       typeof limitOrParams === 'number' ? { limit: limitOrParams } : limitOrParams;
@@ -271,55 +346,105 @@ export const api = {
   },
 
   // Projects
-  listProjects: () => request<NovelProject[]>('/api/projects'),
-  createProject: (data: {
+  listProjects: (force = false) => {
+    if (force) invalidateApiCache('projects:list');
+    return _cachedGet<NovelProject[]>('projects:list', 60_000, () => request<NovelProject[]>('/api/projects'));
+  },
+  createProject: async (data: {
     title: string;
     genre: string;
     logline: string;
     outline_style?: string;
     platform_style?: string;
     target_words?: number;
-  }) =>
-    request<NovelProject>('/api/projects', {
+  }) => {
+    const res = await request<NovelProject>('/api/projects', {
       method: 'POST',
       body: JSON.stringify({ outline_style: '极简升级型', ...data }),
-    }),
-  gachaProposals: (data: { tags: string[]; idea: string; genre?: string; count?: number }) =>
-    request<{ history_id?: number; proposals: GachaProposal[] }>('/api/projects/gacha-proposals', {
+    });
+    invalidateProjectCache();
+    return res;
+  },
+  gachaProposals: async (data: { tags: string[]; idea: string; genre?: string; count?: number }) => {
+    const res = await request<{ history_id?: number; proposals: GachaProposal[] }>('/api/projects/gacha-proposals', {
       method: 'POST',
       body: JSON.stringify(data),
-    }),
-  listGachaHistory: () => request<GachaHistoryRecord[]>('/api/projects/gacha-history'),
-  deleteGachaHistory: (historyId: number) =>
-    request<{ ok: boolean }>(`/api/projects/gacha-history/${historyId}`, { method: 'DELETE' }),
-  refineGachaProposals: (data: {
+    });
+    invalidateApiCache('gacha:history');
+    return res;
+  },
+  listGachaHistory: (force = false, limit = 20, offset = 0) => {
+    const key = offset === 0 && limit === 20 ? 'gacha:history' : `gacha:history:${limit}:${offset}`;
+    if (force) invalidateApiCache(key);
+    return _cachedGet<GachaHistoryRecord[]>(key, 30_000, () =>
+      request<GachaHistoryRecord[]>(`/api/projects/gacha-history?limit=${limit}&offset=${offset}`)
+    );
+  },
+  deleteGachaHistory: async (historyId: number) => {
+    const res = await request<{ ok: boolean }>(`/api/projects/gacha-history/${historyId}`, { method: 'DELETE' });
+    invalidateApiCache('gacha:history');
+    return res;
+  },
+  refineGachaProposals: async (data: {
     proposals: GachaProposal[];
     selected_indices: number[];
     instruction: string;
     genre?: string;
     tags?: string[];
     idea?: string;
-  }) =>
-    request<{ history_id: number; proposals: GachaProposal[] }>('/api/projects/gacha-refine', {
+  }) => {
+    const res = await request<{ history_id: number; proposals: GachaProposal[] }>('/api/projects/gacha-refine', {
       method: 'POST',
       body: JSON.stringify(data),
-    }),
-  refineProjectAsset: (projectId: number, data: { field: string; current_content: string; instruction: string; enable_web_search?: boolean }) =>
-    request<{ ok: boolean; field: string; content: string; updated_at: string }>(
+    });
+    invalidateApiCache('gacha:history');
+    return res;
+  },
+  refineProjectAsset: async (projectId: number, data: { field: string; current_content: string; instruction: string; enable_web_search?: boolean }) => {
+    const res = await request<{ ok: boolean; field: string; content: string; updated_at: string }>(
       `/api/projects/${projectId}/refine-asset`,
       {
         method: 'POST',
         body: JSON.stringify(data),
       }
-    ),
-  getProject: (id: number) => request<NovelProject>(`/api/projects/${id}`),
-  updateProject: (id: number, data: Partial<NovelProject> & { skip_post_check?: boolean }) =>
-    request<NovelProject>(`/api/projects/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
-  deleteProject: (id: number) => request<{ ok: boolean }>(`/api/projects/${id}`, { method: 'DELETE' }),
+    );
+    invalidateProjectCache(projectId);
+    return res;
+  },
+  getProject: (id: number, opts?: { includeChapters?: boolean; force?: boolean }) => {
+    if (opts?.includeChapters === false) {
+      if (opts?.force) invalidateApiCache(`proj:${id}:meta`);
+      return _cachedGet<NovelProject>(`proj:${id}:meta`, 60_000, () => request<NovelProject>(`/api/projects/${id}?include_chapters=false`));
+    }
+    return request<NovelProject>(`/api/projects/${id}`);
+  },
+  getProjectChaptersMeta: (id: number, opts?: { limit?: number; offset?: number; force?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (opts?.limit && opts.limit > 0) qs.set('limit', String(opts.limit));
+    if (opts?.offset && opts.offset > 0) qs.set('offset', String(opts.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    if (!suffix) {
+      if (opts?.force) invalidateApiCache(`proj:${id}:chapters:meta`);
+      return _cachedGet<Chapter[]>(`proj:${id}:chapters:meta`, 60_000, () => request<Chapter[]>(`/api/projects/${id}/chapters/meta`));
+    }
+    return request<Chapter[]>(`/api/projects/${id}/chapters/meta${suffix}`);
+  },
+  getChapterDetail: (projectId: number, chapterId: number) =>
+    _cachedGet<Chapter>(`ch:${projectId}:${chapterId}`, 60_000, () => request<Chapter>(`/api/projects/${projectId}/chapters/${chapterId}`)),
+  updateProject: async (id: number, data: Partial<NovelProject> & { skip_post_check?: boolean }) => {
+    const res = await request<NovelProject>(`/api/projects/${id}`, { method: 'PUT', body: JSON.stringify(data) });
+    invalidateProjectCache(id);
+    return res;
+  },
+  deleteProject: async (id: number) => {
+    const res = await request<{ ok: boolean }>(`/api/projects/${id}`, { method: 'DELETE' });
+    invalidateProjectCache(id);
+    return res;
+  },
   exportProject: (id: number) => request<{ ok: boolean; path: string }>(`/api/projects/${id}/export`, { method: 'POST' }),
 
   // Chapters
-  createChapter: (
+  createChapter: async (
     projectId: number,
     data: {
       chapter_num: number;
@@ -329,30 +454,48 @@ export const api = {
       story_day?: string;
       story_location?: string;
     }
-  ) =>
-    request<Chapter>(`/api/projects/${projectId}/chapters`, { method: 'POST', body: JSON.stringify(data) }),
-  updateChapter: (projectId: number, chapterId: number, data: Partial<Chapter> & { skip_post_check?: boolean }) =>
-    request<Chapter>(`/api/projects/${projectId}/chapters/${chapterId}`, {
+  ) => {
+    const res = await request<Chapter>(`/api/projects/${projectId}/chapters`, { method: 'POST', body: JSON.stringify(data) });
+    invalidateProjectCache(projectId);
+    return res;
+  },
+  updateChapter: async (projectId: number, chapterId: number, data: Partial<Chapter> & { skip_post_check?: boolean }) => {
+    const res = await request<Chapter>(`/api/projects/${projectId}/chapters/${chapterId}`, {
       method: 'PUT',
       body: JSON.stringify(data),
-    }),
-  summarizeChapter: (projectId: number, chapterId: number) =>
-    request<Chapter>(`/api/projects/${projectId}/chapters/${chapterId}/summarize`, { method: 'POST' }),
-  deleteChapter: (projectId: number, chapterId: number) =>
-    request<{ ok: boolean }>(`/api/projects/${projectId}/chapters/${chapterId}`, { method: 'DELETE' }),
-  batchChapterOutlines: (
+    });
+    invalidateProjectCache(projectId);
+    return res;
+  },
+  summarizeChapter: async (projectId: number, chapterId: number) => {
+    const res = await request<Chapter>(`/api/projects/${projectId}/chapters/${chapterId}/summarize`, { method: 'POST' });
+    invalidateProjectCache(projectId);
+    return res;
+  },
+  deleteChapter: async (projectId: number, chapterId: number) => {
+    const res = await request<{ ok: boolean }>(`/api/projects/${projectId}/chapters/${chapterId}`, { method: 'DELETE' });
+    invalidateProjectCache(projectId);
+    return res;
+  },
+  batchChapterOutlines: async (
     projectId: number,
     data: { start_chapter: number; count?: number; extra_instruction?: string; auto_create_chapters?: boolean; overwrite_existing?: boolean }
-  ) =>
-    request<BatchChapterOutlineResult>(`/api/projects/${projectId}/chapters/batch-outlines`, {
+  ) => {
+    const res = await request<BatchChapterOutlineResult>(`/api/projects/${projectId}/chapters/batch-outlines`, {
       method: 'POST',
       body: JSON.stringify(data),
-    }),
-  clearUnlockedOutlines: (projectId: number, data?: { chapter_numbers?: number[]; chapter_ids?: number[]; delete_empty_chapters?: boolean }) =>
-    request<ClearUnlockedOutlinesResult>(`/api/projects/${projectId}/chapters/clear-unlocked-outlines`, {
+    });
+    invalidateProjectCache(projectId);
+    return res;
+  },
+  clearUnlockedOutlines: async (projectId: number, data?: { chapter_numbers?: number[]; chapter_ids?: number[]; delete_empty_chapters?: boolean }) => {
+    const res = await request<ClearUnlockedOutlinesResult>(`/api/projects/${projectId}/chapters/clear-unlocked-outlines`, {
       method: 'POST',
       body: JSON.stringify(data || {}),
-    }),
+    });
+    invalidateProjectCache(projectId);
+    return res;
+  },
 
   // RAG
   listTags: () => request<{ tags: string[] }>('/api/rag/tags'),
@@ -439,28 +582,51 @@ export const api = {
 
   // Lorebook Entities & Pacing Radar
   listEntities: (projectId: number, category = '') =>
-    request<LorebookEntity[]>(`/api/projects/${projectId}/entities${category ? `?category=${encodeURIComponent(category)}` : ''}`),
-  createEntity: (projectId: number, data: Partial<LorebookEntity>) =>
-    request<LorebookEntity>(`/api/projects/${projectId}/entities`, { method: 'POST', body: JSON.stringify(data) }),
-  updateEntity: (projectId: number, entityId: number, data: Partial<LorebookEntity>) =>
-    request<LorebookEntity>(`/api/projects/${projectId}/entities/${entityId}`, {
+    _cachedGet<LorebookEntity[]>(
+      `proj:${projectId}:entities:${category || 'all'}`,
+      60_000,
+      () => request<LorebookEntity[]>(`/api/projects/${projectId}/entities${category ? `?category=${encodeURIComponent(category)}` : ''}`)
+    ),
+  createEntity: async (projectId: number, data: Partial<LorebookEntity>) => {
+    const res = await request<LorebookEntity>(`/api/projects/${projectId}/entities`, { method: 'POST', body: JSON.stringify(data) });
+    invalidateProjectCache(projectId);
+    return res;
+  },
+  updateEntity: async (projectId: number, entityId: number, data: Partial<LorebookEntity>) => {
+    const res = await request<LorebookEntity>(`/api/projects/${projectId}/entities/${entityId}`, {
       method: 'PUT',
       body: JSON.stringify(data),
-    }),
-  deleteEntity: (projectId: number, entityId: number) =>
-    request<{ ok: boolean }>(`/api/projects/${projectId}/entities/${entityId}`, { method: 'DELETE' }),
-  refineEntity: (projectId: number, entityId: number, instruction: string, enableWebSearch?: boolean) =>
-    request<LorebookEntity>(`/api/projects/${projectId}/entities/${entityId}/refine`, {
+    });
+    invalidateProjectCache(projectId);
+    return res;
+  },
+  deleteEntity: async (projectId: number, entityId: number) => {
+    const res = await request<{ ok: boolean }>(`/api/projects/${projectId}/entities/${entityId}`, { method: 'DELETE' });
+    invalidateProjectCache(projectId);
+    return res;
+  },
+  refineEntity: async (projectId: number, entityId: number, instruction: string, enableWebSearch?: boolean) => {
+    const res = await request<LorebookEntity>(`/api/projects/${projectId}/entities/${entityId}/refine`, {
       method: 'POST',
       body: JSON.stringify(enableWebSearch ? { instruction, enable_web_search: true } : { instruction }),
-    }),
-  extractEntitiesFromAssets: (projectId: number) =>
-    request<{ inserted: number; relations_inserted?: number }>(`/api/projects/${projectId}/entities/extract-from-assets`, { method: 'POST' }),
-  getPacingRadar: (projectId: number) => request<PacingRadar>(`/api/projects/${projectId}/pacing-radar`),
+    });
+    invalidateProjectCache(projectId);
+    return res;
+  },
+  extractEntitiesFromAssets: async (projectId: number) => {
+    const res = await request<{ inserted: number; relations_inserted?: number }>(`/api/projects/${projectId}/entities/extract-from-assets`, { method: 'POST' });
+    invalidateProjectCache(projectId);
+    return res;
+  },
+  getPacingRadar: (projectId: number) =>
+    _cachedGet<PacingRadar>(`proj:${projectId}:radar`, 60_000, () => request<PacingRadar>(`/api/projects/${projectId}/pacing-radar`)),
 
   // Close-loop & Versions
-  closeLoopChapter: (projectId: number, chapterId: number) =>
-    request<CloseLoopReport>(`/api/projects/${projectId}/chapters/${chapterId}/close-loop`, { method: 'POST' }),
+  closeLoopChapter: async (projectId: number, chapterId: number) => {
+    const res = await request<CloseLoopReport>(`/api/projects/${projectId}/chapters/${chapterId}/close-loop`, { method: 'POST' });
+    invalidateProjectCache(projectId);
+    return res;
+  },
   repairChapterAudit: (
     projectId: number,
     chapterId: number,
@@ -500,19 +666,29 @@ export const api = {
 
 export const graphApi = {
   getGraph: (projectId: number, chapterNum = 9999) =>
-    request<{ nodes: LorebookEntity[]; edges: EntityRelation[] }>(
-      `/api/projects/${projectId}/graph?chapter_num=${chapterNum}`
+    _cachedGet<{ nodes: LorebookEntity[]; edges: EntityRelation[] }>(
+      `proj:${projectId}:graph:${chapterNum}`,
+      60_000,
+      () => request<{ nodes: LorebookEntity[]; edges: EntityRelation[] }>(
+        `/api/projects/${projectId}/graph?chapter_num=${chapterNum}`
+      )
     ),
-  createRelation: (
+  createRelation: async (
     projectId: number,
     data: { source_id: number; target_id: number; relation_type: string; description: string; effective_chapter: number }
-  ) =>
-    request<EntityRelation>(`/api/projects/${projectId}/relations`, {
+  ) => {
+    const res = await request<EntityRelation>(`/api/projects/${projectId}/relations`, {
       method: 'POST',
       body: JSON.stringify(data),
-    }),
-  deleteRelation: (projectId: number, relationId: number) =>
-    request<{ ok: boolean }>(`/api/projects/${projectId}/relations/${relationId}`, { method: 'DELETE' }),
+    });
+    invalidateProjectCache(projectId);
+    return res;
+  },
+  deleteRelation: async (projectId: number, relationId: number) => {
+    const res = await request<{ ok: boolean }>(`/api/projects/${projectId}/relations/${relationId}`, { method: 'DELETE' });
+    invalidateProjectCache(projectId);
+    return res;
+  },
 };
 
 export const sceneApi = {
@@ -571,16 +747,30 @@ export const sceneApi = {
 };
 
 export const proApi = {
-  listLedger: (projectId: number) => request<LedgerItem[]>(`/api/projects/${projectId}/ledger`),
-  createLedgerItem: (projectId: number, data: Partial<LedgerItem>) =>
-    request<LedgerItem>(`/api/projects/${projectId}/ledger`, { method: 'POST', body: JSON.stringify(data) }),
-  updateLedgerItem: (projectId: number, itemId: number, data: Partial<LedgerItem>) =>
-    request<LedgerItem>(`/api/projects/${projectId}/ledger/${itemId}`, { method: 'PUT', body: JSON.stringify(data) }),
-  deleteLedgerItem: (projectId: number, itemId: number) =>
-    request<{ ok: boolean }>(`/api/projects/${projectId}/ledger/${itemId}`, { method: 'DELETE' }),
-  assembleScenes: (projectId: number, chapterId: number) =>
-    request<Chapter>(`/api/projects/${projectId}/chapters/${chapterId}/scenes/assemble`, { method: 'POST' }),
-  getAnalytics: (projectId: number) => request<StoryAnalytics>(`/api/projects/${projectId}/analytics`),
+  listLedger: (projectId: number) =>
+    _cachedGet<LedgerItem[]>(`proj:${projectId}:ledger`, 60_000, () => request<LedgerItem[]>(`/api/projects/${projectId}/ledger`)),
+  createLedgerItem: async (projectId: number, data: Partial<LedgerItem>) => {
+    const res = await request<LedgerItem>(`/api/projects/${projectId}/ledger`, { method: 'POST', body: JSON.stringify(data) });
+    invalidateProjectCache(projectId);
+    return res;
+  },
+  updateLedgerItem: async (projectId: number, itemId: number, data: Partial<LedgerItem>) => {
+    const res = await request<LedgerItem>(`/api/projects/${projectId}/ledger/${itemId}`, { method: 'PUT', body: JSON.stringify(data) });
+    invalidateProjectCache(projectId);
+    return res;
+  },
+  deleteLedgerItem: async (projectId: number, itemId: number) => {
+    const res = await request<{ ok: boolean }>(`/api/projects/${projectId}/ledger/${itemId}`, { method: 'DELETE' });
+    invalidateProjectCache(projectId);
+    return res;
+  },
+  assembleScenes: async (projectId: number, chapterId: number) => {
+    const res = await request<Chapter>(`/api/projects/${projectId}/chapters/${chapterId}/scenes/assemble`, { method: 'POST' });
+    invalidateProjectCache(projectId);
+    return res;
+  },
+  getAnalytics: (projectId: number) =>
+    _cachedGet<StoryAnalytics>(`proj:${projectId}:analytics`, 60_000, () => request<StoryAnalytics>(`/api/projects/${projectId}/analytics`)),
   generatePackaging: (projectId: number) =>
     request<{ packaging: string }>(`/api/projects/${projectId}/generate-packaging`, { method: 'POST' }),
   checkCompliance: (text: string, enabled: boolean, projectId?: number | null) =>
@@ -598,11 +788,14 @@ export const trendsApi = {
       method: 'POST',
       body: JSON.stringify({ platform }),
     }),
-  listBookReports: (params?: { platform?: string; status?: string; q?: string }) => {
+  listBookReports: (params?: { platform?: string; status?: string; q?: string; summary?: boolean; limit?: number; offset?: number }) => {
     const qs = new URLSearchParams();
-    if (params?.platform) qs.set('platform', params.platform);
-    if (params?.status) qs.set('status', params.status);
-    if (params?.q) qs.set('q', params.q);
+    if (params?.platform && params.platform !== 'all') qs.set('platform', params.platform);
+    if (params?.status && params.status !== 'all') qs.set('status', params.status);
+    if (params?.q?.trim()) qs.set('q', params.q.trim());
+    if (params?.summary) qs.set('summary', 'true');
+    if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+    if (params?.offset !== undefined) qs.set('offset', String(params.offset));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return request<BookDeconstructReportRecord[]>(`/api/trends/reports${suffix}`);
   },
@@ -615,13 +808,18 @@ export const trendsApi = {
       method: 'POST',
       body: JSON.stringify({ ids }),
     }),
-  listWindReports: (params?: { platform?: string; q?: string }) => {
+  listWindReports: (params?: { platform?: string; q?: string; summary?: boolean; limit?: number; offset?: number }) => {
     const qs = new URLSearchParams();
     if (params?.platform) qs.set('platform', params.platform);
     if (params?.q) qs.set('q', params.q);
+    if (params?.summary) qs.set('summary', 'true');
+    if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+    if (params?.offset !== undefined) qs.set('offset', String(params.offset));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return request<TrendWindReportRecord[]>(`/api/trends/wind-reports${suffix}`);
   },
+  getWindReport: (reportId: number) =>
+    request<TrendWindReportRecord>(`/api/trends/wind-reports/${reportId}`),
   renameWindReport: (reportId: number, title: string) =>
     request<TrendWindReportRecord>(`/api/trends/wind-reports/${reportId}`, {
       method: 'PUT',
@@ -647,7 +845,15 @@ export const trendsApi = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
-  listRanks: () => request<RankList[]>('/api/trends/lists'),
+  listRanks: (summary?: boolean, opts?: { limit?: number; offset?: number }) => {
+    const qs = new URLSearchParams();
+    if (summary) qs.set('summary', 'true');
+    if (opts?.limit !== undefined) qs.set('limit', String(opts.limit));
+    if (opts?.offset !== undefined) qs.set('offset', String(opts.offset));
+    const s = qs.toString();
+    return request<RankList[]>(`/api/trends/lists${s ? '?' + s : ''}`);
+  },
+  getRankList: (listId: number) => _cachedGet<RankList>(`rank:${listId}`, 120_000, () => request<RankList>(`/api/trends/lists/${listId}`)),
   getItemDetail: (itemId: number) => request<RankBookDetail>(`/api/trends/items/${itemId}/detail`),
   getItemReviews: (itemId: number, forceRefresh = false, offset = 0, sort: 'hot' | 'latest' = 'hot') =>
     request<import('./types').BookReviewsResponse>(
@@ -1151,10 +1357,12 @@ export const trendsApi = {
 };
 
 export const tasksApi = {
-  list: (status = 'all', limit = 40) =>
+  list: (status = 'all', limit = 40, includeResult = false) =>
     request<import('./types').BackgroundTask[]>(
-      `/api/tasks?status=${encodeURIComponent(status)}&limit=${limit}`
+      `/api/tasks?status=${encodeURIComponent(status)}&limit=${limit}${includeResult ? '&include_result=true' : ''}`
     ),
+  get: (taskId: string) =>
+    request<import('./types').BackgroundTask>(`/api/tasks/${encodeURIComponent(taskId)}`),
   cancel: (taskId: string) =>
     request<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST' }),
   retry: (taskId: string) =>
@@ -1184,19 +1392,33 @@ export const v4Api = {
 
   // Author Style Clone Exemplars
   listAuthorExemplars: (projectId: number) =>
-    request<import('./types').AuthorExemplar[]>(`/api/projects/${projectId}/author-exemplars`),
-  createAuthorExemplar: (projectId: number, data: { scene_type: string; label: string; excerpt: string }) =>
-    request<import('./types').AuthorExemplar>(`/api/projects/${projectId}/author-exemplars`, {
+    _cachedGet<import('./types').AuthorExemplar[]>(
+      `proj:${projectId}:exemplars`,
+      60_000,
+      () => request<import('./types').AuthorExemplar[]>(`/api/projects/${projectId}/author-exemplars`)
+    ),
+  createAuthorExemplar: async (projectId: number, data: { scene_type: string; label: string; excerpt: string }) => {
+    const res = await request<import('./types').AuthorExemplar>(`/api/projects/${projectId}/author-exemplars`, {
       method: 'POST',
       body: JSON.stringify(data),
-    }),
-  deleteAuthorExemplar: (projectId: number, exemplarId: number) =>
-    request<{ ok: boolean }>(`/api/projects/${projectId}/author-exemplars/${exemplarId}`, { method: 'DELETE' }),
+    });
+    invalidateApiCache(`proj:${projectId}:exemplars`);
+    return res;
+  },
+  deleteAuthorExemplar: async (projectId: number, exemplarId: number) => {
+    const res = await request<{ ok: boolean }>(`/api/projects/${projectId}/author-exemplars/${exemplarId}`, { method: 'DELETE' });
+    invalidateApiCache(`proj:${projectId}:exemplars`);
+    return res;
+  },
 
   // Structured Character Voices
   listCharacterVoices: (projectId: number) =>
-    request<import('./types').CharacterVoice[]>(`/api/projects/${projectId}/character-voices`),
-  upsertCharacterVoice: (
+    _cachedGet<import('./types').CharacterVoice[]>(
+      `proj:${projectId}:voices`,
+      60_000,
+      () => request<import('./types').CharacterVoice[]>(`/api/projects/${projectId}/character-voices`)
+    ),
+  upsertCharacterVoice: async (
     projectId: number,
     data: {
       name: string;
@@ -1206,17 +1428,27 @@ export const v4Api = {
       address_map: Record<string, string>;
       sample_lines: string[];
     }
-  ) =>
-    request<import('./types').CharacterVoice>(`/api/projects/${projectId}/character-voices`, {
+  ) => {
+    const res = await request<import('./types').CharacterVoice>(`/api/projects/${projectId}/character-voices`, {
       method: 'POST',
       body: JSON.stringify(data),
-    }),
-  deleteCharacterVoice: (projectId: number, voiceId: number) =>
-    request<{ ok: boolean }>(`/api/projects/${projectId}/character-voices/${voiceId}`, { method: 'DELETE' }),
+    });
+    invalidateApiCache(`proj:${projectId}:voices`);
+    return res;
+  },
+  deleteCharacterVoice: async (projectId: number, voiceId: number) => {
+    const res = await request<{ ok: boolean }>(`/api/projects/${projectId}/character-voices/${voiceId}`, { method: 'DELETE' });
+    invalidateApiCache(`proj:${projectId}:voices`);
+    return res;
+  },
 
   // Deterministic Ledger Transactions
   listLedgerTransactions: (projectId: number, limit = 80) =>
-    request<import('./types').LedgerTransaction[]>(`/api/projects/${projectId}/ledger/transactions?limit=${limit}`),
+    _cachedGet<import('./types').LedgerTransaction[]>(
+      `proj:${projectId}:ledger:tx:${limit}`,
+      60_000,
+      () => request<import('./types').LedgerTransaction[]>(`/api/projects/${projectId}/ledger/transactions?limit=${limit}`)
+    ),
   createLedgerTransaction: (
     projectId: number,
     data: {
@@ -1233,13 +1465,24 @@ export const v4Api = {
     request<import('./types').LedgerTransaction>(`/api/projects/${projectId}/ledger/transactions`, {
       method: 'POST',
       body: JSON.stringify(data),
+    }).then((res) => {
+      invalidateProjectCache(projectId);
+      return res;
     }),
 
   // Foreshadow Lifecycle & Pacing Waveform
   getForeshadowDashboard: (projectId: number) =>
-    request<import('./types').ForeshadowDashboard>(`/api/projects/${projectId}/foreshadow-dashboard`),
+    _cachedGet<import('./types').ForeshadowDashboard>(
+      `proj:${projectId}:foreshadow`,
+      60_000,
+      () => request<import('./types').ForeshadowDashboard>(`/api/projects/${projectId}/foreshadow-dashboard`)
+    ),
   getPacingWave: (projectId: number) =>
-    request<import('./types').PacingWaveReport>(`/api/projects/${projectId}/pacing-wave`),
+    _cachedGet<import('./types').PacingWaveReport>(
+      `proj:${projectId}:pacing_wave`,
+      60_000,
+      () => request<import('./types').PacingWaveReport>(`/api/projects/${projectId}/pacing-wave`)
+    ),
 
   // Writer Copilot Ghost Text, Best-of-N Beat Variants, Dialogue Theater & Platform Format
   ghostComplete: (data: {
@@ -1303,11 +1546,17 @@ export const aiHistoryApi = {
     if (params.project_id !== undefined) qs.set('project_id', String(params.project_id));
     if (params.chapter_id !== undefined) qs.set('chapter_id', String(params.chapter_id));
     if (params.limit !== undefined) qs.set('limit', String(params.limit));
-    return request<{ items: import('./types').AiGenerationHistoryItem[] }>(
-      `/api/projects/ai-history?${qs.toString()}`
-    );
+    const loader = () =>
+      request<{ items: import('./types').AiGenerationHistoryItem[] }>(
+        `/api/projects/ai-history?${qs.toString()}`
+      );
+    if (params.project_id !== undefined && params.chapter_id === undefined) {
+      const key = `aihist:${params.project_id}:${params.kind || 'all'}:${params.limit ?? 'def'}`;
+      return _cachedGet<{ items: import('./types').AiGenerationHistoryItem[] }>(key, 30_000, loader);
+    }
+    return loader();
   },
-  save: (data: {
+  save: async (data: {
     kind: string;
     content: unknown;
     title?: string;
@@ -1315,13 +1564,20 @@ export const aiHistoryApi = {
     chapter_id?: number | null;
     meta?: Record<string, unknown>;
     record_uid?: string;
-  }) =>
-    request<{ ok: boolean; item: import('./types').AiGenerationHistoryItem }>('/api/projects/ai-history', {
+  }) => {
+    const res = await request<{ ok: boolean; item: import('./types').AiGenerationHistoryItem }>('/api/projects/ai-history', {
       method: 'POST',
       body: JSON.stringify(data),
-    }),
-  remove: (historyId: number) =>
-    request<{ ok: boolean }>(`/api/projects/ai-history/${historyId}`, { method: 'DELETE' }),
+    });
+    const pid = data.project_id ?? res?.item?.project_id;
+    invalidateApiCache(pid ? `aihist:${pid}:` : 'aihist:');
+    return res;
+  },
+  remove: async (historyId: number) => {
+    const res = await request<{ ok: boolean }>(`/api/projects/ai-history/${historyId}`, { method: 'DELETE' });
+    invalidateApiCache('aihist:');
+    return res;
+  },
   saveSnapshot: (
     projectId: number,
     data: {
@@ -1380,10 +1636,13 @@ export const characterGraphApi = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
-  deleteRelation: (projectId: number, relationId: number) =>
-    request<{ ok: boolean }>(`/api/projects/${projectId}/relations/${relationId}`, {
+  deleteRelation: async (projectId: number, relationId: number) => {
+    const res = await request<{ ok: boolean }>(`/api/projects/${projectId}/relations/${relationId}`, {
       method: 'DELETE',
-    }),
+    });
+    invalidateProjectCache(projectId);
+    return res;
+  },
   hideParsedEdge: (projectId: number, edgeKey: string) =>
     request<{ ok: boolean; hidden_count: number }>(
       `/api/projects/${projectId}/character-graph/edges/hide`,
@@ -1397,8 +1656,12 @@ export const characterGraphApi = {
 
 export const guardApi = {
   getStatus: (projectId: number) =>
-    request<import('./types').GuardStatus>(`/api/projects/${projectId}/guard/status`),
-  setLock: (
+    _cachedGet<import('./types').GuardStatus>(
+      `proj:${projectId}:guard`,
+      30_000,
+      () => request<import('./types').GuardStatus>(`/api/projects/${projectId}/guard/status`)
+    ),
+  setLock: async (
     projectId: number,
     data: {
       target_type: 'asset' | 'chapter' | 'entity';
@@ -1407,11 +1670,16 @@ export const guardApi = {
       locked: boolean;
       scope?: 'all' | 'outline' | 'content';
     }
-  ) =>
-    request<{ ok: boolean; locked_fields?: string[] }>(`/api/projects/${projectId}/guard/lock`, {
+  ) => {
+    const res = await request<{ ok: boolean; locked_fields?: string[] }>(`/api/projects/${projectId}/guard/lock`, {
       method: 'PUT',
       body: JSON.stringify(data),
-    }),
+    });
+    invalidateApiCache(`proj:${projectId}:guard`);
+    invalidateApiCache(`proj:${projectId}:meta`);
+    invalidateApiCache(`proj:${projectId}:chapters:meta`);
+    return res;
+  },
   previewImpact: (
     projectId: number,
     data: {

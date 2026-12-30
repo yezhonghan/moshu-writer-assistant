@@ -22,6 +22,7 @@ type ThemeMode = 'light' | 'dark';
 
 export default function App() {
   const [nav, setNav] = useState<NavTab>('writer');
+  const [hasVisitedProjects, setHasVisitedProjects] = useState(false);
   const [discoverSubTab, setDiscoverSubTab] = useState<'rag' | 'trends' | 'fusion'>('rag');
   const [settingsInitSection, setSettingsInitSection] = useState<'all' | 'models' | 'usage' | 'storage' | 'logs'>('all');
   const [unreadLogCount, setUnreadLogCount] = useState<number>(0);
@@ -44,6 +45,12 @@ export default function App() {
       localStorage.setItem('moshu:theme', theme);
     } catch {}
   }, [theme]);
+
+  useEffect(() => {
+    if (nav === 'projects') setHasVisitedProjects(true);
+  }, [nav]);
+
+
 
   const toggleTheme = () => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
 
@@ -264,6 +271,26 @@ export default function App() {
             onJumpToOutlines={handleJumpToOutlines}
           />
         )}
+        {(hasVisitedProjects || nav === 'projects') && (
+          <div className={nav === 'projects' ? 'h-full w-full' : 'hidden'}>
+            <Suspense
+              fallback={
+                <div className="h-full w-full flex items-center justify-center gap-2 text-xs text-slate-400">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>正在加载项目资产库...</span>
+                </div>
+              }
+            >
+              <ProjectAssetsView
+                activeProjectId={activeProjectId}
+                onSelectProject={setActiveProjectId}
+                onJumpToWriter={handleJumpToWriter}
+                outlineDeepLink={outlineDeepLink}
+                onConsumeOutlineDeepLink={() => setOutlineDeepLink(null)}
+              />
+            </Suspense>
+          </div>
+        )}
         <Suspense
           fallback={
             <div className="h-full w-full flex items-center justify-center gap-2 text-xs text-slate-400">
@@ -272,15 +299,6 @@ export default function App() {
             </div>
           }
         >
-          {nav === 'projects' && (
-            <ProjectAssetsView
-              activeProjectId={activeProjectId}
-              onSelectProject={setActiveProjectId}
-              onJumpToWriter={handleJumpToWriter}
-              outlineDeepLink={outlineDeepLink}
-              onConsumeOutlineDeepLink={() => setOutlineDeepLink(null)}
-            />
-          )}
           {nav === 'discover' && (
             <DiscoveryHubView
               initialSubTab={discoverSubTab}

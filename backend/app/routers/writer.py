@@ -25,6 +25,7 @@ from ..models import (
 from ..services.agent_pipeline import locate_excerpt_span, run_director_pipeline
 from ..services.graph_service import get_chapter_subgraph
 from ..services.moshu_service import (
+    detect_character_name_drift,
     STYLE_SCENE_META,
     build_beat_expand_messages,
     break_long_paragraphs,
@@ -34,6 +35,7 @@ from ..services.moshu_service import (
     build_micro_de_ai_patch_messages,
     build_scene_state_update_messages,
     build_writer_messages,
+    dedupe_beat_repetition,
     extract_overused_phrases_local,
     get_scene_sampling_params,
     infer_style_scene,
@@ -43,7 +45,15 @@ from ..services.moshu_service import (
     run_de_ai_check,
     slice_block_aligned_tail,
 )
-from ..services.llm_service import chat_completion, chat_completion_json, stream_chat_completion
+from ..services.prose_postprocess import (
+    balance_paragraphs_lossless,
+    build_surgical_repair_targets,
+    check_opening_hook,
+    dedupe_near_duplicate_paragraphs,
+    run_surgical_repair_loop,
+    validate_chapter_title,
+)
+from ..services.llm_service import chat_completion, is_local_tier_configured, chat_completion_json, stream_chat_completion
 from ..services.memory_service import (
     assemble_writer_memory,
     load_benchmark_exemplars,
@@ -333,6 +343,11 @@ def _normalize_director_beats(
                 tw = max(200, min(1200, int(b.get("target_words") or max(280, target_words // max(1, len(raw_beats))))))
             except Exception:
                 tw = 450
+            raw_aa = b.get("action_anchors")
+            if isinstance(raw_aa, list):
+                aa_str = "；".join(str(x).strip() for x in raw_aa if str(x).strip())
+            else:
+                aa_str = str(raw_aa or "").strip()
             normalized.append(
                 {
                     "beat_no": i,
@@ -348,7 +363,7 @@ def _normalize_director_beats(
                     "exit_handoff": str(b.get("exit_handoff") or "").strip(),
                     "do_not_touch": str(b.get("do_not_touch") or "").strip(),
                     "info_gap": str(b.get("info_gap") or "").strip(),
-                    "action_anchors": str(b.get("action_anchors") or "").strip(),
+                    "action_anchors": aa_str,
                     "dialogue_tone": str(b.get("dialogue_tone") or "").strip(),
                     "target_words": tw,
                 }
@@ -417,7 +432,19 @@ async def _run_beat_de_ai_gate(
     style_hint: str = "",
 ) -> Tuple[str, int, int, Dict[str, Any]]:
     """Zero-cost local structural & blacklist de-AI check + track/style-aware micro surgical patch."""
-    beat_text = break_long_paragraphs(beat_text)
+    fast_mob = platform_style in ("fanqie_fast", "feilu_cool", "urban_brainhole")
+    beat_text = break_long_paragraphs(
+        beat_text,
+        max_para_chars=96 if fast_mob else 145,
+        target_chunk_chars=48 if fast_mob else 72,
+    )
+    beat_text = balance_paragraphs_lossless(
+        beat_text,
+        max_chars=96 if fast_mob else 145,
+        target_min=36 if fast_mob else 45,
+        target_max=56 if fast_mob else 68,
+        merge_choppy_runs=fast_mob,
+    )
     report = run_de_ai_check(beat_text, platform_style=platform_style, ignore_terms=ignore_terms)
     score = int(report.get("score", 100))
     if not enabled:
@@ -463,8 +490,10 @@ async def _run_beat_de_ai_gate(
                 if not isinstance(p, dict):
                     continue
                 orig = str(p.get("original") or "").strip()
-                rev = str(p.get("revised") or "").strip()
-                if not orig or not rev or orig == rev:
+                raw_rev = str(p.get("revised") or "").strip()
+                from ..services.moshu_service import sanitize_patch_revision
+                ok_rev, rev = sanitize_patch_revision(raw_rev)
+                if not ok_rev or not orig or orig == rev:
                     continue
                 span = locate_excerpt_span(beat_text, orig)
                 if span is None:
@@ -478,7 +507,20 @@ async def _run_beat_de_ai_gate(
         if located_edits:
             working = beat_text
             for s0, e0, rev in sorted(located_edits, key=lambda x: x[0], reverse=True):
-                working = working[:s0] + rev + working[e0:]
+                orig_seg = working[s0:e0]
+                eff_rev = rev
+                if orig_seg and orig_seg[-1] in "。！？…”" and eff_rev and eff_rev[-1] not in "。！？…”】":
+                    eff_rev = eff_rev + ("。" if orig_seg[-1] == "”" and "“" not in eff_rev else orig_seg[-1])
+                working = working[:s0] + eff_rev + working[e0:]
+            working = re.sub(r"\n{3,}", "\n\n", working).strip()
+            working = dedupe_beat_repetition(working)
+            working = balance_paragraphs_lossless(
+                working,
+                max_chars=96 if fast_mob else 145,
+                target_min=36 if fast_mob else 45,
+                target_max=56 if fast_mob else 68,
+                merge_choppy_runs=fast_mob,
+            )
             new_report = run_de_ai_check(working, platform_style=platform_style, ignore_terms=ignore_terms)
             new_score = int(new_report.get("score", score))
             # Only accept patch if it improves or preserves quality (never degrade)
@@ -499,6 +541,7 @@ async def _update_scene_state_after_beat(
     if not beat_text or len(beat_text.strip()) < 60:
         return fallback
     try:
+        local_timeout = 24.0 if is_local_tier_configured("fast") else 8.0
         msgs = build_scene_state_update_messages(beat_text, prev_state, beat_index)
         res = await asyncio.wait_for(
             chat_completion_json(
@@ -508,7 +551,7 @@ async def _update_scene_state_after_beat(
                 scene="writer.scene_state_update",
                 scene_detail=f"第{beat_index}拍",
             ),
-            timeout=8.0,
+            timeout=local_timeout,
         )
         if isinstance(res, dict) and res:
             merged = dict(fallback)
@@ -644,7 +687,7 @@ async def expand_single_beat(payload: WriterExpandBeatRequest, request: Request)
         extract_overused_phrases_local(payload.written_so_far, min_count=3, ignore_terms=ctx.get("ignore_terms")) + list(ctx.get("prev_avoid_phrases") or [])
     ))[:8]
     bench_scene_dna = load_benchmark_scene_dna(ctx["benchmark_report_id"], scene_type=b_scene)
-    sampling = get_scene_sampling_params(b_scene)
+    sampling = get_scene_sampling_params(b_scene, is_local=is_local_tier_configured("writer"))
     beat_word_budget = _compute_beat_word_budget(payload.beat.get("target_words"))
     beat_for_prompt = {**payload.beat, "target_words": beat_word_budget}
     example_seed = int(payload.project_id or 0)
@@ -688,7 +731,9 @@ async def expand_single_beat(payload: WriterExpandBeatRequest, request: Request)
                 b_msgs,
                 temperature=sampling["temperature"],
                 frequency_penalty=sampling["frequency_penalty"],
+                top_p=sampling.get("top_p"),
                 presence_penalty=sampling["presence_penalty"],
+                repeat_penalty=sampling.get("repeat_penalty"),
                 max_tokens=max(500, int(beat_word_budget * 2.0)),
                 tier="writer",
                 scene="writer.expand_beat",
@@ -847,7 +892,7 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                 total_beats = len(beats)
                 # 章级范例轮换种子：同章各拍共用，保证 system prefix 逐字节一致以命中缓存；
                 # 不同章使用不同种子，避免同一组白金意象跨章复读。
-                example_seed = int(payload.project_id or 0)
+                example_seed = int(payload.project_id or 0) + int(ctx.get("current_ch_num") or 0) * 131
 
                 for idx, beat in enumerate(beats, start=1):
                     if await request.is_disconnected():
@@ -871,7 +916,7 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                         extract_overused_phrases_local(full_written_acc, min_count=3, ignore_terms=ctx.get("ignore_terms")) + list(ctx.get("prev_avoid_phrases") or [])
                     ))[:8]
                     bench_scene_dna = load_benchmark_scene_dna(benchmark_report_id, scene_type=b_scene)
-                    sampling = get_scene_sampling_params(b_scene)
+                    sampling = get_scene_sampling_params(b_scene, is_local=is_local_tier_configured("writer"))
                     written_chars_so_far = len(re.sub(r"\s+", "", "".join(beat_texts)))
                     beat_word_budget = _compute_beat_word_budget(
                         beat.get("target_words"),
@@ -920,7 +965,9 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                         b_msgs,
                         temperature=sampling["temperature"],
                         frequency_penalty=sampling["frequency_penalty"],
+                        top_p=sampling.get("top_p"),
                         presence_penalty=sampling["presence_penalty"],
+                        repeat_penalty=sampling.get("repeat_penalty"),
                         max_tokens=max(500, int(beat_word_budget * 2.0)),
                         tier="writer",
                         scene="writer.director_beat_expand",
@@ -932,11 +979,13 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                         yield f"data: {json.dumps({'type': 'token', 'content': token}, ensure_ascii=False)}\n\n"
 
                     raw_beat_text = "".join(beat_buf).strip()
-                    # Run micro de-AI gate and Scene State Tracker in parallel on non-final beats to cut inter-beat latency ~40%
+                    deduped_beat_text = dedupe_beat_repetition(raw_beat_text, full_written_acc)
+                    dedup_changed = deduped_beat_text != raw_beat_text
+                    # Run micro de-AI gate and Scene State Tracker (sequential on local single-GPU queues to avoid contention timeouts)
                     if idx < total_beats:
-                        (final_beat_text, de_ai_score, applied, gate_rep), live_scene_state = await asyncio.gather(
-                            _run_beat_de_ai_gate(
-                                raw_beat_text,
+                        if is_local_tier_configured("fast"):
+                            final_beat_text, de_ai_score, applied, gate_rep = await _run_beat_de_ai_gate(
+                                deduped_beat_text,
                                 enabled=payload.auto_de_ai_gate,
                                 voice_anchor=ctx["character_voices"],
                                 exit_handoff=str(beat.get("exit_handoff") or ""),
@@ -944,12 +993,25 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                                 ignore_terms=ctx.get("ignore_terms"),
                                 track_label=ctx.get("project_genre", ""),
                                 style_hint=global_style,
-                            ),
-                            _update_scene_state_after_beat(raw_beat_text, live_scene_state, idx),
-                        )
+                            )
+                            live_scene_state = await _update_scene_state_after_beat(final_beat_text, live_scene_state, idx)
+                        else:
+                            (final_beat_text, de_ai_score, applied, gate_rep), live_scene_state = await asyncio.gather(
+                                _run_beat_de_ai_gate(
+                                    deduped_beat_text,
+                                    enabled=payload.auto_de_ai_gate,
+                                    voice_anchor=ctx["character_voices"],
+                                    exit_handoff=str(beat.get("exit_handoff") or ""),
+                                    platform_style=payload.platform_style,
+                                    ignore_terms=ctx.get("ignore_terms"),
+                                    track_label=ctx.get("project_genre", ""),
+                                    style_hint=global_style,
+                                ),
+                                _update_scene_state_after_beat(deduped_beat_text, live_scene_state, idx),
+                            )
                     else:
                         final_beat_text, de_ai_score, applied, gate_rep = await _run_beat_de_ai_gate(
-                            raw_beat_text,
+                            deduped_beat_text,
                             enabled=payload.auto_de_ai_gate,
                             voice_anchor=ctx["character_voices"],
                             exit_handoff=str(beat.get("exit_handoff") or ""),
@@ -959,9 +1021,9 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                             style_hint=global_style,
                         )
                     beat_texts.append(final_beat_text)
-                    if applied > 0:
+                    if applied > 0 or dedup_changed or final_beat_text != raw_beat_text:
                         refined_full = "\n\n".join(beat_texts)
-                        yield f"data: {json.dumps({'type': 'beat_refined', 'beat_index': idx, 'content': final_beat_text, 'full_content': refined_full, 'applied_patches': applied, 'de_ai_score': de_ai_score}, ensure_ascii=False)}\n\n"
+                        yield f"data: {json.dumps({'type': 'beat_refined', 'beat_index': idx, 'content': final_beat_text, 'full_content': refined_full, 'applied_patches': max(applied, 1 if dedup_changed else 0), 'de_ai_score': de_ai_score}, ensure_ascii=False)}\n\n"
 
                     if idx < total_beats and live_scene_state:
                         yield f"data: {json.dumps({'type': 'scene_state', 'beat_index': idx, 'state': live_scene_state}, ensure_ascii=False)}\n\n"
@@ -971,7 +1033,35 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                     past_beats_summary.append(_summarize_consumed_beat(beat, idx))
                     full_written_acc = (full_written_acc + "\n\n" + final_beat_text).strip()
 
-                final_full = "\n\n".join(beat_texts)
+                final_full = "\n\n".join(beat_texts).strip()
+                if final_full:
+                    final_full = re.sub(r"([\u4e00-\u9fff])$", r"\1。", final_full)
+                    _ch_fast_mob = payload.platform_style in ("fanqie_fast", "feilu_cool", "urban_brainhole")
+                    # Chapter-level safety net: catch cross-beat accumulated metaphors / repeated adverbs / end defects
+                    if payload.auto_de_ai_gate:
+                        merged_rep = run_de_ai_check(final_full, platform_style=payload.platform_style, ignore_terms=ctx.get("ignore_terms"))
+                        if int(merged_rep.get("score", 100)) < 90:
+                            patched_ch, ch_score, ch_applied, _ = await _run_beat_de_ai_gate(
+                                final_full,
+                                enabled=True,
+                                voice_anchor=ctx["character_voices"],
+                                exit_handoff="",
+                                platform_style=payload.platform_style,
+                                ignore_terms=ctx.get("ignore_terms"),
+                                track_label=ctx.get("project_genre", ""),
+                                style_hint=global_style,
+                            )
+                            if ch_applied > 0 and patched_ch and ch_score >= int(merged_rep.get("score", 0)):
+                                final_full = re.sub(r"([\u4e00-\u9fff])$", r"\1。", patched_ch.strip())
+                    final_full = dedupe_beat_repetition(final_full)
+                    final_full, _deduped_dir = dedupe_near_duplicate_paragraphs(final_full)
+                    final_full = balance_paragraphs_lossless(
+                        final_full,
+                        max_chars=96 if _ch_fast_mob else 145,
+                        target_min=36 if _ch_fast_mob else 45,
+                        target_max=56 if _ch_fast_mob else 68,
+                        merge_choppy_runs=_ch_fast_mob,
+                    )
                 actual_chars = len(re.sub(r"\s+", "", final_full))
                 if final_full.strip():
                     try:
@@ -1047,7 +1137,7 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
     # P0-2: max_tokens 是输出上限而非字数目标。中文约 1 字≈1.3~1.5 token，1.8 系数留余量但不放纵；
     # 去掉旧的 2400 下限兜底（曾让 300 字目标拿到 ≈1600 字预算，必然超写）。
     estimated_tokens = max(400, min(16000, int(payload.target_words * 1.8)))
-    gen_sampling = get_scene_sampling_params(detected_scene)
+    gen_sampling = get_scene_sampling_params(detected_scene, is_local=is_local_tier_configured("writer"))
 
     async def event_stream():
         from ..services.task_manager import cancel_task, complete_task, create_task, fail_task
@@ -1079,7 +1169,9 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                 messages,
                 temperature=gen_sampling["temperature"],
                 frequency_penalty=gen_sampling["frequency_penalty"],
+                top_p=gen_sampling.get("top_p"),
                 presence_penalty=gen_sampling["presence_penalty"],
+                repeat_penalty=gen_sampling.get("repeat_penalty"),
                 max_tokens=estimated_tokens,
                 scene=gen_scene,
                 scene_detail=f"{payload.mode} ({detected_scene})",
@@ -1102,6 +1194,10 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                 final_text = refined_text
             else:
                 final_text = raw_final
+            if payload.mode != "beat_sheet" and final_text.strip():
+                final_text, _deduped_norm = dedupe_near_duplicate_paragraphs(final_text)
+                if getattr(payload, "balance_paragraphs", True):
+                    final_text = balance_paragraphs_lossless(final_text)
             # P0-2: 回写实测字数，供前端进度条与用户核对，形成字数闭环。
             actual_chars = len(re.sub(r"\s+", "", final_text))
             done_payload: Dict[str, Any] = {
@@ -1233,9 +1329,61 @@ async def inline_action(payload: WriterVariantsRequest):
     return {"variants": [res.strip()], "action": payload.action}
 
 
+def _deterministic_punct_repair(target: Dict[str, Any], current_line: str) -> Optional[str]:
+    """Zero-token monotonic repair for unambiguous clustered punctuation."""
+    if target.get("kind") != "clustered_punct":
+        return None
+    fixed = re.sub(r"[，。；：、]{2,}", lambda m: m.group(0)[0], current_line)
+    fixed = re.sub(r"[，；：、]([！？])", r"\1", fixed)
+    fixed = re.sub(r"([！？])[，；：、]", r"\1", fixed)
+    fixed = re.sub(r"[！？]{3,}", lambda m: m.group(0)[:2], fixed)
+    return fixed if fixed != current_line else None
+
+
+def apply_deterministic_surgical_repair(
+    text: str,
+    platform_style: str = "qidian_classic",
+    ignore_terms: Optional[Any] = None,
+    world_bible: str = "",
+) -> Dict[str, Any]:
+    return run_surgical_repair_loop(
+        text,
+        repair_fn=_deterministic_punct_repair,
+        max_rounds=6,
+        platform_style=platform_style,
+        ignore_terms=ignore_terms,
+        world_bible=world_bible,
+    )
+
+
 @router.post("/de-ai-check")
 def check_de_ai(payload: DeAiCheckRequest):
-    return run_de_ai_check(payload.text)
+    wb = getattr(payload, "world_bible", None)
+    rep = run_de_ai_check(
+        payload.text,
+        world_bible=wb,
+    )
+    if isinstance(rep, dict):
+        rep["opening_hook"] = check_opening_hook(
+            payload.text,
+            ch_num=int(getattr(payload, "ch_num", 1) or 1),
+        )
+        rep["repair_targets"] = build_surgical_repair_targets(
+            rep,
+            text=payload.text,
+            world_bible=wb or "",
+        )
+        canon_names = getattr(payload, "canon_names", None)
+        if canon_names:
+            rep["name_drift_hits"] = detect_character_name_drift(payload.text, list(canon_names))
+        title = getattr(payload, "title", None)
+        if title is not None:
+            ok, reasons = validate_chapter_title(
+                title,
+                recent_titles=list(getattr(payload, "recent_titles", None) or ()),
+            )
+            rep["title_validation"] = {"ok": ok, "reasons": reasons}
+    return rep
 
 
 @router.post("/de-ai-rewrite")

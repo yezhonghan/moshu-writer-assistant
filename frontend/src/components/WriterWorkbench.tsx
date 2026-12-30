@@ -31,8 +31,10 @@ import {
   Type,
   Wand2,
   X,
+  Zap,
 } from 'lucide-react';
-import { aiHistoryApi, api, chapterToolsApi, proApi, sceneApi, streamSSE, v4Api } from '../api';
+import { aiHistoryApi, api, chapterToolsApi, invalidateProjectCache, proApi, sceneApi, streamSSE, v4Api } from '../api';
+import { formatLiveSpeedBadge, LiveSpeedTracker, type LiveSpeedSnapshot } from '../utils/streamSpeed';
 import { DialogueTheaterModal } from './DialogueTheaterModal';
 import { DirectorBeatPlannerPanel } from './DirectorBeatPlannerPanel';
 import { ChapterElementsPanel } from './ChapterElementsPanel';
@@ -151,7 +153,14 @@ export function WriterWorkbench({
   const [moreToolsOpen, setMoreToolsOpen] = useState(false);
   const [referenceFocus, setReferenceFocus] = useState<RefFocus>('rhythm_action');
   const [targetWords, setTargetWords] = useState<number>(2000);
-  const [lastGenerationStats, setLastGenerationStats] = useState<{ actual_chars: number; target_words: number } | null>(null);
+  const [lastGenerationStats, setLastGenerationStats] = useState<{
+    actual_chars: number;
+    target_words: number;
+    elapsed_sec?: number;
+    chars_per_sec?: number;
+    est_tok_per_sec?: number;
+  } | null>(null);
+  const [liveSpeed, setLiveSpeed] = useState<LiveSpeedSnapshot | null>(null);
   const [includeWorldBible, setIncludeWorldBible] = useState(true);
   const [includeCharacters, setIncludeCharacters] = useState(true);
   const [includeStyleFingerprint, setIncludeStyleFingerprint] = useState(true);
@@ -477,6 +486,7 @@ export function WriterWorkbench({
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
   };
+  const chapterDetailReqRef = useRef(0);
   const [savedSnapshot, setSavedSnapshot] = useState<{ title: string; outline: string; content: string }>({
     title: '',
     outline: '',
@@ -560,13 +570,16 @@ export function WriterWorkbench({
     }).catch(() => {
       if (!cancelled) setProjectEntities([]);
     });
-    api.getProject(activeProjectId).then((detail) => {
+    Promise.all([api.getProject(activeProjectId, { includeChapters: false }), api.getProjectChaptersMeta(activeProjectId)]).then(([p, chs]) => ({ ...p, chapters: chs })).then(async (detail) => {
       if (cancelled) return;
       setProject(detail);
       const chs = detail.chapters || [];
       setChapters(chs);
-      const targetCh = chs.find((c) => c.id === activeChapterId) || chs[0] || null;
-      if (targetCh) {
+      const targetMeta = chs.find((c) => c.id === activeChapterId) || chs[0] || null;
+      if (targetMeta) {
+        const targetCh = await api.getChapterDetail(activeProjectId, targetMeta.id).catch(() => targetMeta);
+        if (cancelled) return;
+        setChapters((prev) => prev.map((x) => (x.id === targetCh.id ? { ...x, ...targetCh } : x)));
         onSelectChapter(targetCh.id);
         setChapterTitle(targetCh.title || '');
         setChapterOutline(targetCh.outline || '');
@@ -609,24 +622,23 @@ export function WriterWorkbench({
     if (loadingProject || !activeChapterId || hydratedChapterIdRef.current === activeChapterId) return;
     const targetCh = chapters.find((c) => c.id === activeChapterId);
     if (!targetCh) return;
-    setChapterTitle(targetCh.title || '');
-    setChapterOutline(targetCh.outline || '');
-    setDraftText(targetCh.content || '');
-    setStoryDay(targetCh.story_day || '');
-    setStoryLocation(targetCh.story_location || '');
-    setSavedSnapshot({
-      title: targetCh.title || '',
-      outline: targetCh.outline || '',
-      content: targetCh.content || '',
-    });
-    hydratedChapterIdRef.current = targetCh.id;
-    try {
-      const cached = localStorage.getItem(`moshu_draft_${targetCh.id}`);
-      setRecoverableDraft(cached && cached.trim() && cached !== targetCh.content ? cached : null);
-    } catch {
-      setRecoverableDraft(null);
+    const mf = targetCh as { has_content?: boolean; has_outline?: boolean; has_summary?: boolean };
+    const need = Boolean((mf.has_content && targetCh.content === undefined) || (mf.has_outline && targetCh.outline === undefined) || (mf.has_summary && targetCh.summary === undefined));
+    const apply = (ch: typeof targetCh) => {
+      const t = ch.title ?? ''; const o = ch.outline ?? ''; const c = ch.content ?? '';
+      setChapterTitle(t); setChapterOutline(o); setDraftText(c);
+      setStoryDay(ch.story_day ?? ''); setStoryLocation(ch.story_location ?? '');
+      setSavedSnapshot({ title: t, outline: o, content: c });
+      hydratedChapterIdRef.current = ch.id;
+      try { const k = localStorage.getItem(`moshu_draft_${ch.id}`); setRecoverableDraft(k && k.trim() && k !== c ? k : null); } catch { setRecoverableDraft(null); }
+    };
+    if (need && project?.id) {
+      const req = ++chapterDetailReqRef.current;
+      api.getChapterDetail(project.id, targetCh.id).then((f) => { if (chapterDetailReqRef.current !== req) return; setChapters((prev) => prev.map((x) => (x.id === f.id ? { ...x, ...f } : x))); apply({ ...targetCh, ...f }); }).catch(() => { if (chapterDetailReqRef.current === req) apply(targetCh); });
+      return;
     }
-  }, [activeChapterId, chapters, loadingProject]);
+    apply(targetCh);
+  }, [activeChapterId, chapters, loadingProject, project?.id]);
 
   // Listen for Zen Mode toggle from Command Palette / Alt+Z and Escape key
   useEffect(() => {
@@ -678,9 +690,9 @@ export function WriterWorkbench({
 
   // LocalStorage disaster recovery every 1.5s
   useEffect(() => {
-    if (!activeChapterId) return;
+    if (!activeChapterId || hydratedChapterIdRef.current !== activeChapterId) return;
     const timer = setTimeout(() => {
-      localStorage.setItem(`moshu_draft_${activeChapterId}`, draftText);
+      localStorage.setItem(`moshu_draft_${activeChapterId}`, draftText ?? '');
     }, 1500);
     return () => clearTimeout(timer);
   }, [draftText, activeChapterId]);
@@ -689,18 +701,23 @@ export function WriterWorkbench({
     onSelectChapter(chId);
     const found = chapters.find((c) => c.id === chId);
     if (found) {
-      setChapterTitle(found.title);
-      setChapterOutline(found.outline);
-      setDraftText(found.content);
-      setStoryDay(found.story_day || '');
-      setStoryLocation(found.story_location || '');
-      setSavedSnapshot({ title: found.title, outline: found.outline, content: found.content });
-      hydratedChapterIdRef.current = found.id;
-      try {
-        const cached = localStorage.getItem(`moshu_draft_${chId}`);
-        setRecoverableDraft(cached && cached.trim() && cached !== found.content ? cached : null);
-      } catch {
-        setRecoverableDraft(null);
+      const mf = found as { has_content?: boolean; has_outline?: boolean; has_summary?: boolean };
+      const need = Boolean((mf.has_content && found.content === undefined) || (mf.has_outline && found.outline === undefined) || (mf.has_summary && found.summary === undefined));
+      const apply = (ch: typeof found) => {
+        const t = ch.title ?? ''; const o = ch.outline ?? ''; const c = ch.content ?? '';
+        setChapterTitle(t); setChapterOutline(o); setDraftText(c);
+        setStoryDay(ch.story_day ?? ''); setStoryLocation(ch.story_location ?? '');
+        setSavedSnapshot({ title: t, outline: o, content: c });
+        hydratedChapterIdRef.current = ch.id;
+        try { const k = localStorage.getItem(`moshu_draft_${chId}`); setRecoverableDraft(k && k.trim() && k !== c ? k : null); } catch { setRecoverableDraft(null); }
+      };
+      if (need && project?.id) {
+        const req = ++chapterDetailReqRef.current;
+        hydratedChapterIdRef.current = null;
+        setChapterTitle(found.title ?? ''); setChapterOutline(found.outline ?? ''); setDraftText('');
+        api.getChapterDetail(project.id, chId).then((f) => { if (chapterDetailReqRef.current !== req) return; setChapters((prev) => prev.map((x) => (x.id === f.id ? { ...x, ...f } : x))); apply({ ...found, ...f }); }).catch(() => { if (chapterDetailReqRef.current === req) apply(found); });
+      } else {
+        apply(found);
       }
       setDeAiReport(null);
       setCloseLoopReport(null);
@@ -1405,6 +1422,11 @@ export function WriterWorkbench({
     const controller = new AbortController();
     abortRef.current = controller;
     setGenerating(true);
+    const speedTracker = new LiveSpeedTracker();
+    setLiveSpeed(speedTracker.snapshot('waiting'));
+    const speedTicker = window.setInterval(() => {
+      setLiveSpeed(speedTracker.snapshot());
+    }, 250);
     setDeAiReport(null);
     setActiveBeatIdx(null);
     const shouldUseCustom = mode === 'director_craft' && useExistingBeats && directorBeats.length > 0;
@@ -1476,6 +1498,7 @@ export function WriterWorkbench({
             setActiveBeatIdx(p.beat_index);
           } else if (p.type === 'token') {
             generated += p.content;
+            setLiveSpeed(speedTracker.onToken(p.content || ''));
             if (mode === 'partial_rewrite') {
               setDraftText(beforeSel + generated + afterSel);
             } else if (mode === 'beat_sheet') {
@@ -1506,6 +1529,7 @@ export function WriterWorkbench({
               setBeatStyleMetrics((prev) => ({ ...prev, [idx0]: p.style_metrics as StyleMetricsSnapshot }));
             }
           } else if (p.type === 'done') {
+            const finalText = typeof p.content === 'string' && p.content ? p.content : generated;
             if (typeof p.content === 'string' && p.content) {
               if (mode === 'partial_rewrite') {
                 setDraftText(beforeSel + p.content + afterSel);
@@ -1516,10 +1540,19 @@ export function WriterWorkbench({
                 setDraftText(prefix + p.content);
               }
             }
-            // P0 字数闭环：后端回写剔除空白后的实测字数与目标字数，供状态栏展示偏差。
-            if (typeof p.actual_chars === 'number' && typeof p.target_words === 'number') {
-              setLastGenerationStats({ actual_chars: p.actual_chars, target_words: p.target_words });
-            }
+            const cleanDoneChars = finalText.replace(/\s+/g, '').length;
+            const fin = speedTracker.finish(cleanDoneChars);
+            setLiveSpeed(fin);
+            // P0 字数闭环：后端回写剔除空白后的实测字数与目标字数，供状态栏展示偏差与生成速度。
+            const actChars = typeof p.actual_chars === 'number' ? p.actual_chars : cleanDoneChars;
+            const tgtWords = typeof p.target_words === 'number' ? p.target_words : targetWords;
+            setLastGenerationStats({
+              actual_chars: actChars,
+              target_words: tgtWords,
+              elapsed_sec: fin.elapsedSec,
+              chars_per_sec: fin.avgCharsPerSec,
+              est_tok_per_sec: fin.estTokPerSec,
+            });
             if (Array.isArray(p.beat_texts)) {
               const map: Record<number, string> = {};
               p.beat_texts.forEach((t: string, i: number) => {
@@ -1539,6 +1572,7 @@ export function WriterWorkbench({
         if (activeChapterId) setChapters((prev) => prev.map((c) => (c.id === activeChapterId ? { ...c, outline: generated } : c)));
         if (project?.id) {
           try {
+            invalidateProjectCache(project.id);
             const freshProj = await api.getProject(project.id);
             if (Array.isArray(freshProj.chapters)) {
               setChapters(freshProj.chapters);
@@ -1560,6 +1594,7 @@ export function WriterWorkbench({
         showToast(`生成失败：${(err as Error).message}`);
       }
     } finally {
+      window.clearInterval(speedTicker);
       abortRef.current = null;
       setActiveBeatIdx(null);
       setGenerating(false);
@@ -2393,23 +2428,13 @@ export function WriterWorkbench({
               <button
                 type="button"
                 onClick={handleDeAiCheck}
-                data-tip={`市场读者毒点红线 (${activePoisonRules.length} 条)\n已注入世界观，生成与体检时自动避坑；点击立即扫描当前章节：\n${activePoisonRules.map((r, i) => `${i + 1}. ${r}`).join('\n')}`}
+                data-tip={`市场读者毒点红线 (${activePoisonRules.length} 条)\n已注入世界观，生成与体检时自动避坑；点击立即扫描当前章节：\n${activePoisonRules.map((r, idx) => `${idx + 1}. ${r}`).join('\n')}`}
                 className="hidden xl:inline-flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-1.5 text-[11px] font-medium text-amber-400 hover:bg-amber-500/15 transition cursor-pointer"
               >
-                <ShieldCheck className="w-3.5 h-3.5" />
+                <ShieldAlert className="w-3.5 h-3.5" />
                 <span>毒点红线 · {activePoisonRules.length}条</span>
               </button>
             )}
-
-            <button
-              type="button"
-              onClick={handleDeAiCheck}
-              data-tip={"本地零成本体检\n瞬间检测 AI 套壳词、心理直述、超长段、复读词、平台违禁词与毒点红线，并同步行内标错高亮。"}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-300 hover:border-slate-700 hover:text-slate-100 transition cursor-pointer"
-            >
-              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-              <span>体检</span>
-            </button>
 
             <button
               type="button"
@@ -2475,13 +2500,25 @@ export function WriterWorkbench({
                 data-tip={"更多写作工具\n包含原子场景拆解、导演多智能体审稿精修、一键排版、历史版本快照与风控开关。"}
               >
                 <MoreHorizontal className="w-3.5 h-3.5" />
-                <span className="hidden lg:inline">更多</span>
+                <span className="hidden lg:inline">工具与检测</span>
               </button>
               {moreToolsOpen && (
                 <div
                   onMouseLeave={() => setMoreToolsOpen(false)}
                   className="absolute right-0 mt-1.5 w-48 rounded-xl border border-slate-800 bg-slate-900 p-1.5 shadow-2xl z-30 space-y-0.5"
                 >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreToolsOpen(false);
+                      handleDeAiCheck();
+                    }}
+                    data-tip={"毒点与查杀体检\n瞬间查 AI 套壳词、五感直描、违禁词与毒点曲线"}
+                    className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800 cursor-pointer"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                    体检（去AI / 毒点）
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -3048,13 +3085,24 @@ export function WriterWorkbench({
             <span className="hidden sm:inline" title="本次会话净增字数与平均时速">
               会话 +{sessionDelta} 字 ({typingSpeed} 字/h)
             </span>
-            {lastGenerationStats && (
+            {generating && liveSpeed ? (
               <span
-                className="hidden lg:inline"
-                title={`本次生成实测 ${lastGenerationStats.actual_chars} 字 / 目标 ${lastGenerationStats.target_words} 字 · 偏差 ${actualCharDeviationLabel}`}
+                className="inline-flex items-center gap-1 rounded bg-sky-500/15 border border-sky-500/30 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-300 tabular-nums"
+                title="AI 实时流式生成速度（字/秒 与 估算 token/秒）"
               >
-                · 实测 {lastGenerationStats.actual_chars} 字 ({actualCharDeviationLabel})
+                <Zap className="w-3 h-3 animate-pulse text-sky-400" />
+                实时 {formatLiveSpeedBadge(liveSpeed)}
               </span>
+            ) : (
+              lastGenerationStats && (
+                <span
+                  className="hidden lg:inline tabular-nums"
+                  title={`本次生成实测 ${lastGenerationStats.actual_chars} 字 / 目标 ${lastGenerationStats.target_words} 字 · 偏差 ${actualCharDeviationLabel}${lastGenerationStats.chars_per_sec ? ` · 均速 ${lastGenerationStats.chars_per_sec} 字/s` : ''}`}
+                >
+                  · 实测 {lastGenerationStats.actual_chars} 字 ({actualCharDeviationLabel})
+                  {lastGenerationStats.chars_per_sec ? ` · 均速 ${lastGenerationStats.chars_per_sec} 字/s (≈${lastGenerationStats.est_tok_per_sec} tok/s)` : ''}
+                </span>
+              )
             )}
           </div>
           <div className="flex items-center gap-3">
@@ -3856,14 +3904,27 @@ export function WriterWorkbench({
         {/* Sticky Bottom Generate Action Bar */}
         <div className="border-t border-slate-800 bg-slate-900 p-3.5 shrink-0 space-y-2">
           {generating ? (
-            <button
-              type="button"
-              onClick={handleStopGenerate}
-              className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-rose-500 px-4 py-2.5 text-xs font-semibold text-white hover:opacity-90 transition cursor-pointer"
-            >
-              <Square className="w-3.5 h-3.5 fill-current" />
-              {activeBeatIdx ? `停止生成（正在写第 ${activeBeatIdx}/${directorBeats.length} 拍）` : '停止生成'}
-            </button>
+            <div className="space-y-1.5">
+              {liveSpeed && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-[11px] text-sky-200 tabular-nums">
+                  <span className="inline-flex items-center gap-1 font-medium">
+                    <Zap className="w-3 h-3 animate-pulse text-sky-400" />
+                    实时生成速度
+                  </span>
+                  <span className="font-mono text-[10.5px] text-sky-300">
+                    {formatLiveSpeedBadge(liveSpeed)}
+                  </span>
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={handleStopGenerate}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-rose-500 px-4 py-2.5 text-xs font-semibold text-white hover:opacity-90 transition cursor-pointer"
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
+                {activeBeatIdx ? `停止生成（正在写第 ${activeBeatIdx}/${directorBeats.length} 拍）` : '停止生成'}
+              </button>
+            </div>
           ) : mode === 'director_craft' ? (
             <div className="grid grid-cols-2 gap-2">
               <button

@@ -11,7 +11,8 @@ def get_connection() -> sqlite3.Connection:
     conn.execute("PRAGMA synchronous = NORMAL;")
     conn.execute("PRAGMA busy_timeout = 15000;")
     conn.execute("PRAGMA temp_store = MEMORY;")
-    conn.execute("PRAGMA cache_size = -32000;")
+    conn.execute("PRAGMA cache_size = -64000;")
+    conn.execute("PRAGMA mmap_size = 268435456;")
     return conn
 
 
@@ -104,6 +105,8 @@ def init_db() -> None:
             );
 
             CREATE INDEX IF NOT EXISTS idx_chapters_project ON chapters(project_id, chapter_num);
+            CREATE INDEX IF NOT EXISTS idx_chapters_project_updated ON chapters(project_id, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_projects_updated ON projects(updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_rag_chunks_book ON rag_chunks(book_id, chunk_index);
 
             CREATE TABLE IF NOT EXISTS entities (
@@ -687,6 +690,8 @@ def init_db() -> None:
         _ensure_column(conn, "llm_usage_logs", "raw_usage_json", "TEXT DEFAULT ''")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_llm_usage_scene ON llm_usage_logs(scene, created_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage_logs(model, created_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_rank_items_list_rank ON rank_items(list_id, rank_num)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_rank_lists_platform_id ON rank_lists(platform, id DESC)")
 
         # Ensure multi-column FTS5 table (tokens + meta_tokens)
         fts_cols = {row["name"] for row in conn.execute("PRAGMA table_info(rag_chunks_fts)").fetchall()}

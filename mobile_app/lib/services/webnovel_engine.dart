@@ -998,6 +998,41 @@ class WebnovelEngine {
         structuralWarnings.add('转场分隔线风格不统一或省略号格式异常（请统一分隔线并使用中文“……”）');
         antiStiffPenalty += 2;
       }
+
+      // v4.2 de-AI parity checks (warning-level, zero double-penalizing blacklist hits)
+      final clusteredPunctReg = RegExp(r'[，。；：、]{2,}|[，；：、][！？]|[！？][，；：、]|[！？]{3,}');
+      final clusteredLines = <int>[];
+      for (int i = 0; i < lines.length; i++) {
+        final rawLine = lines[i].trim();
+        if (rawLine.isEmpty || dividerReg.hasMatch(rawLine)) continue;
+        if (clusteredPunctReg.hasMatch(rawLine)) clusteredLines.add(i + 1);
+      }
+      if (clusteredLines.isNotEmpty) {
+        structuralWarnings.add('标点叠用/误连（第 ${clusteredLines.take(4).join(', ')} 行）：请清理连续重复或混杂标点');
+        antiStiffPenalty += 2;
+      }
+
+      final narrJoined = narrationLines.join('\n');
+      final tradCunReg = RegExp(r'[一二三四五六七八九十两半]寸');
+      final cunMatches = tradCunReg.allMatches(narrJoined).map((m) => m.group(0) ?? '').toList();
+      final blMatchedText = hits.map((h) => h.match).join(' ');
+      final unblacklistedCun = cunMatches.where((c) => c.isNotEmpty && !blMatchedText.contains(c)).toList();
+      if (unblacklistedCun.length >= 2) {
+        structuralWarnings.add('微距量词偏多（${unblacklistedCun.take(4).join('、')}）：建议改为自然直白的空间/动作描写');
+        antiStiffPenalty += 2;
+      }
+
+      final isIsRepeatReg = RegExp(r'(?<![不还只就也总可若要真倒凡却仍但])是[^。！？，；：\n]{1,12}是');
+      final isIsHits = isIsRepeatReg.allMatches(narrJoined).length;
+      if (isIsHits >= 2) {
+        structuralWarnings.add('“是……是”重复句式偏密（共 $isIsHits 处）：建议拆分为具体动作或陈述');
+        antiStiffPenalty += 2;
+      }
+
+      if (nonEmptyLines.length >= 2 && RegExp(r'[，、；：]$').hasMatch(nonEmptyLines.last.$2)) {
+        structuralWarnings.add('章尾疑似断句/未收束（末行以逗号/顿号/分号/冒号结尾）');
+        antiStiffPenalty += 2;
+      }
     }
 
     final penalty = hits.length * 4 +

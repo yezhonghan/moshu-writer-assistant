@@ -114,8 +114,10 @@ def apply_non_overlapping_surgical_patches(
         issue_type = str(item.get("issue_type") or "").strip().lower()
         is_critical = issue_type in {"logic", "ooc"}
         orig = str(item.get("original_excerpt") or "").strip()
-        rev = str(item.get("revised_excerpt") or "").strip()
-        if not orig or not rev or orig == rev:
+        raw_rev = str(item.get("revised_excerpt") or "").strip()
+        from .moshu_service import sanitize_patch_revision
+        ok_rev, rev = sanitize_patch_revision(raw_rev)
+        if not ok_rev or not orig or orig == rev:
             continue
         # logic/ooc patches must hit the exact (or punctuation-normalized) text;
         # a merely "similar" paragraph must never be silently overwritten.
@@ -145,7 +147,17 @@ def apply_non_overlapping_surgical_patches(
     working = text
     # Apply from end to start so earlier character indices never shift
     for start, end, _tier, _idx, _item, rev in sorted(candidates, key=lambda x: x[0], reverse=True):
-        working = working[:start] + rev + working[end:]
+        orig_seg = working[start:end]
+        eff_rev = rev
+        if (
+            orig_seg
+            and orig_seg[-1] in "。！？…”"
+            and eff_rev
+            and eff_rev[-1] not in "。！？…”】"
+        ):
+            eff_rev = eff_rev + ("。" if orig_seg[-1] == "”" and "“" not in eff_rev else orig_seg[-1])
+        working = working[:start] + eff_rev + working[end:]
+    working = re.sub(r"\n{3,}", "\n\n", working).strip()
 
     # Return patches in reading order (ascending start position)
     surgical_patches: List[Dict[str, Any]] = []

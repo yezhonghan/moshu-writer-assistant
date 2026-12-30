@@ -870,7 +870,12 @@ export function LlmUsagePanel() {
                         {(m.cache_hit_ratio * 100).toFixed(1)}%
                       </td>
                       <td className="px-2.5 py-2 text-right text-slate-400">
-                        {(m.avg_latency_ms / 1000).toFixed(2)}s
+                        <div>{(m.avg_latency_ms / 1000).toFixed(2)}s</div>
+                        {m.completion_tokens > 0 && m.avg_latency_ms > 0 && m.calls > 0 && (
+                          <div className="text-[10px] text-sky-400">
+                            {(m.completion_tokens / Math.max(0.05, (m.avg_latency_ms * m.calls) / 1000)).toFixed(1)} tok/s
+                          </div>
+                        )}
                       </td>
                       <td className="px-3 py-2 text-right font-medium text-amber-400">
                         {matched ? (
@@ -950,7 +955,14 @@ export function LlmUsagePanel() {
                     </td>
                     <td className="px-2.5 py-2 text-right text-slate-300">{s.completion_tokens.toLocaleString()}</td>
                     <td className="px-2.5 py-2 text-right font-medium text-slate-100">{s.total_tokens.toLocaleString()}</td>
-                    <td className="px-2.5 py-2 text-right text-slate-400">{(s.avg_latency_ms / 1000).toFixed(2)}s</td>
+                    <td className="px-2.5 py-2 text-right text-slate-400">
+                      <div>{(s.avg_latency_ms / 1000).toFixed(2)}s</div>
+                      {s.completion_tokens > 0 && s.avg_latency_ms > 0 && s.calls > 0 && (
+                        <div className="text-[10px] text-sky-400">
+                          {(s.completion_tokens / Math.max(0.05, (s.avg_latency_ms * s.calls) / 1000)).toFixed(1)} tok/s
+                        </div>
+                      )}
+                    </td>
                     <td className="px-3 py-2 text-right font-medium text-amber-400">
                       {typeof s.estimated_cost_rmb === 'number' && s.estimated_cost_rmb > 0
                         ? fmtRmb(s.estimated_cost_rmb)
@@ -1086,6 +1098,11 @@ export function LlmUsagePanel() {
                       </div>
                       <div className="flex items-center gap-2 text-slate-500 tabular-nums shrink-0 text-[10px]">
                         <span>{(r.latency_ms / 1000).toFixed(2)}s</span>
+                        {r.completion_tokens > 0 && r.latency_ms > 0 && (
+                          <span className="text-sky-400">
+                            {(r.completion_tokens / Math.max(0.05, r.latency_ms / 1000)).toFixed(1)} tok/s
+                          </span>
+                        )}
                         <span>{r.created_at.replace('T', ' ')}</span>
                         <button
                           type="button"

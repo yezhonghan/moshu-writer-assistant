@@ -13,8 +13,8 @@ router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
 
 @router.get("")
-def get_all_tasks(status: str = "all", task_type: str = "all", limit: int = 50):
-    return list_tasks(status=status, task_type=task_type, limit=limit)
+def get_all_tasks(status: str = "all", task_type: str = "all", limit: int = 50, offset: int = 0, include_result: bool = False):
+    return list_tasks(status=status, task_type=task_type, limit=limit, offset=offset, include_result=include_result)
 
 
 @router.get("/{task_id}")

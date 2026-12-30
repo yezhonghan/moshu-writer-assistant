@@ -704,6 +704,34 @@ class BridgeTrendsHandler {
       return true;
     }
 
+    // GET /api/trends/lists/:id
+    if (segs.length == 4 && segs[2] == 'lists' && m == 'GET') {
+      final lid = int.tryParse(segs[3]) ?? 0;
+      final lists = await _db.listRankLists();
+      final rl = lists.where((x) => x.id == lid).firstOrNull;
+      if (rl == null) {
+        await BridgeHttp.sendError(res, 404, '榜单不存在');
+        return true;
+      }
+      final items = await _db.listRankItems(lid, fallbackPlatform: rl.platform);
+      final searchMeta = _crawler.getSearchMetaForList(lid);
+      await BridgeHttp.sendJson(res, {
+        'id': rl.id ?? 0,
+        'source_name': rl.sourceName,
+        'url': rl.sourceUrl,
+        'platform': rl.platform,
+        'top_n': items.length,
+        'item_count': items.length,
+        'status_code': 200,
+        'notice': '成功扫榜 Top ${items.length}（HTTP 200）',
+        'trend_report': '',
+        'items': items.map(_serializeRankItem).toList(),
+        'search_meta': searchMeta,
+        'created_at': rl.createdAt,
+      });
+      return true;
+    }
+
     // DELETE /api/trends/lists/:id
     if (segs.length == 4 && segs[2] == 'lists' && m == 'DELETE') {
       final lid = int.tryParse(segs[3]) ?? 0;
@@ -870,6 +898,41 @@ class BridgeTrendsHandler {
     }
     if (segs.length == 4 && segs[2] == 'wind-reports') {
       final wid = int.tryParse(segs[3]) ?? 0;
+      if (m == 'GET') {
+        final all = await _db.listWindReports();
+        final w = all.where((x) => x.id == wid).firstOrNull;
+        if (w == null) {
+          await BridgeHttp.sendError(res, 404, '榜单风向报告不存在');
+          return true;
+        }
+        final isSummary = req.uri.queryParameters['summary'] == 'true';
+        final limit = int.tryParse(req.uri.queryParameters['limit'] ?? '0') ?? 0;
+        final offset = int.tryParse(req.uri.queryParameters['offset'] ?? '0') ?? 0;
+        var md = w.reportMd;
+        if (!isSummary && (offset > 0 || limit > 0)) {
+          final start = offset.clamp(0, md.length);
+          final end = limit > 0 ? (start + limit).clamp(start, md.length) : md.length;
+          md = md.substring(start, end);
+        }
+        await BridgeHttp.sendJson(res, {
+          'id': w.id ?? 0,
+          'title': w.title,
+          'platform': w.platform,
+          'category_name': w.categoryName,
+          'source_list_id': 0,
+          'book_count': w.bookCount,
+          'deconstructed_count': w.deconstructedCount,
+          'status': 'done',
+          'progress': 100,
+          'progress_detail': '',
+          'error_msg': '',
+          'has_report_md': w.reportMd.trim().isNotEmpty,
+          if (!isSummary) 'report_md': md,
+          'created_at': w.createdAt,
+          'updated_at': w.updatedAt,
+        });
+        return true;
+      }
       if (m == 'DELETE') {
         await _db.deleteWindReport(wid);
         await BridgeHttp.sendJson(res, {'ok': true});

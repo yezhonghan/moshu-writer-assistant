@@ -189,26 +189,44 @@ class LlmClientService {
     return low.startsWith('o1') || low.startsWith('o3') || low.startsWith('o4-');
   }
 
+  static bool isLocalLlmUrl(String baseUrl) {
+    final raw = baseUrl.trim().toLowerCase();
+    if (raw.isEmpty) return false;
+    final uri = Uri.tryParse(raw.contains('://') ? raw : 'http://$raw');
+    final host = (uri?.host ?? '').trim().toLowerCase();
+    if (host.isEmpty) return false;
+    if (host == 'localhost' || host == '127.0.0.1' || host == '0.0.0.0' || host == '::1') return true;
+    if (host.endsWith('.local') || host.endsWith('.lan') || host.endsWith('.home')) return true;
+    if (host.startsWith('10.') || host.startsWith('192.168.')) return true;
+    final m172 = RegExp(r'^172\.(\d+)\.').firstMatch(host);
+    if (m172 != null) {
+      final second = int.tryParse(m172.group(1) ?? '') ?? 0;
+      if (second >= 16 && second <= 31) return true;
+    }
+    return false;
+  }
+
   LlmEndpointConfig resolveTier(AppSettings s, String tier) {
+    String url;
+    String key;
+    String model;
     if (tier == 'architect') {
-      return LlmEndpointConfig(
-        baseUrl: s.architectBaseUrl.trim().isNotEmpty ? s.architectBaseUrl.trim() : s.llmBaseUrl.trim(),
-        apiKey: s.architectApiKey.trim().isNotEmpty ? s.architectApiKey.trim() : s.llmApiKey.trim(),
-        model: s.architectModel.trim().isNotEmpty ? s.architectModel.trim() : s.llmModel.trim(),
-      );
+      url = s.architectBaseUrl.trim().isNotEmpty ? s.architectBaseUrl.trim() : s.llmBaseUrl.trim();
+      key = s.architectApiKey.trim().isNotEmpty ? s.architectApiKey.trim() : s.llmApiKey.trim();
+      model = s.architectModel.trim().isNotEmpty ? s.architectModel.trim() : s.llmModel.trim();
+    } else if (tier == 'fast') {
+      url = s.fastBaseUrl.trim().isNotEmpty ? s.fastBaseUrl.trim() : s.llmBaseUrl.trim();
+      key = s.fastApiKey.trim().isNotEmpty ? s.fastApiKey.trim() : s.llmApiKey.trim();
+      model = s.fastModel.trim().isNotEmpty ? s.fastModel.trim() : s.llmModel.trim();
+    } else {
+      url = s.llmBaseUrl.trim();
+      key = s.llmApiKey.trim();
+      model = s.llmModel.trim();
     }
-    if (tier == 'fast') {
-      return LlmEndpointConfig(
-        baseUrl: s.fastBaseUrl.trim().isNotEmpty ? s.fastBaseUrl.trim() : s.llmBaseUrl.trim(),
-        apiKey: s.fastApiKey.trim().isNotEmpty ? s.fastApiKey.trim() : s.llmApiKey.trim(),
-        model: s.fastModel.trim().isNotEmpty ? s.fastModel.trim() : s.llmModel.trim(),
-      );
+    if (key.isEmpty && isLocalLlmUrl(url)) {
+      key = 'ollama';
     }
-    return LlmEndpointConfig(
-      baseUrl: s.llmBaseUrl.trim(),
-      apiKey: s.llmApiKey.trim(),
-      model: s.llmModel.trim(),
-    );
+    return LlmEndpointConfig(baseUrl: url, apiKey: key, model: model);
   }
 
   Uri _chatUri(String baseUrl) {
@@ -350,7 +368,7 @@ class LlmClientService {
         try {
           res = await _sharedClient
               .post(uri, headers: headers, body: jsonEncode(payloadMap))
-              .timeout(const Duration(seconds: 90));
+              .timeout(Duration(seconds: isLocalLlmUrl(cfg.baseUrl) ? 240 : 90));
           if (res.statusCode >= 200 && res.statusCode < 300) {
             break;
           }
@@ -509,7 +527,8 @@ class LlmClientService {
           req.headers['Authorization'] = 'Bearer ${cfg.apiKey}';
           req.body = jsonEncode(payloadMap);
           try {
-            final resp = await client.send(req).timeout(const Duration(seconds: 60));
+            final timeoutSec = isLocalLlmUrl(cfg.baseUrl) ? 240 : 60;
+            final resp = await client.send(req).timeout(Duration(seconds: timeoutSec));
             if (resp.statusCode >= 200 && resp.statusCode < 300) {
               return resp;
             }

@@ -148,8 +148,41 @@ async def manual_sync_rank_categories(payload: CategorySyncRequest):
 
 
 @router.get("/reports")
-def get_all_book_reports(platform: str = "all", status: str = "all", q: str = ""):
-    return list_book_reports(platform=platform, status=status, q=q)
+def get_all_book_reports(platform: str = "all", status: str = "all", q: str = "", summary: bool = False, limit: int = 50, offset: int = 0):
+    safe_limit = max(1, min(200, int(limit)))
+    safe_offset = max(0, int(offset))
+    if not summary:
+        return list_book_reports(platform=platform, status=status, q=q)[safe_offset:safe_offset + safe_limit]
+    clauses = []
+    params = []
+    if platform and platform != "all":
+        clauses.append("platform = ?")
+        params.append(platform)
+    if status and status != "all":
+        clauses.append("status = ?")
+        params.append(status)
+    if q and q.strip():
+        like_q = f"%{q.strip()}%"
+        clauses.append("(title LIKE ? OR author LIKE ? OR category LIKE ? OR tags_json LIKE ?)")
+        params.extend([like_q, like_q, like_q, like_q])
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    with db_session() as conn:
+        rows = conn.execute(
+            f"SELECT id, book_key, platform, book_id, book_url, title, author, category, cover_url, synopsis, stats_text, rag_book_id, status, progress, progress_detail, chapters_analyzed, source_mode, error_msg, created_at, updated_at, tags_json, LENGTH(COALESCE(report_json, '')) AS report_json_len FROM book_deconstruct_reports {where_sql} ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
+            (*params, safe_limit, safe_offset),
+        ).fetchall()
+    slim = []
+    for r in rows:
+        d = dict(r)
+        rj_len = d.pop("report_json_len", 0) or 0
+        raw_tags = d.pop("tags_json", "[]") or "[]"
+        try:
+            d["tags"] = json.loads(raw_tags) if isinstance(raw_tags, str) else raw_tags
+        except Exception:
+            d["tags"] = []
+        d["has_report_json"] = rj_len > 0
+        slim.append(d)
+    return slim
 
 
 @router.get("/reports/{report_id}")
@@ -721,8 +754,45 @@ def remove_book_report(report_id: int):
 
 
 @router.get("/wind-reports")
-def get_all_wind_reports(platform: str = "all", q: str = ""):
-    return list_trend_wind_reports(platform=platform, q=q)
+def get_all_wind_reports(platform: str = "all", q: str = "", summary: bool = False, limit: int = 50, offset: int = 0):
+    safe_limit = max(1, min(200, int(limit)))
+    safe_offset = max(0, int(offset))
+    if not summary:
+        return list_trend_wind_reports(platform=platform, q=q)[safe_offset:safe_offset + safe_limit]
+    clauses = []
+    params = []
+    if platform and platform != "all":
+        clauses.append("platform = ?")
+        params.append(platform)
+    if q and q.strip():
+        like_q = f"%{q.strip()}%"
+        clauses.append("(title LIKE ? OR category_name LIKE ?)")
+        params.extend([like_q, like_q])
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    with db_session() as conn:
+        rows = conn.execute(
+            f"SELECT id, title, platform, category_name, source_list_id, book_count, deconstructed_count, status, progress, progress_detail, error_msg, created_at, updated_at, LENGTH(COALESCE(report_md, '')) AS report_md_len FROM trend_wind_reports {where_sql} ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
+            (*params, safe_limit, safe_offset),
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        md_len = d.pop("report_md_len", 0) or 0
+        d["report_md"] = ""
+        d["has_report_md"] = md_len > 0
+        out.append(d)
+    return out
+
+
+@router.get("/wind-reports/{report_id}")
+def get_single_wind_report(report_id: int):
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM trend_wind_reports WHERE id = ?", (report_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="榜单风向报告不存在")
+    d = dict(row)
+    d["has_report_md"] = bool((d.get("report_md") or "").strip())
+    return d
 
 
 @router.post("/wind-reports/batch-delete")
@@ -1044,27 +1114,78 @@ def _save_rank_list_and_items(
 
 
 @router.get("/lists")
-def get_rank_lists():
+def get_rank_lists(summary: bool = False, limit: int = 20, offset: int = 0):
+    safe_limit = max(1, min(100, int(limit)))
+    safe_offset = max(0, int(offset))
     with db_session() as conn:
-        lists = conn.execute("SELECT * FROM rank_lists ORDER BY id DESC LIMIT 20").fetchall()
+        lists = conn.execute(
+            "SELECT * FROM rank_lists ORDER BY id DESC LIMIT ? OFFSET ?",
+            (safe_limit, safe_offset),
+        ).fetchall()
+        items_by_list: dict[int, list[dict]] = {}
+        counts_by_list: dict[int, int] = {}
+        if lists:
+            list_ids = [int(l["id"]) for l in lists]
+            placeholders = ",".join("?" for _ in list_ids)
+            if summary:
+                cnt_rows = conn.execute(
+                    f"SELECT list_id, COUNT(*) AS cnt FROM rank_items WHERE list_id IN ({placeholders}) GROUP BY list_id",
+                    tuple(list_ids),
+                ).fetchall()
+                for cr in cnt_rows:
+                    counts_by_list[int(cr["list_id"])] = int(cr["cnt"])
+            else:
+                all_items = conn.execute(
+                    f"SELECT * FROM rank_items WHERE list_id IN ({placeholders}) ORDER BY list_id ASC, rank_num ASC",
+                    tuple(list_ids),
+                ).fetchall()
+                for item in all_items:
+                    lid = int(item["list_id"])
+                    items_by_list.setdefault(lid, []).append(dict(item))
         result = []
         for l in lists:
-            items = conn.execute(
-                "SELECT * FROM rank_items WHERE list_id = ? ORDER BY rank_num ASC",
-                (l["id"],),
-            ).fetchall()
             d = dict(l)
             raw_meta = d.pop("search_meta_json", "") or ""
-            parsed_meta = None
-            if raw_meta.strip():
-                try:
-                    parsed_meta = json.loads(raw_meta)
-                except Exception:
-                    parsed_meta = None
-            d["search_meta"] = parsed_meta
-            d["items"] = [dict(i) for i in items]
+            if summary:
+                d["search_meta"] = None
+                d["items"] = []
+                d["item_count"] = counts_by_list.get(int(l["id"]), 0)
+            else:
+                parsed_meta = None
+                if raw_meta.strip():
+                    try:
+                        parsed_meta = json.loads(raw_meta)
+                    except Exception:
+                        parsed_meta = None
+                d["search_meta"] = parsed_meta
+                d["items"] = items_by_list.get(int(l["id"]), [])
+                d["item_count"] = len(d["items"])
             result.append(d)
     return result
+
+
+@router.get("/lists/{list_id}")
+def get_single_rank_list(list_id: int):
+    with db_session() as conn:
+        l = conn.execute("SELECT * FROM rank_lists WHERE id = ?", (list_id,)).fetchone()
+        if not l:
+            raise HTTPException(status_code=404, detail="榜单不存在")
+        items = conn.execute(
+            "SELECT * FROM rank_items WHERE list_id = ? ORDER BY rank_num ASC",
+            (list_id,),
+        ).fetchall()
+        d = dict(l)
+        raw_meta = d.pop("search_meta_json", "") or ""
+        parsed_meta = None
+        if raw_meta.strip():
+            try:
+                parsed_meta = json.loads(raw_meta)
+            except Exception:
+                parsed_meta = None
+        d["search_meta"] = parsed_meta
+        d["items"] = [dict(i) for i in items]
+        d["item_count"] = len(d["items"])
+    return d
 
 
 @router.delete("/lists/{list_id}")

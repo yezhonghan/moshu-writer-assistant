@@ -85,6 +85,12 @@ export function TrendsView() {
   const [openFqGroup, setOpenFqGroup] = useState<string>('male_read');
   const [topN, setTopN] = useState<number>(20);
   const [lists, setLists] = useState<RankList[]>([]);
+  const [listsHasMore, setListsHasMore] = useState(false);
+  const [loadingMoreLists, setLoadingMoreLists] = useState(false);
+  const [bookReportsHasMore, setBookReportsHasMore] = useState(false);
+  const [loadingMoreBookReports, setLoadingMoreBookReports] = useState(false);
+  const [windReportsHasMore, setWindReportsHasMore] = useState(false);
+  const [loadingMoreWindReports, setLoadingMoreWindReports] = useState(false);
   const [activeList, setActiveList] = useState<RankList | null>(null);
   const activeListIdRef = useRef<number | null>(null);
   activeListIdRef.current = activeList?.id ?? null;
@@ -190,34 +196,145 @@ export function TrendsView() {
 
   const loadBookReports = async () => {
     try {
-      const data = await trendsApi.listBookReports();
-      if (mountedRef.current) setBookReports(data);
+      const data = await trendsApi.listBookReports({ summary: true, limit: 50, offset: 0 });
+      if (mountedRef.current) {
+        setBookReports(data);
+        setBookReportsHasMore(data.length >= 50);
+      }
     } catch {
       // ignore transient error
+    }
+  };
+
+  const loadMoreBookReports = async () => {
+    if (loadingMoreBookReports) return;
+    setLoadingMoreBookReports(true);
+    try {
+      const more = await trendsApi.listBookReports({ summary: true, limit: 50, offset: bookReports.length });
+      if (mountedRef.current) {
+        setBookReports((prev) => {
+          const seen = new Set(prev.map((x) => x.id));
+          return [...prev, ...more.filter((x) => !seen.has(x.id))];
+        });
+        setBookReportsHasMore(more.length >= 50);
+      }
+    } catch {
+      // ignore transient error
+    } finally {
+      if (mountedRef.current) setLoadingMoreBookReports(false);
     }
   };
 
   const loadWindReports = async () => {
     try {
-      const data = await trendsApi.listWindReports();
-      if (mountedRef.current) setWindReports(data);
+      const data = await trendsApi.listWindReports({ summary: true, limit: 50, offset: 0 });
+      if (mountedRef.current) {
+        setWindReports(data);
+        setWindReportsHasMore(data.length >= 50);
+      }
     } catch {
       // ignore transient error
     }
   };
 
+  const loadMoreWindReports = async () => {
+    if (loadingMoreWindReports) return;
+    setLoadingMoreWindReports(true);
+    try {
+      const more = await trendsApi.listWindReports({ summary: true, limit: 50, offset: windReports.length });
+      if (mountedRef.current) {
+        setWindReports((prev) => {
+          const seen = new Set(prev.map((x) => x.id));
+          return [...prev, ...more.filter((x) => !seen.has(x.id))];
+        });
+        setWindReportsHasMore(more.length >= 50);
+      }
+    } catch {
+      // ignore transient error
+    } finally {
+      if (mountedRef.current) setLoadingMoreWindReports(false);
+    }
+  };
+
+  const loadMoreLists = async () => {
+    if (loadingMoreLists) return;
+    setLoadingMoreLists(true);
+    try {
+      const more = await trendsApi.listRanks(true, { limit: 20, offset: lists.length });
+      if (mountedRef.current) {
+        setLists((prev) => {
+          const seen = new Set(prev.map((x) => x.id));
+          return [...prev, ...more.filter((x) => !seen.has(x.id))];
+        });
+        setListsHasMore(more.length >= 20);
+      }
+    } catch {
+      // ignore transient error
+    } finally {
+      if (mountedRef.current) setLoadingMoreLists(false);
+    }
+  };
+
+  const rankListCacheRef = useRef<Record<number, RankList>>({});
+  const rankListInFlightRef = useRef<Record<number, Promise<RankList>>>({});
+  const listItemCount = (l: RankList) => l.item_count ?? l.items.length;
+
+  const ensureRankListFull = useCallback(async (summary: RankList): Promise<RankList> => {
+    if (summary.items.length > 0 || listItemCount(summary) === 0) {
+      if (summary.items.length > 0) rankListCacheRef.current[summary.id] = summary;
+      return summary;
+    }
+    const cached = rankListCacheRef.current[summary.id];
+    if (cached && cached.items.length > 0) {
+      if (mountedRef.current) {
+        setLists((prev) => prev.map((x) => (x.id === cached.id ? cached : x)));
+        if (activeListIdRef.current === cached.id) {
+          setActiveList(cached);
+          if (cached.trend_report) setReport(cached.trend_report);
+        }
+      }
+      return cached;
+    }
+    let pending = rankListInFlightRef.current[summary.id];
+    if (!pending) {
+      pending = trendsApi.getRankList(summary.id);
+      rankListInFlightRef.current[summary.id] = pending;
+    }
+    try {
+      const full = await pending;
+      rankListCacheRef.current[full.id] = full;
+      if (mountedRef.current) {
+        setLists((prev) => prev.map((x) => (x.id === full.id ? full : x)));
+        if (activeListIdRef.current === full.id) {
+          setActiveList(full);
+          if (full.trend_report) setReport(full.trend_report);
+        }
+      }
+      return full;
+    } catch {
+      return summary;
+    } finally {
+      delete rankListInFlightRef.current[summary.id];
+    }
+  }, []);
+
   const loadLists = async (preferredId?: number) => {
-    const data = await trendsApi.listRanks();
+    const rawSummary = await trendsApi.listRanks(true, { limit: 20, offset: 0 });
     if (!mountedRef.current) return null;
+    const data = rawSummary.map((x) => {
+      const cached = rankListCacheRef.current[x.id];
+      return cached && cached.items.length > 0 ? { ...x, ...cached, item_count: listItemCount(x) || cached.items.length } : x;
+    });
     setLists(data);
+    setListsHasMore(rawSummary.length >= 20);
     // Pre-seed each platform's remembered board from latest cached official rank history if available
     const latestFq = data.find(
-      (x) => x.platform === 'fanqie' && x.items.length > 0 && !isSearchBoardUrl(x.url) && !isFanqieAppRankUrl(x.url)
+      (x) => x.platform === 'fanqie' && listItemCount(x) > 0 && !isSearchBoardUrl(x.url) && !isFanqieAppRankUrl(x.url)
     );
     if (latestFq) {
       lastBoardByPlatformRef.current.fanqie = { name: latestFq.source_name, url: latestFq.url };
     }
-    const latestQd = data.find((x) => x.platform === 'qidian' && x.items.length > 0 && !isSearchBoardUrl(x.url));
+    const latestQd = data.find((x) => x.platform === 'qidian' && listItemCount(x) > 0 && !isSearchBoardUrl(x.url));
     if (latestQd) {
       lastBoardByPlatformRef.current.qidian = { name: latestQd.source_name, url: latestQd.url };
     }
@@ -246,6 +363,7 @@ export function TrendsView() {
         activeUrlRef.current = found.url;
         syncTabFromList(found);
         if (found.trend_report) setReport(found.trend_report);
+        if (found.items.length === 0 && listItemCount(found) > 0) void ensureRankListFull(found);
       }
       return found;
     }
@@ -259,11 +377,15 @@ export function TrendsView() {
       syncTabFromList(first);
       setSelectedIds([]);
       if (first.trend_report) setReport(first.trend_report);
+      if (first.items.length === 0 && listItemCount(first) > 0) void ensureRankListFull(first);
       return first;
     }
     if (currentActiveId !== null) {
       const updated = data.find((x) => x.id === currentActiveId) || null;
-      if (updated) setActiveList(updated);
+      if (updated) {
+        setActiveList(updated);
+        if (updated.items.length === 0 && listItemCount(updated) > 0) void ensureRankListFull(updated);
+      }
       return updated;
     }
     return null;
@@ -347,10 +469,15 @@ export function TrendsView() {
         targetTopN,
         forceRefresh
       );
-      const allLists = await trendsApi.listRanks();
-      const hydratedLists = created.search_meta
-        ? allLists.map((x) => (x.id === created.id && !x.search_meta ? { ...x, search_meta: created.search_meta } : x))
-        : allLists;
+      rankListCacheRef.current[created.id] = created;
+      const allLists = await trendsApi.listRanks(true, { limit: 20, offset: 0 });
+      const hydratedLists = allLists.map((x) => {
+        if (x.id === created.id) {
+          return { ...x, ...created, item_count: created.items.length };
+        }
+        const cached = rankListCacheRef.current[x.id];
+        return cached && cached.items.length > 0 ? { ...x, ...cached, item_count: listItemCount(x) || cached.items.length } : x;
+      });
       setLists(hydratedLists);
       if (normalizeRankUrl(activeUrlRef.current) === normKey) {
         const found = hydratedLists.find((x) => x.id === created.id) || created;
@@ -389,13 +516,14 @@ export function TrendsView() {
     setPlatformTab(targetPlatform);
     setContinueItemPickerId(null);
     const normTarget = normalizeRankUrl(targetUrl);
-    const cachedFull = lists.find((l) => normalizeRankUrl(l.url) === normTarget && l.items.length >= targetTopN);
-    const cachedAny = cachedFull || lists.find((l) => normalizeRankUrl(l.url) === normTarget && l.items.length > 0);
+    const cachedFull = lists.find((l) => normalizeRankUrl(l.url) === normTarget && listItemCount(l) >= targetTopN);
+    const cachedAny = cachedFull || lists.find((l) => normalizeRankUrl(l.url) === normTarget && listItemCount(l) > 0);
     if (cachedAny) {
       setActiveList(cachedAny);
       setSelectedIds([]);
       setReport(cachedAny.trend_report || null);
-      if (!forceRefresh && cachedAny.items.length >= targetTopN) return;
+      if (cachedAny.items.length === 0) void ensureRankListFull(cachedAny);
+      if (!forceRefresh && listItemCount(cachedAny) >= targetTopN) return;
     } else if (!forceRefresh) {
       setActiveList(null);
       setSelectedIds([]);
@@ -430,12 +558,13 @@ export function TrendsView() {
     setContinueItemPickerId(null);
     setError('');
     const normTarget = normalizeRankUrl(built.url);
-    const cachedFull = lists.find((l) => normalizeRankUrl(l.url) === normTarget && l.items.length >= Math.min(reqTopN, 20));
-    const cachedAny = cachedFull || lists.find((l) => normalizeRankUrl(l.url) === normTarget && l.items.length > 0);
+    const cachedFull = lists.find((l) => normalizeRankUrl(l.url) === normTarget && listItemCount(l) >= Math.min(reqTopN, 20));
+    const cachedAny = cachedFull || lists.find((l) => normalizeRankUrl(l.url) === normTarget && listItemCount(l) > 0);
     if (cachedAny) {
       setActiveList(cachedAny);
       setSelectedIds([]);
       setReport(cachedAny.trend_report || null);
+      if (cachedAny.items.length === 0) void ensureRankListFull(cachedAny);
       if (!forceRefresh) return;
     } else if (!forceRefresh) {
       setActiveList(null);
@@ -457,11 +586,12 @@ export function TrendsView() {
       return;
     }
     // Switching Top 10 -> Top 20/30: check cached snapshot with >= nextN items first, otherwise auto-fetch
-    const cachedFull = lists.find((l) => normalizeRankUrl(l.url) === normTarget && l.items.length >= nextN);
+    const cachedFull = lists.find((l) => normalizeRankUrl(l.url) === normTarget && listItemCount(l) >= nextN);
     if (cachedFull) {
       setActiveList(cachedFull);
       setSelectedIds([]);
       setReport(cachedFull.trend_report || null);
+      if (cachedFull.items.length === 0) void ensureRankListFull(cachedFull);
       return;
     }
     void doScanUrl(sourceName, url, resolveFetchPlatform(), nextN);
@@ -500,11 +630,12 @@ export function TrendsView() {
     activeUrlRef.current = targetUrl;
     setContinueItemPickerId(null);
     const normTarget = normalizeRankUrl(targetUrl);
-    const cachedAny = lists.find((l) => normalizeRankUrl(l.url) === normTarget && l.items.length > 0);
+    const cachedAny = lists.find((l) => normalizeRankUrl(l.url) === normTarget && listItemCount(l) > 0);
     if (cachedAny) {
       setActiveList(cachedAny);
       setSelectedIds([]);
       setReport(cachedAny.trend_report || null);
+      if (cachedAny.items.length === 0) void ensureRankListFull(cachedAny);
     } else {
       setActiveList(null);
       setSelectedIds([]);
@@ -526,12 +657,13 @@ export function TrendsView() {
     activeUrlRef.current = cleanUrl;
     setContinueItemPickerId(null);
     const normTarget = normalizeRankUrl(cleanUrl);
-    const cachedAny = lists.find((l) => normalizeRankUrl(l.url) === normTarget && l.items.length > 0);
+    const cachedAny = lists.find((l) => normalizeRankUrl(l.url) === normTarget && listItemCount(l) > 0);
     if (cachedAny) {
       setActiveList(cachedAny);
       setSelectedIds([]);
       setReport(cachedAny.trend_report || null);
-      if (cachedAny.items.length >= topN) return;
+      if (cachedAny.items.length === 0) void ensureRankListFull(cachedAny);
+      if (listItemCount(cachedAny) >= topN) return;
     }
     void doScanUrl(baseLabel, cleanUrl, plat, topN);
   };
@@ -971,6 +1103,23 @@ export function TrendsView() {
     () => (inspectReportId !== null ? bookReports.find((r) => r.id === inspectReportId) || null : null),
     [inspectReportId, bookReports]
   );
+
+  useEffect(() => {
+    if (inspectReportId === null) return;
+    const existing = bookReports.find((r) => r.id === inspectReportId);
+    if (existing && (existing.report_json || existing.status !== 'completed')) return;
+    let cancelled = false;
+    trendsApi
+      .getBookReport(inspectReportId)
+      .then((full) => {
+        if (cancelled || !mountedRef.current) return;
+        setBookReports((prev) => prev.map((r) => (r.id === full.id ? full : r)));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [inspectReportId]);
   const inspectedItem = useMemo<RankItem | null>(
     () =>
       !inspectedRecord && inspectItemId !== null && activeList
@@ -1632,8 +1781,19 @@ export function TrendsView() {
                   const isRunning = w.status === 'running';
                   const isErr = w.status === 'error';
                   const isOpen = Boolean(expandedWindIds[w.id]);
-                  const toggleOpen = () =>
-                    setExpandedWindIds((prev) => ({ ...prev, [w.id]: !prev[w.id] }));
+                  const toggleOpen = () => {
+                    const willOpen = !isOpen;
+                    setExpandedWindIds((prev) => ({ ...prev, [w.id]: willOpen }));
+                    if (willOpen && !w.report_md && w.status === 'completed') {
+                      trendsApi
+                        .getWindReport(w.id)
+                        .then((full) => {
+                          if (!mountedRef.current) return;
+                          setWindReports((prev) => prev.map((item) => (item.id === full.id ? full : item)));
+                        })
+                        .catch(() => {});
+                    }
+                  };
                   const isEditing = editingWindId === w.id;
                   const platName =
                     w.platform === 'qidian' ? '起点中文网' : w.platform === 'fanqie' ? '番茄小说' : '自定义';
@@ -1819,6 +1979,16 @@ export function TrendsView() {
                     </div>
                   );
                 })}
+                {windReportsHasMore && (
+                  <button
+                    type="button"
+                    disabled={loadingMoreWindReports}
+                    onClick={loadMoreWindReports}
+                    className="w-full rounded-xl border border-slate-800 bg-slate-900 py-2 text-xs text-slate-300 hover:bg-slate-800 hover:text-slate-100 disabled:opacity-50 transition cursor-pointer"
+                  >
+                    {loadingMoreWindReports ? '加载中...' : '加载更多风向报告'}
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -2321,6 +2491,16 @@ export function TrendsView() {
                     </div>
                   );
                 })}
+                {bookReportsHasMore && (
+                  <button
+                    type="button"
+                    disabled={loadingMoreBookReports}
+                    onClick={loadMoreBookReports}
+                    className="w-full rounded-xl border border-slate-800 bg-slate-900 py-2 text-xs text-slate-300 hover:bg-slate-800 hover:text-slate-100 disabled:opacity-50 transition cursor-pointer"
+                  >
+                    {loadingMoreBookReports ? '加载中...' : '加载更多拆解报告'}
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -3627,6 +3807,7 @@ export function TrendsView() {
                         setActiveList(l);
                         setSelectedIds([]);
                         setReport(l.trend_report || null);
+                        if (l.items.length === 0 && listItemCount(l) > 0) void ensureRankListFull(l);
                         setSourceName(l.source_name);
                         setUrl(l.url);
                         activeUrlRef.current = l.url;
@@ -3669,11 +3850,21 @@ export function TrendsView() {
                         </button>
                       </div>
                       <div className="text-[10px] text-slate-500 tabular-nums">
-                        {l.items.length} 本书 · {l.created_at}
+                        {listItemCount(l)} 本书 · {l.created_at}
                       </div>
                     </div>
                   );
                 })
+              )}
+              {listsHasMore && (
+                <button
+                  type="button"
+                  disabled={loadingMoreLists}
+                  onClick={loadMoreLists}
+                  className="w-full rounded-xl border border-slate-800 bg-slate-950/60 py-1.5 text-[11px] text-slate-300 hover:bg-slate-900 hover:text-slate-100 disabled:opacity-50 transition cursor-pointer"
+                >
+                  {loadingMoreLists ? '加载中...' : '加载更多历史榜单'}
+                </button>
               )}
             </div>
           </div>

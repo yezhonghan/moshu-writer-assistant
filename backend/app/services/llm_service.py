@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 import hashlib
 import inspect
 import io
+import ipaddress
 import json
 import logging
 from pathlib import Path
@@ -14,6 +15,7 @@ import random
 import threading
 import time
 from typing import Any, AsyncGenerator, Dict, List, Literal, Optional, Tuple
+from urllib.parse import urlparse
 from weakref import WeakKeyDictionary
 import httpx
 import numpy as np
@@ -265,17 +267,19 @@ def _schedule_client_close(client: AsyncOpenAI) -> None:
         pass
 
 
+async def _strip_local_auth_hook(request: httpx.Request) -> None:
+    request.headers.pop("authorization", None)
+
+
 def _get_pooled_client(api_key: str, base_url: str, timeout: float = 120.0) -> AsyncOpenAI:
     key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
     pool_key = (key_hash, base_url.rstrip("/"))
     client = _CLIENT_POOL.get(pool_key)
     if client is None:
-        client = AsyncOpenAI(
-            api_key=api_key,
-            base_url=base_url,
-            timeout=timeout,
-            max_retries=0,
-        )
+        client_kw: Dict[str, Any] = {"api_key": api_key, "base_url": base_url, "timeout": timeout, "max_retries": 0}
+        if is_local_llm_url(base_url) and api_key == "ollama":
+            client_kw["http_client"] = httpx.AsyncClient(timeout=timeout, event_hooks={"request": [_strip_local_auth_hook]})
+        client = AsyncOpenAI(**client_kw)
         if len(_CLIENT_POOL) >= 16:
             evicted = _CLIENT_POOL.pop(next(iter(_CLIENT_POOL)))
             _schedule_client_close(evicted)
@@ -329,6 +333,36 @@ ModelTier = Literal["architect", "writer", "fast"]
 _logger = logging.getLogger(__name__)
 
 
+def is_local_llm_url(base_url: str) -> bool:
+    """Return True for loopback/LAN local inference endpoints (Ollama / LM Studio / vLLM / llama.cpp)."""
+    raw = (base_url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+        host = (parsed.hostname or "").strip().lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    if host in {"localhost", "127.0.0.1", "0.0.0.0", "::1"} or host.endswith((".local", ".lan", ".home")):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or ip.is_private
+    except ValueError:
+        return False
+
+
+def is_local_tier_configured(
+    tier: ModelTier = "writer",
+    settings: Optional[Dict[str, str]] = None,
+) -> bool:
+    cfg = settings if settings is not None else load_settings()
+    _, base_url, _ = _resolve_tier_endpoint(cfg, tier=tier)
+    return is_local_llm_url(base_url)
+
+
 def _resolve_tier_endpoint(
     settings: Dict[str, str],
     tier: ModelTier = "writer",
@@ -351,6 +385,8 @@ def _resolve_tier_endpoint(
         api_key = default_key
         base_url = default_url
         model = default_model
+    if not api_key and is_local_llm_url(base_url):
+        api_key = "ollama"
     return api_key, base_url, model
 
 
@@ -362,17 +398,20 @@ def _get_llm_client(
     api_key, base_url, model = _resolve_tier_endpoint(settings, tier=tier, use_fast=use_fast)
     if not api_key:
         raise ValueError("尚未配置 LLM API Key，请先在「模型设置」中填写。")
-    return _get_pooled_client(api_key=api_key, base_url=base_url), model
+    timeout = 300.0 if is_local_llm_url(base_url) else 120.0
+    return _get_pooled_client(api_key=api_key, base_url=base_url, timeout=timeout), model
 
 
 def _get_embedding_client(settings: Dict[str, str]) -> AsyncOpenAI:
+    base_url = settings.get("embedding_base_url", "https://api.openai.com/v1").strip()
     api_key = (
         settings.get("embedding_api_key", "").strip()
         or settings.get("llm_api_key", "").strip()
     )
+    if not api_key and is_local_llm_url(base_url):
+        api_key = "ollama"
     if not api_key:
         raise ValueError("使用 API Embedding 模式需要配置 Embedding API Key 或 LLM API Key。")
-    base_url = settings.get("embedding_base_url", "https://api.openai.com/v1").strip()
     return _get_pooled_client(api_key=api_key, base_url=base_url, timeout=60.0)
 
 
@@ -1525,38 +1564,133 @@ async def _prepare_web_search(
     return messages, {}, {"enabled": False, "provider": "unsupported", "hits": 0, "sources": []}
 
 
+LOCAL_LLM_CTX_LIMIT_DEFAULT = 12288
+_DEFAULT_LOCAL_QWEN_PROFILES: Dict[str, Dict[str, Any]] = {
+    "prose": {"temperature": 0.90, "top_p": 0.95, "presence_penalty": 0.40, "repeat_penalty": 1.08, "max_tokens_default": 2200, "max_tokens_max": 3000},
+    "outline": {"temperature": 0.82, "top_p": 0.92, "presence_penalty": 0.45, "repeat_penalty": 1.08, "max_tokens_default": 3200, "max_tokens_max": 4000},
+    "setting": {"temperature": 0.78, "top_p": 0.90, "presence_penalty": 0.40, "repeat_penalty": 1.08, "max_tokens_default": 2600, "max_tokens_max": 3200},
+    "polish": {"temperature": 0.70, "top_p": 0.90, "presence_penalty": 0.30, "repeat_penalty": 1.05, "max_tokens_default": 1800, "max_tokens_max": 3000},
+    "dialogue": {"temperature": 0.92, "top_p": 0.95, "presence_penalty": 0.50, "repeat_penalty": 1.10, "max_tokens_default": 1000, "max_tokens_max": 1200},
+}
+
+
+def _load_local_qwen_profiles() -> Dict[str, Dict[str, Any]]:
+    """Load local Qwen sampling profiles from shared/engine_rules.json with safe defaults."""
+    profiles = {k: dict(v) for k, v in _DEFAULT_LOCAL_QWEN_PROFILES.items()}
+    try:
+        rules_path = Path(__file__).resolve().parents[3] / "shared" / "engine_rules.json"
+        if rules_path.exists():
+            data = json.loads(rules_path.read_text(encoding="utf-8"))
+            cfg = data.get("local_qwen_sampling_profiles") if isinstance(data, dict) else None
+            raw_profiles = cfg.get("profiles") if isinstance(cfg, dict) else None
+            if isinstance(raw_profiles, dict):
+                for task_key, fallback_vals in profiles.items():
+                    override = raw_profiles.get(task_key)
+                    if isinstance(override, dict):
+                        for field, default_val in fallback_vals.items():
+                            if override.get(field) is not None:
+                                fallback_vals[field] = type(default_val)(override[field])
+    except Exception:
+        pass
+    return profiles
+
+
+_LOCAL_QWEN_PROFILES: Dict[str, Dict[str, Any]] = _load_local_qwen_profiles()
+
+
+def classify_local_sampling_task(scene: str = "") -> str:
+    s = (scene or "").strip().lower()
+    if any(k in s for k in ("dialogue", "voice")):
+        return "dialogue"
+    if any(k in s for k in ("rewrite", "polish", "de_ai", "patch", "refine", "repair")):
+        return "polish"
+    if any(k in s for k in ("world", "character", "asset", "entity", "architect", "lore")):
+        return "setting"
+    if any(k in s for k in ("outline", "beat_plan", "audit", "director_plan", "summary", "plan", "beat_sheet")):
+        return "outline"
+    return "prose"
+
+
+def apply_local_sampling_and_ctx_guard(
+    kwargs: Dict[str, Any],
+    messages: List[Dict[str, str]],
+    *,
+    scene: str = "",
+    settings: Optional[Dict[str, str]] = None,
+    top_p: Optional[float] = None,
+    repeat_penalty: Optional[float] = None,
+    seed: Optional[int] = None,
+) -> Dict[str, Any]:
+    cfg = settings or {}
+    task = classify_local_sampling_task(scene)
+    prof = _LOCAL_QWEN_PROFILES[task]
+    is_probe = "settings.test" in (scene or "").lower()
+    if not is_probe:
+        temp = float(kwargs.get("temperature") if kwargs.get("temperature") is not None else prof["temperature"])
+        if temp < 0.70:
+            temp = float(prof["temperature"])
+        kwargs["temperature"] = temp
+        kwargs["top_p"] = float(top_p if top_p is not None else prof["top_p"])
+        pp = kwargs.get("presence_penalty")
+        if pp is None or float(pp) <= 0:
+            kwargs["presence_penalty"] = float(prof["presence_penalty"])
+        else:
+            kwargs["presence_penalty"] = float(pp)
+        kwargs.pop("frequency_penalty", None)
+        rp = float(repeat_penalty if repeat_penalty is not None else prof["repeat_penalty"])
+        eb = dict(kwargs.get("extra_body") or {})
+        eb["repeat_penalty"] = rp
+        eb["repeat_last_n"] = 256
+        kwargs["extra_body"] = eb
+    elif top_p is not None:
+        kwargs["top_p"] = float(top_p)
+    if seed is not None and int(seed) >= 0:
+        kwargs["seed"] = int(seed)
+    try:
+        ctx_limit = int(cfg.get("local_llm_ctx_limit") or LOCAL_LLM_CTX_LIMIT_DEFAULT)
+    except Exception:
+        ctx_limit = LOCAL_LLM_CTX_LIMIT_DEFAULT
+    prompt_est = _estimate_messages_tokens(messages)
+    avail = max(256, ctx_limit - prompt_est - 128)
+    req_max = int(kwargs.get("max_tokens") or prof["max_tokens_default"])
+    if not is_probe:
+        req_max = min(req_max, int(prof["max_tokens_max"]))
+    kwargs["max_tokens"] = min(req_max, avail)
+    return kwargs
+
+
 def _downgrade_extra_body_on_error(call_kwargs: Dict[str, Any], err_low: str) -> bool:
     extra = call_kwargs.get("extra_body")
     if not isinstance(extra, dict) or not extra:
         return False
-    has_search = ("enable_search" in extra) or ("search_options" in extra)
-    if has_search and (
-        "enable_search" in err_low
-        or "search_options" in err_low
-        or "search" in err_low
-        or "unknown parameter" in err_low
-        or "unrecognized" in err_low
-        or "extra_body" in err_low
-        or "400" in err_low
-    ):
+    def _apply_updated(keys_to_pop):
         updated = dict(extra)
-        updated.pop("enable_search", None)
-        updated.pop("search_options", None)
+        removed = False
+        for k in keys_to_pop:
+            if k in updated:
+                updated.pop(k, None)
+                removed = True
+        if not removed:
+            return False
         if updated:
             call_kwargs["extra_body"] = updated
         else:
             call_kwargs.pop("extra_body", None)
         return True
-    if (
-        "thinking" in err_low
-        or "enable_thinking" in err_low
-        or "extra_body" in err_low
-        or "unknown parameter" in err_low
-        or "unrecognized" in err_low
-        or "400" in err_low
-    ):
-        call_kwargs.pop("extra_body", None)
-        return True
+    has_thinking = ("enable_thinking" in extra) or ("thinking" in extra)
+    if has_thinking and any(k in err_low for k in ("enable_thinking", "thinking")):
+        return _apply_updated(("enable_thinking", "thinking"))
+    has_repeat = ("repeat_penalty" in extra) or ("repeat_last_n" in extra)
+    if has_repeat and ("repeat_penalty" in err_low or "repeat_last_n" in err_low):
+        return _apply_updated(("repeat_penalty", "repeat_last_n"))
+    has_search = ("enable_search" in extra) or ("search_options" in extra)
+    if has_search and any(k in err_low for k in ("enable_search", "search_options", "unknown parameter", "unrecognized")):
+        return _apply_updated(("enable_search", "search_options"))
+    if any(k in err_low for k in ("extra_body", "unknown parameter", "unrecognized")):
+        if has_thinking:
+            return _apply_updated(("enable_thinking", "thinking"))
+        if has_repeat:
+            return _apply_updated(("repeat_penalty", "repeat_last_n"))
     return False
 
 
@@ -1569,6 +1703,9 @@ async def chat_completion(
     json_mode: bool = False,
     frequency_penalty: Optional[float] = None,
     presence_penalty: Optional[float] = None,
+    top_p: Optional[float] = None,
+    repeat_penalty: Optional[float] = None,
+    seed: Optional[int] = None,
     scene: str = "",
     scene_detail: str = "",
     enable_web_search: Optional[bool] = None,
@@ -1603,14 +1740,22 @@ async def chat_completion(
         kwargs["frequency_penalty"] = frequency_penalty
     if presence_penalty is not None:
         kwargs["presence_penalty"] = presence_penalty
+    if top_p is not None:
+        kwargs["top_p"] = top_p
+    if seed is not None and int(seed) >= 0:
+        kwargs["seed"] = int(seed)
     thinking_extra, _ = _resolve_thinking_control(model, effective_tier, settings)
     merged_extra: Dict[str, Any] = {}
     if thinking_extra:
         merged_extra.update(thinking_extra)
     if search_extra:
         merged_extra.update(search_extra)
+    if repeat_penalty is not None:
+        merged_extra["repeat_penalty"] = repeat_penalty
     if merged_extra:
         kwargs["extra_body"] = merged_extra
+    if is_local_llm_url(base_url):
+        apply_local_sampling_and_ctx_guard(kwargs, eff_messages, scene=eff_scene, settings=settings, top_p=top_p, repeat_penalty=repeat_penalty, seed=seed)
 
     sem = _get_tier_semaphore(effective_tier)
     async with sem:
@@ -1684,7 +1829,7 @@ async def chat_completion(
                 # Gracefully downgrade if upstream proxy/reasoning model rejects penalty params
                 if (
                     ("frequency_penalty" in kwargs or "presence_penalty" in kwargs)
-                    and ("penalty" in err_low or "unsupported" in err_low or "400" in err_low)
+                    and ("frequency_penalty" in err_low or "presence_penalty" in err_low or "unknown parameter" in err_low or "unsupported" in err_low)
                 ):
                     kwargs.pop("frequency_penalty", None)
                     kwargs.pop("presence_penalty", None)
@@ -2355,6 +2500,9 @@ async def stream_chat_completion(
     strip_think: bool = True,
     frequency_penalty: Optional[float] = None,
     presence_penalty: Optional[float] = None,
+    top_p: Optional[float] = None,
+    repeat_penalty: Optional[float] = None,
+    seed: Optional[int] = None,
     scene: str = "",
     scene_detail: str = "",
     enable_web_search: Optional[bool] = None,
@@ -2394,13 +2542,21 @@ async def stream_chat_completion(
         kwargs["frequency_penalty"] = frequency_penalty
     if presence_penalty is not None:
         kwargs["presence_penalty"] = presence_penalty
+    if top_p is not None:
+        kwargs["top_p"] = top_p
+    if seed is not None and int(seed) >= 0:
+        kwargs["seed"] = int(seed)
     merged_extra: Dict[str, Any] = {}
     if thinking_extra:
         merged_extra.update(thinking_extra)
     if search_extra:
         merged_extra.update(search_extra)
+    if repeat_penalty is not None:
+        merged_extra["repeat_penalty"] = repeat_penalty
     if merged_extra:
         kwargs["extra_body"] = merged_extra
+    if is_local_llm_url(base_url):
+        apply_local_sampling_and_ctx_guard(kwargs, eff_messages, scene=eff_scene, settings=settings, top_p=top_p, repeat_penalty=repeat_penalty, seed=seed)
 
     async def _open_stream(call_kwargs: Dict[str, Any]) -> Any:
         for attempt in range(5):
@@ -2410,7 +2566,7 @@ async def stream_chat_completion(
                 err_low = str(exc).lower()
                 if (
                     ("frequency_penalty" in call_kwargs or "presence_penalty" in call_kwargs)
-                    and ("penalty" in err_low or "unsupported" in err_low or "400" in err_low)
+                    and ("frequency_penalty" in err_low or "presence_penalty" in err_low or "unknown parameter" in err_low or "unsupported" in err_low)
                 ):
                     call_kwargs.pop("frequency_penalty", None)
                     call_kwargs.pop("presence_penalty", None)

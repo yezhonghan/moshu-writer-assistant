@@ -1,12 +1,46 @@
+from collections import OrderedDict
+import copy
 from datetime import datetime, timezone
 import json
 import re
+import threading
 from typing import Any, Dict, Optional, Literal
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from ..database import db_session
+
+_PROJECT_ANALYSIS_CACHE_MAX = 32
+_PROJECT_ANALYSIS_CACHE: "OrderedDict[tuple[Any, ...], dict[str, Any]]" = OrderedDict()
+_PROJECT_ANALYSIS_CACHE_LOCK = threading.Lock()
+
+
+def _analysis_cache_get(key: tuple[Any, ...]) -> Optional[dict[str, Any]]:
+    with _PROJECT_ANALYSIS_CACHE_LOCK:
+        hit = _PROJECT_ANALYSIS_CACHE.get(key)
+        if hit is None:
+            return None
+        _PROJECT_ANALYSIS_CACHE.move_to_end(key)
+        return copy.deepcopy(hit)
+
+
+def _analysis_cache_set(key: tuple[Any, ...], value: dict[str, Any]) -> None:
+    with _PROJECT_ANALYSIS_CACHE_LOCK:
+        _PROJECT_ANALYSIS_CACHE[key] = copy.deepcopy(value)
+        _PROJECT_ANALYSIS_CACHE.move_to_end(key)
+        while len(_PROJECT_ANALYSIS_CACHE) > _PROJECT_ANALYSIS_CACHE_MAX:
+            _PROJECT_ANALYSIS_CACHE.popitem(last=False)
+
+
+def _clear_project_analysis_cache(project_id: Optional[int] = None) -> None:
+    with _PROJECT_ANALYSIS_CACHE_LOCK:
+        if project_id is None:
+            _PROJECT_ANALYSIS_CACHE.clear()
+            return
+        stale = [k for k in _PROJECT_ANALYSIS_CACHE.keys() if len(k) > 1 and k[1] == project_id]
+        for k in stale:
+            _PROJECT_ANALYSIS_CACHE.pop(k, None)
 from ..services.rag_service import decode_text_bytes, split_into_chapters
 from ..models import (
     AssetGenerateRequest,
@@ -92,20 +126,25 @@ def create_project(payload: ProjectCreate):
 
 
 @router.get("/gacha-history")
-def list_gacha_history():
+def list_gacha_history(limit: int = 20, offset: int = 0):
+    safe_limit = max(1, min(100, int(limit)))
+    safe_offset = max(0, int(offset))
     with db_session() as conn:
         rows = conn.execute(
-            "SELECT * FROM gacha_history ORDER BY id DESC LIMIT 40"
+            "SELECT * FROM gacha_history ORDER BY id DESC LIMIT ? OFFSET ?",
+            (safe_limit, safe_offset),
         ).fetchall()
     out = []
     for r in rows:
         d = dict(r)
+        raw_tags = d.pop("tags_json", None)
+        raw_props = d.pop("proposals_json", None)
         try:
-            d["tags"] = json.loads(d.get("tags_json") or "[]")
+            d["tags"] = json.loads(raw_tags or "[]")
         except Exception:
             d["tags"] = []
         try:
-            d["proposals"] = json.loads(d.get("proposals_json") or "[]")
+            d["proposals"] = json.loads(raw_props or "[]")
         except Exception:
             d["proposals"] = []
         out.append(d)
@@ -359,16 +398,78 @@ def get_chapter_elements(project_id: int, chapter_id: int):
         raise HTTPException(status_code=404, detail=str(exc))
 
 
+
+@router.get("/{project_id}/chapters/meta")
+def get_project_chapters_meta(project_id: int, limit: int = 0, offset: int = 0):
+    """Lightweight chapter metadata list without full content/outline/summary bodies."""
+    with db_session() as conn:
+        exists = conn.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail="小说项目不存在")
+        rows = conn.execute(
+            """
+            SELECT
+                id,
+                project_id,
+                chapter_num,
+                title,
+                word_count,
+                'draft' AS status,
+                COALESCE(is_locked, 0) AS is_locked,
+                COALESCE(outline_locked, 0) AS outline_locked,
+                NULL AS de_ai_score,
+                updated_at,
+                CASE WHEN content IS NOT NULL AND LENGTH(TRIM(content)) > 0 THEN 1 ELSE 0 END AS has_content,
+                CASE WHEN outline IS NOT NULL AND LENGTH(TRIM(outline)) > 0 THEN 1 ELSE 0 END AS has_outline,
+                CASE WHEN summary IS NOT NULL AND LENGTH(TRIM(summary)) > 0 THEN 1 ELSE 0 END AS has_summary,
+                COALESCE(LENGTH(content), 0) AS content_len,
+                COALESCE(LENGTH(outline), 0) AS outline_len,
+                COALESCE(LENGTH(summary), 0) AS summary_len
+            FROM chapters
+            WHERE project_id = ?
+            ORDER BY chapter_num ASC, id ASC
+            """ + (" LIMIT ? OFFSET ?" if limit and limit > 0 else ""),
+            (project_id, max(1, min(500, int(limit))), max(0, int(offset))) if limit and limit > 0 else (project_id,),
+        ).fetchall()
+    result = []
+    for r in rows:
+        d = dict(r)
+        d["has_content"] = bool(d["has_content"])
+        d["has_outline"] = bool(d["has_outline"])
+        d["has_summary"] = bool(d["has_summary"])
+        d["is_locked"] = bool(d["is_locked"])
+        d["outline_locked"] = bool(d["outline_locked"])
+        result.append(d)
+    return result
+
+
+@router.get("/{project_id}/chapters/{chapter_id}")
+def get_chapter_detail(project_id: int, chapter_id: int):
+    """Fetch a single chapter's full text/outline/summary on demand."""
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT * FROM chapters WHERE project_id = ? AND id = ?",
+            (project_id, chapter_id),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="章节不存在")
+    return dict(row)
+
+
 @router.get("/{project_id}")
-def get_project(project_id: int):
+def get_project(project_id: int, include_chapters: bool = True):
     with db_session() as conn:
         row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="小说项目不存在")
-        chapters = conn.execute(
-            "SELECT * FROM chapters WHERE project_id = ? ORDER BY chapter_num ASC",
-            (project_id,),
-        ).fetchall()
+        chapters = (
+            conn.execute(
+                "SELECT * FROM chapters WHERE project_id = ? ORDER BY chapter_num ASC",
+                (project_id,),
+            ).fetchall()
+            if include_chapters
+            else []
+        )
         bench_title = ""
         bench_id = int(row["benchmark_report_id"] or 0) if "benchmark_report_id" in row.keys() else 0
         if bench_id > 0:
@@ -1044,8 +1145,8 @@ async def generate_chapter_outline(project_id: int, payload: ChapterOutlineGener
 @router.post("/{project_id}/chapters/batch-outlines")
 async def generate_batch_chapter_outlines(project_id: int, payload: BatchChapterOutlineRequest):
     """Continuous serialized arc planner: generate 2-10 cohesive chapter outlines with pacing wave & optionally persist them."""
-    from ..services.moshu_service import build_batch_chapter_outlines_messages
-    from ..services.llm_service import chat_completion_json
+    from ..services.moshu_service import build_batch_chapter_outlines_messages, build_chapter_outline_messages
+    from ..services.llm_service import chat_completion, chat_completion_json
     from ..services.memory_service import collect_permanent_foreshadows, load_benchmark_pacing_guide
 
     with db_session() as conn:
@@ -1126,6 +1227,79 @@ async def generate_batch_chapter_outlines(project_id: int, payload: BatchChapter
         raise HTTPException(status_code=400, detail="未能解析出连续章纲规划，请重试")
 
     arc_theme = str(data.get("arc_theme") or "").strip()
+    def _extract_outline_text(it: Dict[str, Any]) -> str:
+        raw_out = it.get("outline") or it.get("summary") or it.get("content") or ""
+        if isinstance(raw_out, list):
+            return "\n".join(str(x).strip() for x in raw_out if str(x).strip())
+        return str(raw_out).strip()
+
+    raw_items = [it for it in data["chapters"] if isinstance(it, dict) and _extract_outline_text(it)][: payload.count]
+    expected_nums = list(range(payload.start_chapter, payload.start_chapter + payload.count))
+    if len(raw_items) == payload.count:
+        normalized_items = [
+            {**it, "chapter_num": expected_nums[i], "outline": _extract_outline_text(it)}
+            for i, it in enumerate(raw_items)
+        ]
+    else:
+        by_num: Dict[int, Dict[str, Any]] = {}
+        leftover: List[Dict[str, Any]] = []
+        for it in raw_items:
+            it_norm = {**it, "outline": _extract_outline_text(it)}
+            try:
+                cn = int(it.get("chapter_num") or 0)
+            except Exception:
+                cn = 0
+            if cn in expected_nums and cn not in by_num:
+                by_num[cn] = it_norm
+            else:
+                leftover.append(it_norm)
+        for miss in expected_nums:
+            if miss not in by_num and leftover:
+                by_num[miss] = leftover.pop(0)
+        # Backfill any genuinely skipped/empty chapter via plain-Markdown single-chapter outline generator (capped at 3 calls)
+        still_missing = [n for n in expected_nums if n not in by_num][:3]
+        for miss_num in still_missing:
+            so_far_sums = "\n".join(
+                f"第{k}章《{by_num[k].get('title', '')}》：{str(by_num[k].get('outline') or '')[:180]}"
+                for k in sorted(by_num)
+                if k < miss_num
+            )
+            eff_prev = (prev_summaries + "\n" + so_far_sums).strip()
+            try:
+                fill_msgs = build_chapter_outline_messages(
+                    project=project,
+                    chapter_num=miss_num,
+                    title_hint="",
+                    extra_instruction=payload.extra_instruction,
+                    prev_summaries=eff_prev,
+                    volume_memory=volume_memory,
+                    open_foreshadows=open_foreshadows,
+                    ledger_text=ledger_text,
+                    benchmark_guide=benchmark_guide,
+                    entities_state_text=entities_state_text,
+                )
+                fill_raw = await chat_completion(
+                    fill_msgs,
+                    temperature=0.55,
+                    tier="architect",
+                    scene="project.batch_chapter_outlines",
+                    scene_detail=f"补全第{miss_num}章",
+                )
+                fill_txt = re.sub(r"<think>[\s\S]*?</think>", "", str(fill_raw or ""), flags=re.IGNORECASE).strip()
+                if fill_txt:
+                    t_m = re.search(r"《([^》\n]{1,40})》", fill_txt)
+                    parsed_title = t_m.group(1).strip() if t_m else f"第{miss_num}章"
+                    by_num[miss_num] = {
+                        "chapter_num": miss_num,
+                        "title": parsed_title,
+                        "pacing_role": "冲突推进",
+                        "tension_score": 7,
+                        "outline": fill_txt,
+                    }
+            except Exception:
+                pass
+        normalized_items = [{**by_num[k], "chapter_num": k} for k in sorted(by_num)]
+
     planned: List[Dict] = []
     created_chapters: List[int] = []
     updated_chapters: List[int] = []
@@ -1134,7 +1308,7 @@ async def generate_batch_chapter_outlines(project_id: int, payload: BatchChapter
     now = datetime.now().isoformat(timespec="seconds")
 
     with db_session() as conn:
-        for idx, item in enumerate(data["chapters"][: payload.count]):
+        for idx, item in enumerate(normalized_items):
             if not isinstance(item, dict):
                 continue
             ch_num = int(item.get("chapter_num") or (payload.start_chapter + idx))
@@ -2152,6 +2326,8 @@ async def repair_chapter_audit(project_id: int, chapter_id: int, payload: Option
             raise HTTPException(status_code=400, detail="章节正文为空")
         proj = conn.execute("SELECT genre FROM projects WHERE id = ?", (project_id,)).fetchone()
         genre = str((proj["genre"] if proj else "") or "")
+        ent_rows = conn.execute("SELECT name FROM entities WHERE project_id = ?", (project_id,)).fetchall()
+        ignore_terms = [str(r["name"] or "").strip() for r in ent_rows if str(r["name"] or "").strip()]
         issues = req.consistency_issues
         if issues is None:
             row = conn.execute("SELECT content_json FROM ai_history WHERE kind = ? AND project_id = ? AND chapter_id = ? ORDER BY id DESC LIMIT 1", ("close_loop", project_id, chapter_id)).fetchone()
@@ -2185,6 +2361,32 @@ async def repair_chapter_audit(project_id: int, chapter_id: int, payload: Option
     proposed = proposed[: req.max_patches]
     patched_content, patch_details = apply_non_overlapping_surgical_patches(content, proposed)
     applied_patches = [p for p in patch_details if p.get("applied")]
+    if applied_patches and patched_content:
+        from ..services.moshu_service import dedupe_beat_repetition, run_de_ai_check
+        from ..services.prose_postprocess import balance_paragraphs_lossless
+        from .writer import _run_beat_de_ai_gate
+        patched_content = dedupe_beat_repetition(patched_content)
+        patched_content = balance_paragraphs_lossless(
+            patched_content,
+            max_chars=96,
+            target_min=36,
+            target_max=56,
+            merge_choppy_runs=True,
+        )
+        pre_deai = run_de_ai_check(content, ignore_terms=ignore_terms)
+        post_deai = run_de_ai_check(patched_content, ignore_terms=ignore_terms)
+        pre_score = int(pre_deai.get("score", 100))
+        post_score = int(post_deai.get("score", 100))
+        pre_hits = int(pre_deai.get("total_hit_count", 0))
+        post_hits = int(post_deai.get("total_hit_count", 0))
+        if post_hits > pre_hits or (post_score < 90 and post_score < pre_score) or post_score <= pre_score - 6:
+            patched_content, _deai_score, _deai_n, _deai_rep = await _run_beat_de_ai_gate(
+                patched_content,
+                enabled=True,
+                platform_style="fanqie_fast",
+                ignore_terms=ignore_terms,
+                track_label=genre,
+            )
     skipped_count = len(proposed) - len(applied_patches)
     preservation_ratio = round(difflib.SequenceMatcher(None, content, patched_content).ratio(), 4) if content else 1.0
     applied_to_chapter = False
@@ -2212,12 +2414,23 @@ async def repair_chapter_audit(project_id: int, chapter_id: int, payload: Option
 
 
 @router.get("/{project_id}/chapters/{chapter_id}/versions")
-def list_chapter_versions(project_id: int, chapter_id: int):
+def list_chapter_versions(project_id: int, chapter_id: int, include_content: bool = True):
     with db_session() as conn:
-        rows = conn.execute(
-            "SELECT * FROM chapter_versions WHERE chapter_id = ? ORDER BY id DESC LIMIT 15",
-            (chapter_id,),
-        ).fetchall()
+        if include_content:
+            rows = conn.execute(
+                "SELECT * FROM chapter_versions WHERE chapter_id = ? ORDER BY id DESC LIMIT 15",
+                (chapter_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, chapter_id, label, created_at, COALESCE(LENGTH(content), 0) AS content_len
+                FROM chapter_versions
+                WHERE chapter_id = ?
+                ORDER BY id DESC LIMIT 15
+                """,
+                (chapter_id,),
+            ).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -2226,6 +2439,18 @@ def get_pacing_radar(project_id: int):
     from ..services.rag_service import detect_structural_patterns
 
     with db_session() as conn:
+        ch_sig = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(SUM(LENGTH(content)), 0), COALESCE(SUM(LENGTH(outline)), 0) FROM chapters WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+        ent_sig = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM entities WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+        cache_key = ("pacing_radar", project_id, tuple(ch_sig), tuple(ent_sig))
+        cached = _analysis_cache_get(cache_key)
+        if cached is not None:
+            return cached
         chapters = conn.execute(
             "SELECT id, chapter_num, title, outline, content, summary, word_count FROM chapters WHERE project_id = ? ORDER BY chapter_num ASC",
             (project_id,),
@@ -2258,12 +2483,14 @@ def get_pacing_radar(project_id: int):
             f"第 {streak_start_ch}–{chapters[-1]['chapter_num']} 章（连续 {dry_streak} 章）未检测到明显爽点或冲突结构，存在水文卡文风险"
         )
 
-    return {
+    payload = {
         "total_chapters": len(chapters),
         "total_words": sum(c["word_count"] for c in chapters),
         "open_foreshadows": [dict(f) for f in open_foreshadows],
         "warnings": warnings,
     }
+    _analysis_cache_set(cache_key, payload)
+    return payload
 
 
 # --- GraphRAG Relations & Visual Graph ---
@@ -2692,8 +2919,24 @@ def get_story_analytics(project_id: int):
     from ..services.rag_service import analyze_chunk_local
 
     with db_session() as conn:
+        ch_sig = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(SUM(LENGTH(CAST(COALESCE(content, '') AS BLOB))), 0), COALESCE(SUM(COALESCE(word_count, 0)), 0), COALESCE(SUM(CASE WHEN TRIM(COALESCE(summary, '')) != '' THEN 1 ELSE 0 END), 0), COALESCE(MAX(id), 0) FROM chapters WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+        ent_sig = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(SUM(CASE WHEN category = '伏笔' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN category = '伏笔' AND status = '已回收' THEN 1 ELSE 0 END), 0) FROM entities WHERE project_id = ? AND COALESCE(is_archived, 0) = 0",
+            (project_id,),
+        ).fetchone()
+        led_sig = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM ledger_items WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+        cache_key = ("analytics", project_id, tuple(ch_sig), tuple(ent_sig), tuple(led_sig))
+        cached = _analysis_cache_get(cache_key)
+        if cached is not None:
+            return cached
         chapters = conn.execute(
-            "SELECT chapter_num, title, content, word_count, summary FROM chapters WHERE project_id = ? ORDER BY chapter_num ASC",
+            "SELECT id, chapter_num, title, content, word_count, summary FROM chapters WHERE project_id = ? ORDER BY chapter_num ASC",
             (project_id,),
         ).fetchall()
         entities = conn.execute(
@@ -2714,6 +2957,7 @@ def get_story_analytics(project_id: int):
             thrill_hits = len(re.findall(r"(震惊|骇然|打脸|突破|斩|轰|反杀|获得|底牌)", txt))
             chapter_stats.append(
                 {
+                    "id": ch["id"],
                     "chapter_num": ch["chapter_num"],
                     "title": ch["title"],
                     "word_count": ch["word_count"],
@@ -2726,6 +2970,7 @@ def get_story_analytics(project_id: int):
         else:
             chapter_stats.append(
                 {
+                    "id": ch["id"],
                     "chapter_num": ch["chapter_num"],
                     "title": ch["title"],
                     "word_count": 0,
@@ -2766,7 +3011,7 @@ def get_story_analytics(project_id: int):
             f"第 {streak_start}–{chapter_stats[-1]['chapter_num']} 章（连续 {no_climax_streak} 章）未见高密度爽点爆发，违背「三日一小爽，七日一大爽（大高潮≤14章）」铁律！"
         )
 
-    return {
+    result = {
         "total_chapters": len(chapters),
         "total_words": total_words,
         "total_entities": len(entities),
@@ -2776,6 +3021,8 @@ def get_story_analytics(project_id: int):
         "chapter_stats": chapter_stats,
         "xinghe_alerts": xinghe_alerts,
     }
+    _analysis_cache_set(cache_key, result)
+    return result
 
 
 def _build_relevant_market_context(genre: str, tags: list[str] | None = None, idea: str = "") -> str:
@@ -3876,15 +4123,33 @@ def get_project_pacing_wave(project_id: int):
         ).fetchone()
         if not proj:
             raise HTTPException(status_code=404, detail="项目不存在")
+        ch_sig = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(SUM(LENGTH(CAST(COALESCE(content, '') AS BLOB))), 0), COALESCE(SUM(COALESCE(word_count, 0)), 0), COALESCE(MAX(id), 0) FROM chapters WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+        bench_id = proj["benchmark_report_id"]
+        bench_sig = ("", "")
+        br = None
+        if bench_id:
+            br_meta = conn.execute(
+                "SELECT title, COALESCE(updated_at, '') FROM book_deconstruct_reports WHERE id = ?",
+                (bench_id,),
+            ).fetchone()
+            if br_meta:
+                bench_sig = (br_meta[0] or "", br_meta[1] or "")
+        cache_key = ("pacing_wave", project_id, proj["title"] or "", bench_id or 0, bench_sig, tuple(ch_sig))
+        cached = _analysis_cache_get(cache_key)
+        if cached is not None:
+            return cached
         chs = conn.execute(
             "SELECT id, chapter_num, title, content, word_count, story_day, story_location FROM chapters WHERE project_id = ? ORDER BY chapter_num ASC",
             (project_id,),
         ).fetchall()
         bench = None
-        if proj["benchmark_report_id"]:
+        if bench_id:
             br = conn.execute(
                 "SELECT title, report_json FROM book_deconstruct_reports WHERE id = ?",
-                (proj["benchmark_report_id"],),
+                (bench_id,),
             ).fetchone()
             if br and br["report_json"]:
                 try:
@@ -3941,9 +4206,11 @@ def get_project_pacing_wave(project_id: int):
                 }
             )
 
-    return {
+    result = {
         "project_title": proj["title"],
         "points": points,
         "benchmark": bench,
     }
+    _analysis_cache_set(cache_key, result)
+    return result
 

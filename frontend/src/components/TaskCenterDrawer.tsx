@@ -14,7 +14,7 @@ export function TaskCenterButton() {
 
   const loadTasks = async () => {
     try {
-      const list = await tasksApi.list('all', 30);
+      const list = await tasksApi.list('all', 30, open);
       setTasks(list);
     } catch {
       // ignore transient polling errors

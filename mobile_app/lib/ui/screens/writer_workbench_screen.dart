@@ -69,6 +69,12 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
   bool _searchingRag = false;
   bool _phoneOutlineExpanded = false;
   StreamSubscription<String>? _streamSub;
+  Stopwatch? _genSw;
+  int? _genFirstTokMs;
+  int _genChars = 0;
+  Timer? _speedTicker;
+  String _liveSpeedText = '';
+  String _compactSpeedText = '';
 
   static Future<void>? _pendingFlush;
   Future<void>? _saveInFlight;
@@ -227,6 +233,8 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
   void dispose() {
     ObjectStorageService.instance.syncRevision.removeListener(_onCloudSyncUpdated);
     _streamSub?.cancel();
+    _speedTicker?.cancel();
+    _speedTicker = null;
     _autoSaveTimer?.cancel();
     if (_dirty &&
         _project?.id != null &&
@@ -464,9 +472,35 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
     }
   }
 
+  void _refreshLiveSpeed() {
+    final sw = _genSw;
+    if (sw == null) return;
+    final elapsedMs = sw.elapsedMilliseconds;
+    final secText = '${(elapsedMs / 1000).toStringAsFixed(1)}s';
+    if (_genChars <= 0 || _genFirstTokMs == null) {
+      _liveSpeedText = '等待首字 $secText';
+      _compactSpeedText = secText;
+      return;
+    }
+    final decodeMs = elapsedMs - _genFirstTokMs!;
+    final decodeSec = decodeMs > 250 ? decodeMs / 1000.0 : 0.25;
+    final cps = _genChars / decodeSec;
+    final tps = cps * 0.75; // 统一口径：与 Web streamSpeed.ts 及后端 llm_service.py 一致（tok/s ≈ 字/s × 0.75）
+    _liveSpeedText =
+        '${cps.toStringAsFixed(1)}字/s · ≈${tps.toStringAsFixed(1)} tok/s · $secText';
+    _compactSpeedText = '${cps.toStringAsFixed(0)}字/s · ≈${tps.toStringAsFixed(0)}t/s';
+  }
+
+  void _stopLiveSpeedTracking() {
+    _speedTicker?.cancel();
+    _speedTicker = null;
+    _genSw?.stop();
+  }
+
   Future<void> _runGenerate() async {
     if (_generating) {
       await _streamSub?.cancel();
+      _stopLiveSpeedTracking();
       setState(() => _generating = false);
       return;
     }
@@ -540,6 +574,15 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
       );
     }
 
+    _speedTicker?.cancel();
+    _genSw = Stopwatch()..start();
+    _genFirstTokMs = null;
+    _genChars = 0;
+    _refreshLiveSpeed();
+    _speedTicker = Timer.periodic(const Duration(milliseconds: 250), (_) {
+      if (!mounted || !_generating) return;
+      setState(_refreshLiveSpeed);
+    });
     setState(() {
       _generating = true;
     });
@@ -572,9 +615,15 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
         .listen(
       (token) {
         if (!mounted) return;
+        final sw = _genSw;
+        if (sw != null && _genFirstTokMs == null && token.isNotEmpty) {
+          _genFirstTokMs = sw.elapsedMilliseconds;
+        }
+        _genChars += token.length;
         final nextText = '${targetCtrl.text}$token';
         _dirty = true;
         setState(() {
+          _refreshLiveSpeed();
           targetCtrl.value = TextEditingValue(
             text: nextText,
             selection: TextSelection.collapsed(offset: nextText.length),
@@ -583,10 +632,13 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
       },
       onError: (err) {
         if (!mounted) return;
+        _stopLiveSpeedTracking();
         setState(() => _generating = false);
         _showSnack('生成失败: $err');
       },
       onDone: () async {
+        _stopLiveSpeedTracking();
+        _refreshLiveSpeed();
         if (mounted) {
           setState(() => _generating = false);
         }
@@ -1818,6 +1870,28 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
                     ),
                   ),
                 ),
+                if (_generating && _compactSpeedText.isNotEmpty) ...[
+                  const SizedBox(width: 4),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: AppTheme.emeraldAccent.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(7),
+                      border: Border.all(
+                        color: AppTheme.emeraldAccent.withValues(alpha: 0.35),
+                      ),
+                    ),
+                    child: Text(
+                      _compactSpeedText,
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                        color: AppTheme.emeraldAccent,
+                      ),
+                    ),
+                  ),
+                ],
                 const SizedBox(width: 4),
                 Expanded(
                   child: SingleChildScrollView(
@@ -2529,7 +2603,7 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
                     padding: const EdgeInsets.symmetric(vertical: 12),
                   ),
             icon: Icon(_generating ? Icons.stop : Icons.auto_awesome, size: 18),
-            label: Text(_generating ? '停止生成' : 'AI 流式生成正文'),
+            label: Text(_generating ? '停止生成${_liveSpeedText.isNotEmpty ? ' · $_liveSpeedText' : ''}' : 'AI 流式生成正文'),
           ),
         ],
       ),

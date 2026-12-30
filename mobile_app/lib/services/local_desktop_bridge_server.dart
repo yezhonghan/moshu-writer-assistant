@@ -406,6 +406,11 @@ class LocalDesktopBridgeServer {
       return true;
     }
 
+    if (path == '/api/settings/local-models' && m == 'GET') {
+      final baseUrl = (req.uri.queryParameters['base_url'] ?? 'http://127.0.0.1:11434/v1').trim();
+      await BridgeHttp.sendJson(res, {'ok': true, 'base_url': baseUrl, 'models': const []});
+      return true;
+    }
     if (path == '/api/settings/test' && m == 'POST') {
       final body = await BridgeHttp.readJsonBody(req);
       final tier = (body['tier'] ?? 'writer').toString();

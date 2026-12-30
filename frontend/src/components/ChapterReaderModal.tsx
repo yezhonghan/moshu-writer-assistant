@@ -659,8 +659,14 @@ export function ChapterReaderModal({ target, onClose, onOpenBookDetail }: Props)
       try {
         const list = await tasksApi.list('all', 40);
         if (!active || !mountedRef.current) return;
-        const found = list.find((t) => t.id === tid);
-        if (!found) return;
+        const rawFound = list.find((t) => t.id === tid);
+        if (!rawFound) return;
+        let found = rawFound;
+        if (rawFound.status === 'done' && !rawFound.result && (rawFound as { has_result?: boolean }).has_result) {
+          try {
+            found = await tasksApi.get(rawFound.id);
+          } catch {}
+        }
         setPrefetchTask(found);
         if (found.status === 'done' && prefetchAutoDownloadedRef.current !== tid) {
           prefetchAutoDownloadedRef.current = tid;

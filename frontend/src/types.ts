@@ -774,6 +774,7 @@ export interface RankList {
   trend_report?: string;
   search_meta?: SearchMeta | null;
   items: RankItem[];
+  item_count?: number;
   created_at: string;
 }
 

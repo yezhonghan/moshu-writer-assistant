@@ -1379,6 +1379,32 @@ class BridgeProjectsRagHandler {
           });
           return true;
         }
+        if (segs.length == 5 && segs[4] == 'meta' && m == 'GET') {
+          final limit = int.tryParse(req.uri.queryParameters['limit'] ?? '0') ?? 0;
+          final offset = int.tryParse(req.uri.queryParameters['offset'] ?? '0') ?? 0;
+          var list = await _db.listChapters(pid);
+          if (offset > 0) list = offset >= list.length ? const [] : list.sublist(offset);
+          if (limit > 0 && list.length > limit) list = list.sublist(0, limit);
+          final meta = list.map((c) => ({
+            'id': c.id ?? 0,
+            'project_id': c.projectId,
+            'chapter_num': c.chapterNum,
+            'title': c.title,
+            'word_count': c.wordCount,
+            'status': 'draft',
+            'is_locked': c.isLocked,
+            'outline_locked': c.outlineLocked,
+            'updated_at': c.updatedAt,
+            'has_content': c.content.trim().isNotEmpty,
+            'has_outline': c.outline.trim().isNotEmpty,
+            'has_summary': c.summary.trim().isNotEmpty,
+            'content_len': c.content.length,
+            'outline_len': c.outline.length,
+            'summary_len': c.summary.length,
+          })).toList();
+          await BridgeHttp.sendJson(res, meta);
+          return true;
+        }
         if (segs.length >= 5) {
           final cid = int.tryParse(segs[4]) ?? 0;
           final chs = await _db.listChapters(pid);
@@ -1396,6 +1422,10 @@ class BridgeProjectsRagHandler {
             return true;
           }
           if (segs.length == 5) {
+            if (m == 'GET') {
+              await BridgeHttp.sendJson(res, _chToJson(ch));
+              return true;
+            }
             if (m == 'PUT') {
               final body = await BridgeHttp.readJsonBody(req);
               final changedFields = <String>[
