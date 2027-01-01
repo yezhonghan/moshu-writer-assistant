@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:http/http.dart' as http;
@@ -7,23 +6,31 @@ import '../models/app_models.dart';
 import 'desktop_bridge_store.dart';
 import 'local_db_service.dart';
 import 'mobile_intel_log_service.dart';
+import 'sync_codec.dart';
 
 class ObjectStorageService {
   ObjectStorageService._();
   static final ObjectStorageService instance = ObjectStorageService._();
 
   static const String cloudSyncKey = 'sync/moshu_cloud_sync.json';
+  static const String marketSyncKey = 'sync/moshu_market_sync.json.xz';
+  static const Set<String> _hotTombTypes = {'project', 'chapter', 'trope_formula', 'ai_history'};
+  static const Set<String> _marketTombTypes = {'rank_list', 'book_report', 'wind_report', 'competitor_watch'};
   static const String ragSyncKey = 'sync/moshu_rag_sync.json.gz';
   static const String ragJsonKey = 'rag/moshu_rag_library.json';
   static const String deconstructCacheSyncKey = 'sync/moshu_deconstruct_cache.json.gz';
   static const String usageSyncKey = 'sync/moshu_usage_sync.json.gz';
+  static const String ragManifestKey = 'sync/rag_manifest.json.xz';
+  static const String ragShardPrefix = 'sync/rag_books/';
+
+  static String scopeKey(AppSettings s) => '${s.objProvider.trim().toLowerCase()}|${s.objEndpoint.trim().replaceAll(RegExp(r'/+$'), '').toLowerCase()}|${s.objBucket.trim()}';
 
   /// Incremented whenever background startup cloud pull completes so mounted screens refresh automatically.
   final ValueNotifier<int> syncRevision = ValueNotifier<int>(0);
 
-  bool _autoPushInFlight = false;
-  Future<bool>? _autoPullFuture;
-  DateTime? _lastAutoPushAt;
+  Future<({String url, String etag, int size})> Function(AppSettings settings, String objectKey, List<int> data, String contentType)? debugUploadOverride;
+  Future<({bool notModified, List<int> bytes, String etag})> Function(AppSettings settings, String objectKey, String ifNoneMatch)? debugDownloadOverride;
+
 
   static bool isCloudObjectMissingError(Object err) {
     final low = err.toString().toLowerCase();
@@ -47,90 +54,55 @@ class ObjectStorageService {
     return sk.isNotEmpty;
   }
 
+  Future<bool>? _autoPullFuture;
+  bool _autoPushInFlight = false;
+  DateTime? _lastAutoPushAt;
+
   /// Auto-pull from cloud object storage silently in background (fails softly if offline).
-  Future<bool> autoPullOnStartup(
-    LocalDbService db, {
-    Duration timeout = const Duration(seconds: 15),
-  }) {
+  Future<bool> autoPullOnStartup(LocalDbService db, {Duration timeout = const Duration(seconds: 15)}) {
     final existing = _autoPullFuture;
-    if (existing != null) return existing;
+    if (existing != null) { return existing; }
     final fut = () async {
       try {
         final s = await db.getSettings();
-        if (!s.autoCloudSync || !isConfigured(s)) return false;
+        if (!s.autoCloudSync || !isConfigured(s)) { return false; }
         await () async {
-          // Core bundle (`sync/moshu_cloud_sync.json`) already contains projects, chapters,
-          // deconstruction reports, wind reports, rank lists & tombstones, so download it once only.
           await pullWorkspaceFromCloud(s, db);
-          try {
-            await pullRagLibraryFromCloud(s, db);
-          } catch (_) {}
-          try {
-            await pullDeconstructCacheFromCloud(s);
-          } catch (_) {}
-          try {
-            await pullLlmUsageFromCloud(s);
-          } catch (_) {}
-        }()
-            .timeout(timeout);
+          try { await pullAllDiscoveryFromCloud(s, db); } catch (_) {}
+          try { await pullDeconstructCacheFromCloud(s); } catch (_) {}
+          try { await pullLlmUsageFromCloud(s); } catch (_) {}
+        }().timeout(timeout);
         syncRevision.value++;
         return true;
-      } catch (_) {
-        return false;
-      }
+      } catch (_) { return false; }
     }();
     _autoPullFuture = fut;
-    fut.whenComplete(() {
-      if (identical(_autoPullFuture, fut)) _autoPullFuture = null;
-    });
+    fut.whenComplete(() { if (identical(_autoPullFuture, fut)) { _autoPullFuture = null; } });
     return fut;
   }
 
-  /// Auto-push full workspace + RAG library silently when app backgrounds / closes.
-  /// Waits briefly if startup silent pull is still in flight; aborts push on timeout to protect cloud.
-  Future<bool> autoPushOnShutdown(
-    LocalDbService db, {
-    Duration timeout = const Duration(seconds: 18),
-    bool force = false,
-  }) async {
-    if (_autoPushInFlight) return false;
+  /// Auto-push workspace (hot+cold with 304 snapshot reuse) + sharded RAG silently on background/close.
+  Future<bool> autoPushOnShutdown(LocalDbService db, {Duration timeout = const Duration(seconds: 18), bool force = false}) async {
+    if (_autoPushInFlight) { return false; }
     final now = DateTime.now();
-    if (!force && _lastAutoPushAt != null && now.difference(_lastAutoPushAt!).inSeconds < 12) {
-      return false;
-    }
+    if (!force && _lastAutoPushAt != null && now.difference(_lastAutoPushAt!).inSeconds < 12) { return false; }
     _autoPushInFlight = true;
     try {
       final pullFut = _autoPullFuture;
       if (pullFut != null) {
-        try {
-          await pullFut.timeout(const Duration(seconds: 6));
-        } catch (_) {
-          // Startup pull still running past wait budget: abort shutdown push to avoid race or stale overwrite.
-          return false;
-        }
+        try { await pullFut.timeout(const Duration(seconds: 6)); } catch (_) { return false; }
       }
       final s = await db.getSettings();
-      if (!s.autoCloudSync || !isConfigured(s)) return false;
+      if (!s.autoCloudSync || !isConfigured(s)) { return false; }
       await () async {
         await pushWorkspaceToCloud(s, db);
-        try {
-          await pushRagLibraryToCloud(s, db);
-        } catch (_) {}
-        try {
-          await pushDeconstructCacheToCloud(s);
-        } catch (_) {}
-        try {
-          await pushLlmUsageToCloud(s);
-        } catch (_) {}
-      }()
-          .timeout(timeout);
+        try { await pushRagLibraryToCloud(s, db); } catch (_) {}
+        try { await pushDeconstructCacheToCloud(s); } catch (_) {}
+        try { await pushLlmUsageToCloud(s); } catch (_) {}
+      }().timeout(timeout);
       _lastAutoPushAt = DateTime.now();
       return true;
-    } catch (_) {
-      return false;
-    } finally {
-      _autoPushInFlight = false;
-    }
+    } catch (_) { return false; } finally { _autoPushInFlight = false; }
   }
 
   Future<List<int>> downloadBytesWithFallback({
@@ -157,174 +129,103 @@ class ObjectStorageService {
     return _hmac(kService, 'aws4_request');
   }
 
-  Future<String> uploadBytes({
-    required AppSettings settings,
-    required String objectKey,
-    required List<int> data,
-    String contentType = 'application/octet-stream',
-  }) async {
+  Future<({String url, String etag, int size})> uploadBytesWithMeta({required AppSettings settings, required String objectKey, required List<int> data, String contentType = 'application/octet-stream'}) async {
+    if (debugUploadOverride != null) return debugUploadOverride!(settings, objectKey, data, contentType);
     final endpoint = settings.objEndpoint.trim().replaceAll(RegExp(r'/+$'), '');
     final bucket = settings.objBucket.trim();
     final key = objectKey.replaceFirst(RegExp(r'^/+'), '');
-    if (endpoint.isEmpty || bucket.isEmpty) {
-      throw Exception('请先在「设置」中配置对象存储 Endpoint 与 Bucket');
-    }
-
+    if (endpoint.isEmpty || bucket.isEmpty) throw Exception('请先在「设置」中配置对象存储 Endpoint 与 Bucket');
     if (settings.objProvider == 'supabase_storage') {
       final apiKey = settings.objAccessKey.trim();
       if (apiKey.isEmpty) throw Exception('Supabase Storage 需填写 API Key');
       final encodedKey = key.split('/').map(Uri.encodeComponent).join('/');
       final url = Uri.parse('$endpoint/storage/v1/object/$bucket/$encodedKey');
-      final res = await http
-          .post(
-            url,
-            headers: {
-              'Authorization': 'Bearer $apiKey',
-              'apikey': apiKey,
-              'Content-Type': contentType,
-              'x-upsert': 'true',
-            },
-            body: data,
-          )
-          .timeout(const Duration(seconds: 120));
-      if (res.statusCode < 200 || res.statusCode >= 300) {
-        throw Exception('Supabase Storage 上传失败 (${res.statusCode}): ${res.body}');
-      }
-      return url.toString();
+      final res = await http.post(url, headers: {'Authorization': 'Bearer $apiKey', 'apikey': apiKey, 'Content-Type': contentType, 'x-upsert': 'true'}, body: data).timeout(const Duration(seconds: 120));
+      if (res.statusCode < 200 || res.statusCode >= 300) throw Exception('Supabase Storage 上传失败 (${res.statusCode}): ${res.body}');
+      return (url: url.toString(), etag: (res.headers['etag'] ?? '').trim(), size: data.length);
     }
-
-    // S3-compatible AWS SigV4
     final accessKey = settings.objAccessKey.trim();
     final secretKey = settings.objSecretKey.trim();
-    if (accessKey.isEmpty || secretKey.isEmpty) {
-      throw Exception('S3 兼容存储需填写 Access Key 与 Secret Key');
-    }
+    if (accessKey.isEmpty || secretKey.isEmpty) throw Exception('S3 兼容存储需填写 Access Key 与 Secret Key');
     final parsed = Uri.parse(endpoint);
     final host = parsed.hasPort ? '${parsed.host}:${parsed.port}' : parsed.host;
     final basePath = parsed.path.replaceAll(RegExp(r'/+$'), '');
     final encodedKey = key.split('/').map(Uri.encodeComponent).join('/');
     final canonicalUri = '$basePath/$bucket/$encodedKey';
     final targetUri = Uri.parse('${parsed.scheme}://$host$canonicalUri');
-
     final now = DateTime.now().toUtc();
     String p2(int n) => n.toString().padLeft(2, '0');
     final dateStamp = '${now.year}${p2(now.month)}${p2(now.day)}';
     final amzDate = '${dateStamp}T${p2(now.hour)}${p2(now.minute)}${p2(now.second)}Z';
     final payloadHash = sha256.convert(data).toString();
     final region = settings.objRegion.trim().isEmpty ? 'auto' : settings.objRegion.trim();
-
-    final canonicalHeaders = 'content-type:$contentType\n'
-        'host:$host\n'
-        'x-amz-content-sha256:$payloadHash\n'
-        'x-amz-date:$amzDate\n';
+    final canonicalHeaders = 'content-type:$contentType\nhost:$host\nx-amz-content-sha256:$payloadHash\nx-amz-date:$amzDate\n';
     const signedHeaders = 'content-type;host;x-amz-content-sha256;x-amz-date';
     final canonicalRequest = 'PUT\n$canonicalUri\n\n$canonicalHeaders\n$signedHeaders\n$payloadHash';
     final scope = '$dateStamp/$region/s3/aws4_request';
-    final stringToSign =
-        'AWS4-HMAC-SHA256\n$amzDate\n$scope\n${sha256.convert(utf8.encode(canonicalRequest))}';
+    final stringToSign = 'AWS4-HMAC-SHA256\n$amzDate\n$scope\n${sha256.convert(utf8.encode(canonicalRequest))}';
     final sKey = _signingKey(secretKey, dateStamp, region, 's3');
     final signature = Hmac(sha256, sKey).convert(utf8.encode(stringToSign)).toString();
-
-    final res = await http
-        .put(
-          targetUri,
-          headers: {
-            'Content-Type': contentType,
-            'x-amz-content-sha256': payloadHash,
-            'x-amz-date': amzDate,
-            'Authorization':
-                'AWS4-HMAC-SHA256 Credential=$accessKey/$scope, SignedHeaders=$signedHeaders, Signature=$signature',
-          },
-          body: data,
-        )
-        .timeout(const Duration(seconds: 120));
-
-    if (res.statusCode < 200 || res.statusCode >= 300) {
-      throw Exception('对象存储上传失败 (${res.statusCode}): ${res.body}');
-    }
-    return targetUri.toString();
+    final res = await http.put(targetUri, headers: {'Content-Type': contentType, 'x-amz-content-sha256': payloadHash, 'x-amz-date': amzDate, 'Authorization': 'AWS4-HMAC-SHA256 Credential=$accessKey/$scope, SignedHeaders=$signedHeaders, Signature=$signature'}, body: data).timeout(const Duration(seconds: 120));
+    if (res.statusCode < 200 || res.statusCode >= 300) throw Exception('对象存储上传失败 (${res.statusCode}): ${res.body}');
+    return (url: targetUri.toString(), etag: (res.headers['etag'] ?? '').trim(), size: data.length);
   }
 
-  Future<List<int>> downloadBytes({
-    required AppSettings settings,
-    required String objectKey,
-  }) async {
+  Future<String> uploadBytes({required AppSettings settings, required String objectKey, required List<int> data, String contentType = 'application/octet-stream'}) async {
+    final res = await uploadBytesWithMeta(settings: settings, objectKey: objectKey, data: data, contentType: contentType);
+    return res.url;
+  }
+
+  Future<({bool notModified, List<int> bytes, String etag})> downloadBytesConditional({required AppSettings settings, required String objectKey, String ifNoneMatch = ''}) async {
+    if (debugDownloadOverride != null) return debugDownloadOverride!(settings, objectKey, ifNoneMatch.trim());
     final endpoint = settings.objEndpoint.trim().replaceAll(RegExp(r'/+$'), '');
     final bucket = settings.objBucket.trim();
     final key = objectKey.replaceFirst(RegExp(r'^/+'), '');
-    if (endpoint.isEmpty || bucket.isEmpty) {
-      throw Exception('请先在「设置」中配置对象存储 Endpoint 与 Bucket');
-    }
-
+    if (endpoint.isEmpty || bucket.isEmpty) throw Exception('请先在「设置」中配置对象存储 Endpoint 与 Bucket');
+    final etagReq = ifNoneMatch.trim();
     if (settings.objProvider == 'supabase_storage') {
       final apiKey = settings.objAccessKey.trim();
       if (apiKey.isEmpty) throw Exception('Supabase Storage 需填写 API Key');
       final encodedKey = key.split('/').map(Uri.encodeComponent).join('/');
       final url = Uri.parse('$endpoint/storage/v1/object/$bucket/$encodedKey');
-      final res = await http.get(
-        url,
-        headers: {
-          'Authorization': 'Bearer $apiKey',
-          'apikey': apiKey,
-        },
-      ).timeout(const Duration(seconds: 120));
-      if (res.statusCode != 200) {
-        throw Exception('Supabase Storage 下载失败 (${res.statusCode}): ${res.body}');
-      }
-      return res.bodyBytes;
+      final hdrs = <String, String>{'Authorization': 'Bearer $apiKey', 'apikey': apiKey, if (etagReq.isNotEmpty) 'If-None-Match': etagReq};
+      final res = await http.get(url, headers: hdrs).timeout(const Duration(seconds: 120));
+      if (res.statusCode == 304) return (notModified: true, bytes: const <int>[], etag: (res.headers['etag'] ?? etagReq).trim());
+      if (res.statusCode != 200) throw Exception('Supabase Storage 下载失败 (${res.statusCode}): ${res.body}');
+      return (notModified: false, bytes: res.bodyBytes, etag: (res.headers['etag'] ?? '').trim());
     }
-
     final accessKey = settings.objAccessKey.trim();
     final secretKey = settings.objSecretKey.trim();
-    if (accessKey.isEmpty || secretKey.isEmpty) {
-      throw Exception('S3 兼容存储需填写 Access Key 与 Secret Key');
-    }
+    if (accessKey.isEmpty || secretKey.isEmpty) throw Exception('S3 兼容存储需填写 Access Key 与 Secret Key');
     final parsed = Uri.parse(endpoint);
     final host = parsed.hasPort ? '${parsed.host}:${parsed.port}' : parsed.host;
     final basePath = parsed.path.replaceAll(RegExp(r'/+$'), '');
     final encodedKey = key.split('/').map(Uri.encodeComponent).join('/');
     final canonicalUri = '$basePath/$bucket/$encodedKey';
     final targetUri = Uri.parse('${parsed.scheme}://$host$canonicalUri');
-
     final now = DateTime.now().toUtc();
     String p2(int n) => n.toString().padLeft(2, '0');
     final dateStamp = '${now.year}${p2(now.month)}${p2(now.day)}';
     final amzDate = '${dateStamp}T${p2(now.hour)}${p2(now.minute)}${p2(now.second)}Z';
     final payloadHash = sha256.convert(const <int>[]).toString();
     final region = settings.objRegion.trim().isEmpty ? 'auto' : settings.objRegion.trim();
-
-    final canonicalHeaders = 'host:$host\n'
-        'x-amz-content-sha256:$payloadHash\n'
-        'x-amz-date:$amzDate\n';
+    final canonicalHeaders = 'host:$host\nx-amz-content-sha256:$payloadHash\nx-amz-date:$amzDate\n';
     const signedHeaders = 'host;x-amz-content-sha256;x-amz-date';
     final canonicalRequest = 'GET\n$canonicalUri\n\n$canonicalHeaders\n$signedHeaders\n$payloadHash';
     final scope = '$dateStamp/$region/s3/aws4_request';
-    final stringToSign =
-        'AWS4-HMAC-SHA256\n$amzDate\n$scope\n${sha256.convert(utf8.encode(canonicalRequest))}';
+    final stringToSign = 'AWS4-HMAC-SHA256\n$amzDate\n$scope\n${sha256.convert(utf8.encode(canonicalRequest))}';
     final sKey = _signingKey(secretKey, dateStamp, region, 's3');
     final signature = Hmac(sha256, sKey).convert(utf8.encode(stringToSign)).toString();
-
-    final res = await http.get(
-      targetUri,
-      headers: {
-        'x-amz-content-sha256': payloadHash,
-        'x-amz-date': amzDate,
-        'Authorization':
-            'AWS4-HMAC-SHA256 Credential=$accessKey/$scope, SignedHeaders=$signedHeaders, Signature=$signature',
-      },
-    ).timeout(const Duration(seconds: 120));
-
-    if (res.statusCode != 200) {
-      throw Exception('对象存储下载失败 (${res.statusCode}): ${res.body}');
-    }
-    return res.bodyBytes;
+    final hdrs = <String, String>{'x-amz-content-sha256': payloadHash, 'x-amz-date': amzDate, 'Authorization': 'AWS4-HMAC-SHA256 Credential=$accessKey/$scope, SignedHeaders=$signedHeaders, Signature=$signature', if (etagReq.isNotEmpty) 'If-None-Match': etagReq};
+    final res = await http.get(targetUri, headers: hdrs).timeout(const Duration(seconds: 120));
+    if (res.statusCode == 304) return (notModified: true, bytes: const <int>[], etag: (res.headers['etag'] ?? etagReq).trim());
+    if (res.statusCode != 200) throw Exception('对象存储下载失败 (${res.statusCode}): ${res.body}');
+    return (notModified: false, bytes: res.bodyBytes, etag: (res.headers['etag'] ?? '').trim());
   }
 
-  static List<int> _maybeGunzip(List<int> bytes) {
-    if (bytes.length >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b) {
-      return GZipDecoder().decodeBytes(bytes);
-    }
-    return bytes;
+  Future<List<int>> downloadBytes({required AppSettings settings, required String objectKey}) async {
+    final res = await downloadBytesConditional(settings: settings, objectKey: objectKey);
+    return res.bytes;
   }
 
   /// Lossless Schema v4 Read-Modify-Write merger with deletion tombstone propagation:
@@ -772,129 +673,77 @@ class ObjectStorageService {
     return merged;
   }
 
-  Future<int> pushWorkspaceToCloud(AppSettings settings, LocalDbService db) async {
-    // Read-Modify-Write: download existing remote bundle first to preserve schema v3/v4 tables
-    // and apply remote deletion tombstones before exporting local rows.
-    Map<String, dynamic>? existingRemote;
+  Future<Map<String, dynamic>?> _loadRemoteWithSnapshotCache(AppSettings settings, LocalDbService db, String objectKey) async {
+    final sc = scopeKey(settings);
+    final cached = await db.getCloudSyncCache(sc, objectKey);
+    final rawSnap = cached?['snapshot_blob'];
+    final snapBytes = rawSnap is List<int> && rawSnap.isNotEmpty ? rawSnap : null;
+    final etagReq = snapBytes != null ? (cached?['etag'] ?? '').toString().trim() : '';
     try {
-      final rawBytes = await downloadBytes(
-        settings: settings,
-        objectKey: cloudSyncKey,
-      );
-      final decoded = jsonDecode(utf8.decode(_maybeGunzip(rawBytes)));
-      if (decoded is Map<String, dynamic>) {
-        existingRemote = decoded;
-        if (decoded['tombstones'] is List && (decoded['tombstones'] as List).isNotEmpty) {
-          final mergedTombs = await db.mergeIncomingTombstones(decoded['tombstones']);
-          await db.applyCoreTombstonesToLocalDb(mergedTombs);
-        }
-      }
+      final res = await downloadBytesConditional(settings: settings, objectKey: objectKey, ifNoneMatch: etagReq);
+      if (res.notModified && snapBytes != null) { return SyncCodec.unpack(snapBytes); }
+      final decoded = SyncCodec.unpack(res.bytes);
+      await db.upsertCloudSyncCache(sc, objectKey, etag: res.etag, snapshotBlob: res.bytes, compressedSize: res.bytes.length);
+      return decoded;
     } catch (e) {
-      // Only treat explicit 404 / NoSuchKey as first-time empty cloud; abort push on network/auth errors
-      // so desktop-only tables and remote projects are never accidentally wiped.
-      if (!isCloudObjectMissingError(e)) {
-        rethrow;
-      }
-      existingRemote = null;
+      if (!isCloudObjectMissingError(e)) { rethrow; }
+      return null;
     }
+  }
 
+  Future<int> pushMarketToCloud(AppSettings settings, LocalDbService db, {bool force = false, Map<String, dynamic>? legacyRemoteFallback}) async {
+    final sc = scopeKey(settings);
+    final existingRemote = (await _loadRemoteWithSnapshotCache(settings, db, marketSyncKey)) ?? legacyRemoteFallback;
+    if (existingRemote != null && existingRemote['tombstones'] is List && (existingRemote['tombstones'] as List).isNotEmpty) {
+      final mt = await db.mergeIncomingTombstones(existingRemote['tombstones'], entityTypes: _marketTombTypes.toList());
+      await db.applyCoreTombstonesToLocalDb(mt);
+    }
+    final localBookReports = (await db.listBookReports()).map((r) => <String, dynamic>{'book_key': r.bookKey, 'platform': r.platform, 'book_id': r.bookId, 'book_url': r.bookUrl, 'title': r.title, 'author': r.author, 'category': r.category, 'cover_url': r.coverUrl, 'synopsis': r.synopsis, 'stats_text': r.statsText, 'tags_json': jsonEncode(r.tags), 'chapters_analyzed': r.chaptersAnalyzed, 'source_mode': r.sourceMode, 'report_json': r.reportJson, 'status': r.status, 'updated_at': r.updatedAt}).toList();
+    final localWindReports = (await db.listWindReports()).map((w) => <String, dynamic>{'title': w.title, 'platform': w.platform, 'category_name': w.categoryName, 'book_count': w.bookCount, 'deconstructed_count': w.deconstructedCount, 'report_md': w.reportMd, 'created_at': w.createdAt, 'updated_at': w.updatedAt}).toList();
+    final localRankLists = <Map<String, dynamic>>[];
+    for (final rl in (await db.listRankLists()).take(40)) {
+      if (rl.id == null) continue;
+      final rItems = await db.listRankItems(rl.id!, fallbackPlatform: rl.platform);
+      localRankLists.add({'source_name': rl.sourceName, 'url': rl.sourceUrl, 'source_url': rl.sourceUrl, 'platform': rl.platform, 'top_n': rItems.length, 'status_code': 200, 'notice': '', 'trend_report': '', 'created_at': rl.createdAt, 'items': rItems.map((it) => <String, dynamic>{'rank_num': it.rankNum, 'title': it.title, 'author': it.author, 'category': it.category, 'synopsis': it.synopsis, 'book_id': it.bookId, 'book_url': it.bookUrl, 'cover_url': it.coverUrl, 'stats_text': it.statsText, 'detail_json': it.detailJson, 'updated_at': rl.createdAt}).toList()});
+    }
+    final mktTombs = await db.loadSyncTombstones(entityTypes: _marketTombTypes.toList());
+    final ma = mergeWorkspacePayload(existingRemote, const [], localTombstones: mktTombs, localBookReports: localBookReports, localWindReports: localWindReports, localRankLists: localRankLists);
+    final mkt = <String, dynamic>{'schema_version': 4, 'synced_at': ma['synced_at'], 'projects': const [], 'rank_lists': ma['rank_lists'] ?? const [], 'book_deconstruct_reports': ma['book_deconstruct_reports'] ?? const [], 'trend_wind_reports': ma['trend_wind_reports'] ?? const [], 'competitor_watchlist': ma['competitor_watchlist'] ?? const [], 'daily_market_briefings': ma['daily_market_briefings'] ?? const [], 'drought_square': ma['drought_square'] ?? const {'topics': [], 'history': []}, 'tombstones': (ma['tombstones'] as List? ?? const []).where((t) => t is Map && _marketTombTypes.contains((t['entity_type'] ?? '').toString())).toList()};
+    final packed = SyncCodec.pack(mkt, codec: 'bz2', slim: true);
+    final cached = await db.getCloudSyncCache(sc, marketSyncKey);
+    if (!force && cached != null && (cached['payload_sha256'] ?? '').toString() == packed.contentSha256) { return localBookReports.length + localRankLists.length; }
+    final upRes = await uploadBytesWithMeta(settings: settings, objectKey: marketSyncKey, data: packed.bytes, contentType: packed.contentType);
+    await db.upsertCloudSyncCache(sc, marketSyncKey, etag: upRes.etag, payloadSha256: packed.contentSha256, compressedSize: upRes.size, snapshotBlob: packed.bytes);
+    return localBookReports.length + localRankLists.length;
+  }
+
+  Future<int> pushWorkspaceToCloud(AppSettings settings, LocalDbService db, {bool force = false}) async {
+    final sc = scopeKey(settings);
+    final existingRemote = await _loadRemoteWithSnapshotCache(settings, db, cloudSyncKey);
+    if (existingRemote != null && existingRemote['tombstones'] is List && (existingRemote['tombstones'] as List).isNotEmpty) {
+      final mt = await db.mergeIncomingTombstones(existingRemote['tombstones'], entityTypes: _hotTombTypes.toList());
+      await db.applyCoreTombstonesToLocalDb(mt);
+    }
     final projects = await db.listProjects();
     final entries = <Map<String, dynamic>>[];
     for (final p in projects) {
       final chs = p.id != null ? await db.listChapters(p.id!) : <Chapter>[];
       final vms = p.id != null ? await db.listVolumeMemories(p.id!) : <VolumeMemory>[];
-      entries.add({
-        'project': p.toDbMap(),
-        'chapters': chs.map((c) => c.toDbMap()).toList(),
-        'volume_memories': vms.map((v) => v.toDbMap()).toList(),
-      });
+      entries.add({'project': p.toDbMap(), 'chapters': chs.map((c) => c.toDbMap()).toList(), 'volume_memories': vms.map((v) => v.toDbMap()).toList()});
     }
-
-    final localBookReports = (await db.listBookReports())
-        .map((r) => <String, dynamic>{
-              'book_key': r.bookKey,
-              'platform': r.platform,
-              'book_id': r.bookId,
-              'book_url': r.bookUrl,
-              'title': r.title,
-              'author': r.author,
-              'category': r.category,
-              'cover_url': r.coverUrl,
-              'synopsis': r.synopsis,
-              'stats_text': r.statsText,
-              'tags_json': jsonEncode(r.tags),
-              'chapters_analyzed': r.chaptersAnalyzed,
-              'source_mode': r.sourceMode,
-              'report_json': r.reportJson,
-              'status': r.status,
-              'updated_at': r.updatedAt,
-            })
-        .toList();
-
-    final localWindReports = (await db.listWindReports())
-        .map((w) => <String, dynamic>{
-              'title': w.title,
-              'platform': w.platform,
-              'category_name': w.categoryName,
-              'book_count': w.bookCount,
-              'deconstructed_count': w.deconstructedCount,
-              'report_md': w.reportMd,
-              'created_at': w.createdAt,
-              'updated_at': w.updatedAt,
-            })
-        .toList();
-
-    final localRankLists = <Map<String, dynamic>>[];
-    final rankLists = await db.listRankLists();
-    for (final rl in rankLists.take(40)) {
-      if (rl.id == null) continue;
-      final rItems = await db.listRankItems(rl.id!, fallbackPlatform: rl.platform);
-      localRankLists.add({
-        'source_name': rl.sourceName,
-        'url': rl.sourceUrl,
-        'source_url': rl.sourceUrl,
-        'platform': rl.platform,
-        'top_n': rItems.length,
-        'status_code': 200,
-        'notice': '',
-        'trend_report': '',
-        'created_at': rl.createdAt,
-        'items': rItems
-            .map((it) => <String, dynamic>{
-                  'rank_num': it.rankNum,
-                  'title': it.title,
-                  'author': it.author,
-                  'category': it.category,
-                  'synopsis': it.synopsis,
-                  'book_id': it.bookId,
-                  'book_url': it.bookUrl,
-                  'cover_url': it.coverUrl,
-                  'stats_text': it.statsText,
-                  'detail_json': it.detailJson,
-                  'updated_at': rl.createdAt,
-                })
-            .toList(),
-      });
-    }
-
     final localAiHistory = await db.listAiHistory(limit: 200);
-    final localTombstones = await db.loadSyncTombstones();
-    final merged = mergeWorkspacePayload(
-      existingRemote,
-      entries,
-      localTombstones: localTombstones,
-      localBookReports: localBookReports,
-      localWindReports: localWindReports,
-      localRankLists: localRankLists,
-      localAiHistory: localAiHistory,
-    );
-    final payload = jsonEncode(merged);
-    await uploadBytes(
-      settings: settings,
-      objectKey: cloudSyncKey,
-      data: utf8.encode(payload),
-      contentType: 'application/json; charset=utf-8',
-    );
+    final hotTombs = await db.loadSyncTombstones(entityTypes: _hotTombTypes.toList());
+    final merged = mergeWorkspacePayload(existingRemote, entries, localTombstones: hotTombs, localAiHistory: localAiHistory);
+    merged['market_split'] = true;
+    for (final coldK in const ['rank_lists', 'book_deconstruct_reports', 'trend_wind_reports', 'competitor_watchlist', 'daily_market_briefings', 'drought_square']) { merged.remove(coldK); }
+    merged['tombstones'] = (merged['tombstones'] as List? ?? const []).where((t) => t is Map && _hotTombTypes.contains((t['entity_type'] ?? '').toString())).toList();
+    final packed = SyncCodec.pack(merged, codec: 'bz2', slim: true);
+    final cached = await db.getCloudSyncCache(sc, cloudSyncKey);
+    if (force || cached == null || (cached['payload_sha256'] ?? '').toString() != packed.contentSha256) {
+      final upRes = await uploadBytesWithMeta(settings: settings, objectKey: cloudSyncKey, data: packed.bytes, contentType: packed.contentType);
+      await db.upsertCloudSyncCache(sc, cloudSyncKey, etag: upRes.etag, payloadSha256: packed.contentSha256, compressedSize: upRes.size, snapshotBlob: packed.bytes);
+    }
+    await pushMarketToCloud(settings, db, force: force, legacyRemoteFallback: existingRemote);
     return projects.length;
   }
 
@@ -1261,13 +1110,15 @@ class ObjectStorageService {
     };
   }
 
-  Future<int> pullWorkspaceFromCloud(AppSettings settings, LocalDbService db) async {
-    final bytes = await downloadBytes(
-      settings: settings,
-      objectKey: cloudSyncKey,
-    );
-    final decoded = jsonDecode(utf8.decode(_maybeGunzip(bytes))) as Map<String, dynamic>;
+  Future<int> pullWorkspaceFromCloud(AppSettings settings, LocalDbService db, {bool force = false}) async {
+    final sc = scopeKey(settings);
+    final cached = force ? null : await db.getCloudSyncCache(sc, cloudSyncKey);
+    final etagReq = (cached?['etag'] ?? '').toString().trim();
+    final res = await downloadBytesConditional(settings: settings, objectKey: cloudSyncKey, ifNoneMatch: etagReq);
+    if (res.notModified) return 0;
+    final decoded = SyncCodec.unpack(res.bytes);
     final stats = await applyWorkspaceBundle(decoded, db);
+    await db.upsertCloudSyncCache(sc, cloudSyncKey, etag: res.etag, payloadSha256: SyncCodec.computeCanonicalContentHash(decoded), compressedSize: res.bytes.length, snapshotBlob: res.bytes);
     return stats['projects'] ?? 0;
   }
 
@@ -1275,106 +1126,75 @@ class ObjectStorageService {
     final data = await db.exportRagBookJson(bookId);
     final title = (data['book']?['title'] ?? 'book_$bookId').toString();
     final safe = title.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
-    return uploadBytes(
-      settings: settings,
-      objectKey: 'rag/${safe}_rag_chunks.json',
-      data: utf8.encode(jsonEncode(data)),
-      contentType: 'application/json; charset=utf-8',
-    );
+    final packed = SyncCodec.pack(data, codec: 'bz2', slim: true);
+    return uploadBytes(settings: settings, objectKey: 'rag/${safe}_rag_chunks.json.bz2', data: packed.bytes, contentType: packed.contentType);
   }
 
-  Future<int> pushRagLibraryToCloud(AppSettings settings, LocalDbService db) async {
-    // Download remote gzip bundle first so remote tombstones are merged & tombstoned books are pruned
-    Map<String, dynamic>? remoteRagJson;
+  Future<int> pushRagLibraryToCloud(AppSettings settings, LocalDbService db, {bool force = false}) async {
+    final sc = scopeKey(settings);
+    Map<String, dynamic>? remoteManifest;
     try {
-      final remoteGz = await downloadBytes(
-        settings: settings,
-        objectKey: ragSyncKey,
-      );
-      final decoded = jsonDecode(utf8.decode(_maybeGunzip(remoteGz)));
-      if (decoded is Map) {
-        remoteRagJson = Map<String, dynamic>.from(decoded);
-      }
+      final mRes = await downloadBytesConditional(settings: settings, objectKey: ragManifestKey);
+      if (mRes.bytes.isNotEmpty) remoteManifest = SyncCodec.unpack(mRes.bytes);
     } catch (e) {
-      // Only treat explicit 404 / NoSuchKey as no remote RAG bundle yet; rethrow on network/auth errors.
-      if (!isCloudObjectMissingError(e)) {
-        rethrow;
-      }
-      remoteRagJson = null;
+      if (!isCloudObjectMissingError(e)) rethrow;
+      remoteManifest = null;
     }
-
-    final tombMap = await db.mergeIncomingTombstones(
-      remoteRagJson?['tombstones'],
-      respectLocalTombstones: true,
-      entityTypes: const ['rag_book'],
-    );
+    final tombMap = await db.mergeIncomingTombstones(remoteManifest?['tombstones'], respectLocalTombstones: true, entityTypes: const ['rag_book']);
     await db.applyRagTombstonesToLocalDb(tombMap);
-
     final books = await db.listRagBooks();
-    final localList = <Map<String, dynamic>>[];
-    final localTitles = <String>{};
+    final remoteBooks = remoteManifest?['books'] is Map ? Map<String, dynamic>.from(remoteManifest!['books'] as Map) : <String, dynamic>{};
+    final manifestBooks = <String, Map<String, dynamic>>{};
+    final localSids = <String>{};
+    int pushedBooks = 0;
     for (final b in books) {
-      if (b.id != null) {
-        final exported = await db.exportRagBookJson(b.id!);
-        localList.add(exported);
-        localTitles.add(b.title);
+      if (b.id == null) continue;
+      final title = b.title.trim();
+      if (title.isEmpty) continue;
+      final exported = await db.exportRagBookJson(b.id!);
+      final sid = SyncCodec.ragShardId(title);
+      localSids.add(sid);
+      final shardKey = '$ragShardPrefix$sid.xz';
+      final shardPayload = <String, dynamic>{'schema_version': 2, 'book': exported['book'], 'chunks': exported['chunks'] ?? const []};
+      final packed = SyncCodec.pack(shardPayload, codec: 'bz2', slim: true);
+      final remMeta = remoteBooks[sid] is Map ? Map<String, dynamic>.from(remoteBooks[sid] as Map) : null;
+      final cached = await db.getCloudSyncCache(sc, shardKey);
+      final sameRemote = remMeta != null && (remMeta['shard_sha256'] ?? '').toString() == packed.contentSha256;
+      final sameCache = remoteManifest != null && cached != null && (cached['payload_sha256'] ?? '').toString() == packed.contentSha256;
+      if (force || (!sameRemote && !sameCache)) {
+        final upRes = await uploadBytesWithMeta(settings: settings, objectKey: shardKey, data: packed.bytes, contentType: packed.contentType);
+        await db.upsertCloudSyncCache(sc, shardKey, etag: upRes.etag, payloadSha256: packed.contentSha256, compressedSize: upRes.size);
       }
+      final bMap = exported['book'] is Map ? exported['book'] as Map : const {};
+      manifestBooks[sid] = {'title': title, 'author': (bMap['author'] ?? '').toString(), 'file_hash': (bMap['file_hash'] ?? '').toString(), 'total_chunks': ((exported['chunks'] as List?) ?? const []).length, 'total_chars': (bMap['total_chars'] as num?)?.toInt() ?? 0, 'shard_key': shardKey, 'shard_sha256': packed.contentSha256, 'compressed_size': packed.bytes.length, 'created_at': (bMap['created_at'] ?? '').toString()};
+      pushedBooks++;
     }
-
-    final mergedForV3 = <Map<String, dynamic>>[...localList];
-    if (remoteRagJson != null && remoteRagJson['rag_books'] is List) {
-      for (final rb in remoteRagJson['rag_books'] as List) {
-        if (rb is Map) {
-          final bObj = rb['book'] is Map ? (rb['book'] as Map) : rb;
-          final t = (bObj['title'] ?? '').toString();
-          if (t.isNotEmpty &&
-              !localTitles.contains(t) &&
-              !LocalDbService.isTombstoned(tombMap, 'rag_book', t, bObj['created_at'])) {
-            mergedForV3.add(Map<String, dynamic>.from(rb));
-          }
-        }
-      }
-    }
-
-    final ragTombstones = await db.loadSyncTombstones(entityTypes: const ['rag_book']);
-    final nowIso = DateTime.now().toIso8601String();
-    final gzPayloadBytes = GZipEncoder().encode(
-      utf8.encode(
-        jsonEncode({
-          'schema_version': 3,
-          'synced_at': nowIso,
-          'rag_books': mergedForV3,
-          'tombstones': ragTombstones,
-        }),
-      ),
-    );
-    await uploadBytes(
-      settings: settings,
-      objectKey: ragSyncKey,
-      data: gzPayloadBytes,
-      contentType: 'application/gzip',
-    );
-
-    // Keep RAG JSON key in sync
-    final legacyPayload = jsonEncode({
-      'synced_at': nowIso,
-      'books': mergedForV3,
-      'tombstones': ragTombstones,
+    remoteBooks.forEach((sid, rawMeta) {
+      if (localSids.contains(sid) || rawMeta is! Map) return;
+      final rmeta = Map<String, dynamic>.from(rawMeta);
+      final rtitle = (rmeta['title'] ?? '').toString().trim();
+      if (rtitle.isNotEmpty && !LocalDbService.isTombstoned(tombMap, 'rag_book', rtitle, rmeta['created_at'])) manifestBooks[sid] = rmeta;
     });
-    await uploadBytes(
-      settings: settings,
-      objectKey: ragJsonKey,
-      data: utf8.encode(legacyPayload),
-      contentType: 'application/json; charset=utf-8',
-    );
-    return localList.length;
+    final ragTombstones = await db.loadSyncTombstones(entityTypes: const ['rag_book']);
+    final manifestPayload = <String, dynamic>{'schema_version': 2, 'synced_at': DateTime.now().toIso8601String(), 'books': manifestBooks, 'tombstones': ragTombstones};
+    final mPacked = SyncCodec.pack(manifestPayload, codec: 'bz2', slim: true);
+    final mCached = await db.getCloudSyncCache(sc, ragManifestKey);
+    if (force || mCached == null || (mCached['payload_sha256'] ?? '').toString() != mPacked.contentSha256) {
+      final mUp = await uploadBytesWithMeta(settings: settings, objectKey: ragManifestKey, data: mPacked.bytes, contentType: mPacked.contentType);
+      await db.upsertCloudSyncCache(sc, ragManifestKey, etag: mUp.etag, payloadSha256: mPacked.contentSha256, compressedSize: mUp.size);
+    }
+    return pushedBooks;
   }
+
 
   /// Sync lightweight AI usage & cost logs (`sync/moshu_usage_sync.json.gz`) with composite-key deduplication.
-  Future<int> pullLlmUsageFromCloud(AppSettings settings) async {
-    final bytes = await downloadBytes(settings: settings, objectKey: usageSyncKey);
-    final decoded = jsonDecode(utf8.decode(_maybeGunzip(bytes)));
-    if (decoded is! Map || decoded['llm_usage_logs'] is! List) return 0;
+  Future<int> pullLlmUsageFromCloud(AppSettings settings, {bool force = false}) async {
+    final sc = scopeKey(settings);
+    final cached = force ? null : await LocalDbService.instance.getCloudSyncCache(sc, usageSyncKey);
+    final dl = await downloadBytesConditional(settings: settings, objectKey: usageSyncKey, ifNoneMatch: (cached?['etag'] ?? '').toString());
+    if (dl.notModified) return 0;
+    final decoded = SyncCodec.unpack(dl.bytes);
+    if (decoded['llm_usage_logs'] is! List) return 0;
     final incoming = decoded['llm_usage_logs'] as List;
     if (incoming.isEmpty) return 0;
     final database = await MobileIntelLogService.instance.readyDb();
@@ -1422,6 +1242,7 @@ class ObjectStorageService {
     if (added > 0) {
       await batch.commit(noResult: true);
     }
+    await LocalDbService.instance.upsertCloudSyncCache(sc, usageSyncKey, etag: dl.etag, payloadSha256: SyncCodec.computeCanonicalContentHash(decoded), compressedSize: dl.bytes.length);
     return added;
   }
 
@@ -1443,32 +1264,25 @@ class ObjectStorageService {
       orderBy: 'created_at DESC, id DESC',
       limit: 20000,
     );
-    final payloadBytes = GZipEncoder().encode(
-      utf8.encode(
-        jsonEncode({
-          'schema_version': 1,
-          'synced_at': DateTime.now().toIso8601String(),
-          'llm_usage_logs': rows,
-        }),
-      ),
-    );
-    await uploadBytes(
-      settings: settings,
-      objectKey: usageSyncKey,
-      data: payloadBytes,
-      contentType: 'application/gzip',
-    );
+    final packed = SyncCodec.pack({'schema_version': 1, 'synced_at': DateTime.now().toIso8601String(), 'llm_usage_logs': rows}, codec: 'bz2', slim: true);
+    final sc = scopeKey(settings);
+    final cached = await LocalDbService.instance.getCloudSyncCache(sc, usageSyncKey);
+    if (cached != null && (cached['payload_sha256'] ?? '').toString() == packed.contentSha256) return rows.length;
+    final upRes = await uploadBytesWithMeta(settings: settings, objectKey: usageSyncKey, data: packed.bytes, contentType: packed.contentType);
+    await LocalDbService.instance.upsertCloudSyncCache(sc, usageSyncKey, etag: upRes.etag, payloadSha256: packed.contentSha256, compressedSize: upRes.size);
     return rows.length;
   }
 
   /// Merge scraped deconstruction chapters, book reviews & paragraph comments from `sync/moshu_deconstruct_cache.json.gz`.
-  Future<Map<String, int>> pullDeconstructCacheFromCloud(AppSettings settings) async {
-    final bytes = await downloadBytes(settings: settings, objectKey: deconstructCacheSyncKey);
-    final decoded = jsonDecode(utf8.decode(_maybeGunzip(bytes)));
-    if (decoded is! Map) {
-      return const {'deconstruct_chapters': 0, 'book_reviews': 0, 'para_comments': 0};
-    }
-    return applyDeconstructCachePayload(Map<String, dynamic>.from(decoded));
+  Future<Map<String, int>> pullDeconstructCacheFromCloud(AppSettings settings, {bool force = false}) async {
+    final sc = scopeKey(settings);
+    final cached = force ? null : await LocalDbService.instance.getCloudSyncCache(sc, deconstructCacheSyncKey);
+    final dl = await downloadBytesConditional(settings: settings, objectKey: deconstructCacheSyncKey, ifNoneMatch: (cached?['etag'] ?? '').toString());
+    if (dl.notModified) return const {'deconstruct_chapters': 0, 'book_reviews': 0, 'para_comments': 0};
+    final decoded = SyncCodec.unpack(dl.bytes);
+    final res = await applyDeconstructCachePayload(decoded);
+    await LocalDbService.instance.upsertCloudSyncCache(sc, deconstructCacheSyncKey, etag: dl.etag, payloadSha256: SyncCodec.computeCanonicalContentHash(decoded), compressedSize: dl.bytes.length);
+    return res;
   }
 
   Future<Map<String, int>> applyDeconstructCachePayload(Map<String, dynamic> payload) async {
@@ -1652,23 +1466,13 @@ class ObjectStorageService {
       columns: ['book_key', 'chapter_num', 'chapter_id', 'para_index', 'segment_id', 'comment_count', 'top_comments_json', 'sentiment', 'updated_at'],
       orderBy: 'book_key ASC, chapter_num ASC, para_index ASC',
     );
-    final payloadBytes = GZipEncoder().encode(
-      utf8.encode(
-        jsonEncode({
-          'schema_version': 1,
-          'synced_at': DateTime.now().toIso8601String(),
-          'deconstruct_chapters': chs,
-          'book_reviews': rvs,
-          'chapter_paragraph_comments': pcs,
-        }),
-      ),
-    );
-    await uploadBytes(
-      settings: settings,
-      objectKey: deconstructCacheSyncKey,
-      data: payloadBytes,
-      contentType: 'application/gzip',
-    );
+    final packed = SyncCodec.pack({'schema_version': 1, 'synced_at': DateTime.now().toIso8601String(), 'deconstruct_chapters': chs, 'book_reviews': rvs, 'chapter_paragraph_comments': pcs}, codec: 'bz2', slim: true);
+    final sc = scopeKey(settings);
+    final cached = await LocalDbService.instance.getCloudSyncCache(sc, deconstructCacheSyncKey);
+    if (cached == null || (cached['payload_sha256'] ?? '').toString() != packed.contentSha256) {
+      final upRes = await uploadBytesWithMeta(settings: settings, objectKey: deconstructCacheSyncKey, data: packed.bytes, contentType: packed.contentType);
+      await LocalDbService.instance.upsertCloudSyncCache(sc, deconstructCacheSyncKey, etag: upRes.etag, payloadSha256: packed.contentSha256, compressedSize: upRes.size);
+    }
     return {
       'deconstruct_chapters': chs.length,
       'book_reviews': rvs.length,
@@ -1676,100 +1480,104 @@ class ObjectStorageService {
     };
   }
 
-  Future<int> pullRagLibraryFromCloud(AppSettings settings, LocalDbService db) async {
-    // Prefer gzip bundle (`sync/moshu_rag_sync.json.gz`), falling back to JSON (`rag/moshu_rag_library.json`)
-    final bytes = await downloadBytesWithFallback(
-      settings: settings,
-      objectKeys: const [ragSyncKey, ragJsonKey],
-    );
-    final payload = jsonDecode(utf8.decode(_maybeGunzip(bytes))) as Map<String, dynamic>;
-    return db.importRagPayloadJson(payload);
+  Future<int> pullRagLibraryFromCloud(AppSettings settings, LocalDbService db, {bool force = false}) async {
+    final sc = scopeKey(settings);
+    final mCached = force ? null : await db.getCloudSyncCache(sc, ragManifestKey);
+    ({bool notModified, List<int> bytes, String etag}) mRes;
+    try {
+      mRes = await downloadBytesConditional(settings: settings, objectKey: ragManifestKey, ifNoneMatch: (mCached?['etag'] ?? '').toString());
+    } catch (e) {
+      if (isCloudObjectMissingError(e)) {
+        for (final legacyKey in const [ragSyncKey, ragJsonKey]) {
+          try {
+            final lCached = force ? null : await db.getCloudSyncCache(sc, legacyKey);
+            final lRes = await downloadBytesConditional(settings: settings, objectKey: legacyKey, ifNoneMatch: (lCached?['etag'] ?? '').toString());
+            if (lRes.notModified) return 0;
+            final payload = SyncCodec.unpack(lRes.bytes);
+            final cnt = await db.importRagPayloadJson(payload);
+            await db.upsertCloudSyncCache(sc, legacyKey, etag: lRes.etag, payloadSha256: SyncCodec.computeCanonicalContentHash(payload), compressedSize: lRes.bytes.length);
+            return cnt;
+          } catch (_) {
+            continue;
+          }
+        }
+        rethrow;
+      }
+      rethrow;
+    }
+    if (mRes.notModified) return 0;
+    final manifest = SyncCodec.unpack(mRes.bytes);
+    final tombMap = await db.mergeIncomingTombstones(manifest['tombstones'], respectLocalTombstones: true, entityTypes: const ['rag_book']);
+    await db.applyRagTombstonesToLocalDb(tombMap);
+    final booksMap = manifest['books'] is Map ? Map<String, dynamic>.from(manifest['books'] as Map) : const <String, dynamic>{};
+    int imported = 0;
+    for (final kv in booksMap.entries) {
+      if (kv.value is! Map) continue;
+      final meta = Map<String, dynamic>.from(kv.value as Map);
+      final title = (meta['title'] ?? '').toString().trim();
+      if (title.isEmpty || LocalDbService.isTombstoned(tombMap, 'rag_book', title, meta['created_at'])) continue;
+      final shardKey = (meta['shard_key'] ?? '$ragShardPrefix${kv.key}.xz').toString();
+      final remSha = (meta['shard_sha256'] ?? '').toString().trim();
+      final hasLocal = await db.hasRagBookTitle(title);
+      final sCached = await db.getCloudSyncCache(sc, shardKey);
+      if (!force && hasLocal && remSha.isNotEmpty && sCached != null && (sCached['payload_sha256'] ?? '').toString() == remSha) continue;
+      final sRes = await downloadBytesConditional(settings: settings, objectKey: shardKey, ifNoneMatch: (force || !hasLocal) ? '' : (sCached?['etag'] ?? '').toString());
+      if (sRes.notModified) continue;
+      final shardObj = SyncCodec.unpack(sRes.bytes);
+      final entry = shardObj.containsKey('book') ? shardObj : {'book': shardObj, 'chunks': shardObj['chunks'] ?? const []};
+      imported += await db.importRagPayloadJson({'rag_books': [entry], 'tombstones': const []});
+      await db.upsertCloudSyncCache(sc, shardKey, etag: sRes.etag, payloadSha256: remSha.isNotEmpty ? remSha : SyncCodec.computeCanonicalContentHash(shardObj), compressedSize: sRes.bytes.length);
+    }
+    await db.upsertCloudSyncCache(sc, ragManifestKey, etag: mRes.etag, payloadSha256: SyncCodec.computeCanonicalContentHash(manifest), compressedSize: mRes.bytes.length);
+    return imported;
   }
 
-  /// Pull ALL discovery / deconstruction assets from cloud object storage:
-  /// 1) RAG reference books & chunks (`sync/moshu_rag_sync.json.gz` / `rag/moshu_rag_library.json`)
-  /// 2) Rank book deconstruction reports & trend wind reports (`sync/moshu_cloud_sync.json`)
-  Future<Map<String, int>> pullAllDiscoveryFromCloud(AppSettings settings, LocalDbService db) async {
-    int ragBooks = 0;
-    int bookReports = 0;
-    int windReports = 0;
-    int rankLists = 0;
+  Future<Map<String, int>> pullAllDiscoveryFromCloud(AppSettings settings, LocalDbService db, {bool force = false}) async {
+    int ragBooks = 0, bookReports = 0, windReports = 0, rankLists = 0;
     Object? lastErr;
     bool anySucceeded = false;
-
+    try { ragBooks = await pullRagLibraryFromCloud(settings, db, force: force); anySucceeded = true; } catch (e) { lastErr = e; }
     try {
-      ragBooks = await pullRagLibraryFromCloud(settings, db);
-      anySucceeded = true;
-    } catch (e) {
-      lastErr = e;
-    }
-
-    try {
-      final coreBytes = await downloadBytes(
-        settings: settings,
-        objectKey: cloudSyncKey,
-      );
-      final decoded = jsonDecode(utf8.decode(_maybeGunzip(coreBytes)));
-      if (decoded is Map<String, dynamic>) {
+      final sc = scopeKey(settings);
+      String activeKey = marketSyncKey;
+      ({bool notModified, List<int> bytes, String etag}) mRes;
+      try {
+        final mCached = force ? null : await db.getCloudSyncCache(sc, marketSyncKey);
+        mRes = await downloadBytesConditional(settings: settings, objectKey: marketSyncKey, ifNoneMatch: (mCached?['etag'] ?? '').toString());
+      } catch (e) {
+        if (!isCloudObjectMissingError(e)) { rethrow; }
+        activeKey = cloudSyncKey;
+        final cCached = force ? null : await db.getCloudSyncCache(sc, cloudSyncKey);
+        mRes = await downloadBytesConditional(settings: settings, objectKey: cloudSyncKey, ifNoneMatch: (cCached?['etag'] ?? '').toString());
+      }
+      if (mRes.notModified) {
+        anySucceeded = true;
+      } else {
+        final decoded = SyncCodec.unpack(mRes.bytes);
         anySucceeded = true;
         final tombMap = await db.mergeIncomingTombstones(decoded['tombstones']);
         await db.applyCoreTombstonesToLocalDb(tombMap);
         final rawReports = decoded['book_deconstruct_reports'];
         if (rawReports is List && rawReports.isNotEmpty) {
-          final keptReports = rawReports.where((r) {
-            if (r is! Map) return false;
-            final bkey = (r['book_key'] ?? '').toString().trim();
-            return bkey.isEmpty ||
-                !LocalDbService.isTombstoned(tombMap, 'book_report', bkey, r['updated_at'] ?? r['created_at']);
-          }).toList();
-          if (keptReports.isNotEmpty) {
-            bookReports = await db.upsertBookReportsFromCloud(keptReports);
-          }
+          final kept = rawReports.where((r) { if (r is! Map) { return false; } final bkey = (r['book_key'] ?? '').toString().trim(); return bkey.isEmpty || !LocalDbService.isTombstoned(tombMap, 'book_report', bkey, r['updated_at'] ?? r['created_at']); }).toList();
+          if (kept.isNotEmpty) { bookReports = await db.upsertBookReportsFromCloud(kept); }
         }
         final rawWinds = decoded['trend_wind_reports'];
         if (rawWinds is List && rawWinds.isNotEmpty) {
-          final keptWinds = rawWinds.where((w) {
-            if (w is! Map) return false;
-            final t = (w['title'] ?? '').toString().trim();
-            final c = (w['created_at'] ?? '').toString().trim();
-            final ts = w['updated_at'] ?? c;
-            return t.isEmpty ||
-                (!LocalDbService.isTombstoned(tombMap, 'wind_report', '$t||$c', ts) &&
-                    !LocalDbService.isTombstoned(tombMap, 'wind_report', t, ts));
-          }).toList();
-          if (keptWinds.isNotEmpty) {
-            windReports = await db.upsertWindReportsFromCloud(keptWinds);
-          }
+          final kept = rawWinds.where((w) { if (w is! Map) { return false; } final t = (w['title'] ?? '').toString().trim(); final c = (w['created_at'] ?? '').toString().trim(); final ts = w['updated_at'] ?? c; return t.isEmpty || (!LocalDbService.isTombstoned(tombMap, 'wind_report', '$t||$c', ts) && !LocalDbService.isTombstoned(tombMap, 'wind_report', t, ts)); }).toList();
+          if (kept.isNotEmpty) { windReports = await db.upsertWindReportsFromCloud(kept); }
         }
         final rawRanks = decoded['rank_lists'];
         if (rawRanks is List && rawRanks.isNotEmpty) {
-          final keptRanks = rawRanks.where((rl) {
-            if (rl is! Map) return false;
-            final meta = rl['list'] is Map ? (rl['list'] as Map) : rl;
-            final plat = (meta['platform'] ?? 'custom').toString().trim();
-            final sname = (meta['source_name'] ?? '').toString().trim();
-            final ts = meta['created_at'];
-            return sname.isEmpty ||
-                (!LocalDbService.isTombstoned(tombMap, 'rank_list', '$plat||$sname', ts) &&
-                    !LocalDbService.isTombstoned(tombMap, 'rank_list', sname, ts));
-          }).toList();
-          if (keptRanks.isNotEmpty) {
-            rankLists = await db.upsertRankListsFromCloud(keptRanks);
-          }
+          final kept = rawRanks.where((rl) { if (rl is! Map) { return false; } final meta = rl['list'] is Map ? (rl['list'] as Map) : rl; final plat = (meta['platform'] ?? 'custom').toString().trim(); final sname = (meta['source_name'] ?? '').toString().trim(); final ts = meta['created_at']; return sname.isEmpty || (!LocalDbService.isTombstoned(tombMap, 'rank_list', '$plat||$sname', ts) && !LocalDbService.isTombstoned(tombMap, 'rank_list', sname, ts)); }).toList();
+          if (kept.isNotEmpty) { rankLists = await db.upsertRankListsFromCloud(kept); }
+        }
+        if (activeKey == marketSyncKey) {
+          await db.upsertCloudSyncCache(sc, marketSyncKey, etag: mRes.etag, payloadSha256: SyncCodec.computeCanonicalContentHash(decoded), compressedSize: mRes.bytes.length, snapshotBlob: mRes.bytes);
         }
       }
-    } catch (e) {
-      lastErr = e;
-    }
-
-    if (!anySucceeded && lastErr != null) {
-      throw lastErr;
-    }
-    return {
-      'rag_books': ragBooks,
-      'book_reports': bookReports,
-      'wind_reports': windReports,
-      'rank_lists': rankLists,
-    };
+    } catch (e) { lastErr = e; }
+    if (!anySucceeded && lastErr != null) { throw lastErr; }
+    return {'rag_books': ragBooks, 'book_reports': bookReports, 'wind_reports': windReports, 'rank_lists': rankLists};
   }
 }

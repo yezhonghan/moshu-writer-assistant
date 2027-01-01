@@ -597,6 +597,16 @@ def init_db() -> None:
                 PRIMARY KEY (entity_type, entity_key)
             );
             CREATE INDEX IF NOT EXISTS idx_sync_tombstones_deleted ON sync_tombstones(deleted_at DESC);
+            CREATE TABLE IF NOT EXISTS cloud_sync_cache (
+                scope_key TEXT NOT NULL,
+                object_key TEXT NOT NULL,
+                etag TEXT DEFAULT '',
+                payload_sha256 TEXT DEFAULT '',
+                compressed_size INTEGER DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (scope_key, object_key)
+            );
+
 
             CREATE TABLE IF NOT EXISTS ai_generation_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,

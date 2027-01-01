@@ -4,7 +4,6 @@ import '../../models/app_models.dart';
 import '../../services/llm_client_service.dart';
 import '../../services/local_db_service.dart';
 import '../../services/object_storage_service.dart';
-import '../../services/remote_db_service.dart';
 import '../../services/storage_export_service.dart';
 import '../../services/webnovel_engine.dart';
 import '../theme/app_theme.dart';
@@ -290,12 +289,7 @@ class _ProjectAssetsScreenState extends State<ProjectAssetsScreen> {
     }
     await _db.updateProject(updated);
     setState(() => _project = updated);
-    final settings = await _db.getSettings();
-    if (settings.storageMode == 'object_storage' && settings.objEndpoint.trim().isNotEmpty) {
-      ObjectStorageService.instance.pushWorkspaceToCloud(settings, _db).catchError((_) => 0);
-    } else if (settings.storageMode != 'local' && settings.remoteDbUrl.trim().isNotEmpty) {
-      RemoteDbService.instance.pushLocalToRemote(settings, _db).catchError((_) => 0);
-    }
+    // Manual-only cloud sync policy: saving assets writes locally only.
     _showSnack('设定已保存至本地数据库');
   }
 

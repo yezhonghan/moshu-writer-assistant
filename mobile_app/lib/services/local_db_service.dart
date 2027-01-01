@@ -1,10 +1,11 @@
+import 'dart:typed_data';
 import 'dart:convert';
-import 'package:archive/archive.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 import '../models/app_models.dart';
 import 'webnovel_engine.dart';
+import 'sync_codec.dart';
 
 class LocalDbService {
   LocalDbService._();
@@ -332,11 +333,24 @@ class LocalDbService {
     batch.execute(
       'CREATE INDEX IF NOT EXISTS idx_ai_gen_hist_lookup ON ai_generation_history(kind, project_id, chapter_id, id DESC)',
     );
+    batch.execute('''
+      CREATE TABLE IF NOT EXISTS cloud_sync_cache (
+        scope_key TEXT NOT NULL,
+        object_key TEXT NOT NULL,
+        etag TEXT DEFAULT '',
+        payload_sha256 TEXT DEFAULT '',
+        compressed_size INTEGER DEFAULT 0,
+        snapshot_blob BLOB,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (scope_key, object_key)
+      )
+    ''');
     await batch.commit(noResult: true);
     for (final ddl in const [
       "ALTER TABLE book_deconstruct_reports ADD COLUMN cover_url TEXT DEFAULT ''",
       "ALTER TABLE book_deconstruct_reports ADD COLUMN synopsis TEXT DEFAULT ''",
       "ALTER TABLE rank_items ADD COLUMN detail_json TEXT DEFAULT ''",
+      "ALTER TABLE cloud_sync_cache ADD COLUMN snapshot_blob BLOB",
     ]) {
       try {
         await database.execute(ddl);
@@ -371,8 +385,34 @@ class LocalDbService {
   Future<String?> getSettingValue(String key) async {
     final database = await db;
     final rows = await database.query('settings', where: 'key = ?', whereArgs: [key], limit: 1);
-    if (rows.isEmpty) return null;
+    if (rows.isEmpty) { return null; }
     return rows.first['value']?.toString();
+  }
+
+  Future<void> _ensureCloudSyncCacheTable(Database database) async {
+    await database.execute("CREATE TABLE IF NOT EXISTS cloud_sync_cache (scope_key TEXT NOT NULL, object_key TEXT NOT NULL, etag TEXT DEFAULT '', payload_sha256 TEXT DEFAULT '', compressed_size INTEGER DEFAULT 0, snapshot_blob BLOB, updated_at TEXT NOT NULL, PRIMARY KEY (scope_key, object_key))");
+    try { await database.execute("ALTER TABLE cloud_sync_cache ADD COLUMN snapshot_blob BLOB"); } catch (_) {}
+  }
+
+  Future<Map<String, dynamic>?> getCloudSyncCache(String scopeKey, String objectKey) async {
+    final database = await db;
+    await _ensureCloudSyncCacheTable(database);
+    final rows = await database.query('cloud_sync_cache', where: 'scope_key = ? AND object_key = ?', whereArgs: [scopeKey, objectKey], limit: 1);
+    return rows.isEmpty ? null : Map<String, dynamic>.from(rows.first);
+  }
+
+  Future<void> upsertCloudSyncCache(String scopeKey, String objectKey, {String? etag, String? payloadSha256, int? compressedSize, List<int>? snapshotBlob}) async {
+    final database = await db;
+    await _ensureCloudSyncCacheTable(database);
+    final ex = await getCloudSyncCache(scopeKey, objectKey);
+    final now = DateTime.now().toIso8601String().substring(0, 19);
+    final effBlob = snapshotBlob != null ? Uint8List.fromList(snapshotBlob) : ex?['snapshot_blob'];
+    await database.insert('cloud_sync_cache', {'scope_key': scopeKey, 'object_key': objectKey, 'etag': etag ?? (ex?['etag'] ?? '').toString(), 'payload_sha256': payloadSha256 ?? (ex?['payload_sha256'] ?? '').toString(), 'compressed_size': compressedSize ?? ((ex?['compressed_size'] as num?)?.toInt() ?? 0), 'snapshot_blob': effBlob, 'updated_at': now}, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+  Future<bool> hasRagBookTitle(String title) async {
+    final database = await db;
+    final rows = await database.query('rag_books', columns: ['id'], where: 'title = ?', whereArgs: [title], limit: 1);
+    return rows.isNotEmpty;
   }
 
   Future<void> setSettingValue(String key, String value) async {
@@ -1206,11 +1246,8 @@ class LocalDbService {
   /// Import desktop/web/mobile full backup (`.json.gz` or `.json`) without touching local `settings`.
   Future<Map<String, int>> importFullBackupBytes(List<int> rawBytes) async {
     if (rawBytes.isEmpty) throw Exception('备份文件为空');
-    final plainBytes = (rawBytes.length >= 2 && rawBytes[0] == 0x1f && rawBytes[1] == 0x8b)
-        ? GZipDecoder().decodeBytes(rawBytes)
-        : rawBytes;
-    final bundle = jsonDecode(utf8.decode(plainBytes));
-    if (bundle is! Map<String, dynamic> || bundle['projects'] is! List) {
+    final bundle = SyncCodec.unpack(rawBytes);
+    if (bundle['projects'] is! List) {
       throw Exception('备份文件格式无效：缺少 projects 字段');
     }
 

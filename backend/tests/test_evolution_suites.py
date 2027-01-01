@@ -2199,6 +2199,14 @@ class TestEvolution40Suite(IsolatedDbTestCase):
         )
         self.assertTrue(is_auto_cloud_sync_enabled({}))
         self.assertFalse(is_auto_cloud_sync_enabled({"auto_cloud_sync": "false"}))
+        self.assertTrue(is_auto_cloud_sync_enabled({"auto_cloud_sync": "true"}))
+        import asyncio as _aio
+        from app.services.cloud_sync_service import auto_pull_from_cloud_on_startup, auto_push_to_cloud_on_shutdown
+        from app.services.book_drought_service import drought_square_cloud_sync_loop, flush_drought_cloud_sync_on_shutdown
+        self.assertEqual(_aio.run(auto_pull_from_cloud_on_startup()), {"skipped": True, "reason": "test_env"})
+        self.assertEqual(_aio.run(auto_push_to_cloud_on_shutdown()), {"skipped": True, "reason": "test_env"})
+        self.assertIsNone(_aio.run(drought_square_cloud_sync_loop()))
+        self.assertIsNone(_aio.run(flush_drought_cloud_sync_on_shutdown()))
         self.assertTrue(_is_cloud_object_missing_error(RuntimeError("对象存储下载失败 (404): NoSuchKey")))
         self.assertFalse(_is_cloud_object_missing_error(RuntimeError("对象存储下载失败 (403): AccessDenied")))
         self.assertFalse(_is_cloud_object_missing_error(TimeoutError("network timed out")))

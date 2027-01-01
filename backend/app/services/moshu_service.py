@@ -1614,7 +1614,7 @@ def build_chapter_outline_messages(
     ch_type = detect_chapter_type(f"{title_hint}\n{extra_instruction}", genre=genre_str)
     system = (
         "你是商业网文资深章纲策划。默认按 **2,000~3,000 字/章** 拆解 **2~3 个核心场次/节拍**（严禁单章硬塞 4~5 个大反转），"
-        "严格遵循用户指定的赛道要求；严禁把所有章节硬套成“轻视→打脸→震惊”单一模板，也严禁泄露信息差给尚未知情的配角。"
+        "严格遵循用户指定的赛道要求；严禁把所有章节硬套成“轻视→打脸→震惊”单一模板，也严禁泄露信息差给尚未知情的配角。纯中文创作，严禁在正文、标题、大纲或细纲中夹杂英文单词、英文缩写或原始 JSON 键名。"
     )
     user = f"""小说：《{project.get('title', '')}》（{genre_str}）
 世界观相关设定：{world_ctx or '（无）'}
@@ -1697,7 +1697,8 @@ def build_batch_chapter_outlines_messages(
 2. 相邻章的结尾钩子必须自然衔接到下一章镜头 1；
 3. `tension_score`（1-10）必须呈现波峰波谷节奏（例如 5 -> 6 -> 8 -> 6 -> 9），严禁连续 3 章平淡水文；
 4. 尽量回收或推进 1~2 条未回收长线伏笔，且严禁违背主角硬账本；
-5. **黄金前三章互动与立场自洽**：若规划包含第 1~3 章，每章第 1~2 场起就必须安排在场对手/熟人/买家的利益交锋、压价抢夺或讨债试探对话（严禁把整章主力篇幅安排为主角独自闷在地窖/荒屋熬药导致全章对话干瘪）；同章内人物买卖立场、身份称谓与境界梯度须严格前后一致。"""
+5. **纯中文输出铁律**：纯中文创作，严禁在正文、标题、大纲或细纲中夹杂英文单词、英文缩写或原始 JSON 键名。
+6. **黄金前三章互动与立场自洽**：若规划包含第 1~3 章，每章第 1~2 场起就必须安排在场对手/熟人/买家的利益交锋、压价抢夺或讨债试探对话（严禁把整章主力篇幅安排为主角独自闷在地窖/荒屋熬药导致全章对话干瘪）；同章内人物买卖立场、身份称谓与境界梯度须严格前后一致。"""
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
@@ -1806,7 +1807,7 @@ def build_writer_messages(
         _pn_time = str(PROSE_NATURALNESS_RULES.get("timeline_and_common_sense") or "感官反应、道具状态与台词信息必须符合当下时间点。")
         _pn_dlg = str(PROSE_NATURALNESS_RULES.get("natural_dialogue") or "多数台词干净直说，只在情绪转折或拉扯时偶尔自然带出；一般人物与主角严禁强加固定口头禅或习惯性小动作。")
         system = f"""你是职业网文白金作家，严格按以下规则直接输出小说正文（禁输出标题、前言或任何解释）：
-1. **故事推进与六项写作底线（最高原则）**：讲好故事、直入核心冲突！①**详略分寸**：{_pn_pace}②**精确数字克制**：{_pn_num}③**因果桥不断层**：{_pn_bridge}④**视角锚点连贯**：{_pn_pov}⑤**常识与时间线自洽**：{_pn_time}⑥**严禁凑字微动作**：禁硬塞反复端茶、前踏半寸、推远两寸、擦灰拧袖等拖节奏细节。
+1. **故事推进与六项写作底线（最高原则）**：纯中文创作，严禁在正文、标题、大纲或细纲中夹杂英文单词、英文缩写或原始 JSON 键名。讲好故事、直入核心冲突！①**详略分寸**：{_pn_pace}②**精确数字克制**：{_pn_num}③**因果桥不断层**：{_pn_bridge}④**视角锚点连贯**：{_pn_pov}⑤**常识与时间线自洽**：{_pn_time}⑥**严禁凑字微动作**：禁硬塞反复端茶、前踏半寸、推远两寸、擦灰拧袖等拖节奏细节。
 2. **自然去套壳对照**（只在关键转折点用干净利落的动作或台词点睛，杜绝心理播报、万能比喻、工具人震惊与伪深沉排比）：
    - {plastic_example}
    - {platinum_example}
@@ -2768,7 +2769,7 @@ _END_SPEECH_PUNCT_RE = re.compile(r"[。！？…]$")
 
 def normalize_dialogue_quotes(text: str) -> str:
     """Convert standalone single-quoted speech (‘...’ or '...') and stray ASCII double-quoted CJK ("...") into standard Chinese full-width double quotes (“...”) without touching nested quotes inside “...”."""
-    if not text or ("‘" not in text and "'" not in text and '"' not in text):
+    if not text or ("‘" not in text and "'" not in text and '"' not in text and "”" not in text):
         return text
 
     def _replace_segment(seg: str, whole_line: str) -> str:
@@ -2802,17 +2803,21 @@ def normalize_dialogue_quotes(text: str) -> str:
     new_lines: List[str] = []
     for raw_ln in text.splitlines():
         if "‘" not in raw_ln and "'" not in raw_ln and '"' not in raw_ln:
-            new_lines.append(raw_ln)
-            continue
-        parts = _DBL_QUOTE_SEG_RE.split(raw_ln)
-        rebuilt: List[str] = []
-        for idx, part in enumerate(parts):
-            # Odd indices are already enclosed in “...” (keep inner single quotes intact)
-            if idx % 2 == 1:
-                rebuilt.append(part)
-            else:
-                rebuilt.append(_replace_segment(part, raw_ln))
-        new_lines.append("".join(rebuilt))
+            fixed_ln = raw_ln
+        else:
+            parts = _DBL_QUOTE_SEG_RE.split(raw_ln)
+            rebuilt: List[str] = []
+            for idx, part in enumerate(parts):
+                # Odd indices are already enclosed in “...” (keep inner single quotes intact)
+                if idx % 2 == 1:
+                    rebuilt.append(part)
+                else:
+                    rebuilt.append(_replace_segment(part, raw_ln))
+            fixed_ln = "".join(rebuilt)
+        if "”" in fixed_ln:
+            fixed_ln = re.sub(r"([：:,，]\s*)”([^“”\n]{1,180}”)", r"\1“\2", fixed_ln)
+            fixed_ln = re.sub(r"^(\s*)”([^“”\n]{1,180}”)$", r"\1“\2", fixed_ln)
+        new_lines.append(fixed_ln)
     return "\n".join(new_lines)
 
 
@@ -2821,13 +2826,19 @@ _EDITORIAL_NOTE_RE = re.compile(
 )
 _EDITORIAL_DELETE_ACTION_RE = re.compile(r"^[（(\[【]\s*(?:删除|删去|去掉|删掉|移除)")
 _MD_ITALIC_LINE_RE = re.compile(r"^\*([^*\n]{2,70})\*$")
+_JSON_ARTIFACT_RE = re.compile(
+    r'[}\]][\s,]*[{\[]|["”]\s*\},\s*\{|"\s*,\s*"(?:original|revised|reason|issue_type|category)[a-z_]*"\s*:'
+)
+_JSON_ARTIFACT_TAIL_RE = re.compile(r'\s*\},\s*\{(?:["“”])?$')
 
 
 def sanitize_patch_revision(rev: str) -> Tuple[bool, str]:
-    """Validate surgical patch revision text: allow genuine deletions, block/clean leaked LLM editorial notes."""
+    """Validate surgical patch revision text: allow genuine deletions, block/clean leaked LLM editorial notes or JSON artifacts."""
     txt = (rev or "").strip()
     if not txt:
         return True, ""
+    if _JSON_ARTIFACT_RE.search(txt):
+        return False, ""
     if _EDITORIAL_NOTE_RE.match(txt):
         if _EDITORIAL_DELETE_ACTION_RE.match(txt):
             return True, ""
@@ -2881,11 +2892,12 @@ def dedupe_beat_repetition(beat_text: str, prev_text: str = "") -> str:
         if md_m:
             para = f"【{md_m.group(1).strip()}】"
         para = _PROMPT_ECHO_TAIL_RE.sub("", para).strip()
+        para = _JSON_ARTIFACT_TAIL_RE.sub("", para).strip()
         if not para:
             continue
         para = _STUTTER_TAIL_RE.sub(r"\1\2", para)
 
-        # 1) Remove intra-beat adjacent duplicates AND sentences already written in previous beats (even if merged into longer paragraphs)
+        # 1) Remove intra-beat adjacent duplicates AND sentences/clauses already written in previous beats or previous sentence
         sents = re.findall(r"[^。！？\n]+[。！？]?”?|[^。！？\n]+$", para)
         if sents:
             dedup_sents: List[str] = []
@@ -2895,6 +2907,8 @@ def dedupe_beat_repetition(beat_text: str, prev_text: str = "") -> str:
                 if not sn:
                     continue
                 if len(sn) >= 8 and (sn == prev_sn or sn in seen_beat_sents_norm or sn in prev_sents_norm):
+                    continue
+                if len(sn) >= 12 and any(len(ls) > len(sn) and sn in ls for ls in prev_long_sents):
                     continue
                 if len(sn) >= 16 and any(
                     abs(len(sn) - len(ls)) <= max(len(sn), len(ls)) * 0.35

@@ -4,7 +4,6 @@ import '../../models/app_models.dart';
 import '../../services/llm_client_service.dart';
 import '../../services/local_db_service.dart';
 import '../../services/object_storage_service.dart';
-import '../../services/remote_db_service.dart';
 import '../../services/storage_export_service.dart';
 import '../../services/asset_structure_parser.dart';
 import '../../services/webnovel_engine.dart';
@@ -425,11 +424,7 @@ class _WriterWorkbenchScreenState extends State<WriterWorkbenchScreen> {
             includeEpub: false,
           );
         }
-        if (settings.storageMode == 'object_storage' && settings.objEndpoint.trim().isNotEmpty) {
-          ObjectStorageService.instance.pushWorkspaceToCloud(settings, _db).catchError((_) => 0);
-        } else if (settings.storageMode != 'local' && settings.remoteDbUrl.trim().isNotEmpty) {
-          RemoteDbService.instance.pushLocalToRemote(settings, _db).catchError((_) => 0);
-        }
+        // Manual-only cloud sync policy: saving a chapter never auto-pushes to cloud.
         await _loadChapters(_project!.id!);
       }
       if (showSnackOnSuccess) _showSnack('已保存至本地数据库');

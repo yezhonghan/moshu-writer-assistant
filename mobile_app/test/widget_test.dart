@@ -2006,6 +2006,10 @@ void main() {
     await svc.clearLlmMetrics();
 
     // 4. Auto cloud sync settings & object storage config detection
+    final sDefault = AppSettings();
+    expect(sDefault.autoCloudSync, isTrue);
+    final sEmpty = AppSettings.fromMap({});
+    expect(sEmpty.autoCloudSync, isTrue);
     final sOff = AppSettings.fromMap({'auto_cloud_sync': 'false', 'architect_thinking_mode': 'enabled'});
     expect(sOff.autoCloudSync, isFalse);
     expect(sOff.architectThinkingMode, 'enabled');
@@ -2693,7 +2697,7 @@ void main() {
 
     // applyCoreTombstonesToLocalDb removes ai_generation_history covered by remote tombstone
     final tombDel = await db.applyCoreTombstonesToLocalDb({
-      ('ai_history', saved2['record_uid'].toString()): '2026-12-31T23:59:59',
+      ('ai_history', saved2['record_uid'].toString()): '2099-12-31T23:59:59',
     });
     expect(tombDel, greaterThanOrEqualTo(1));
     expect((await db.listAiHistory(kind: 'world_audit', projectId: p.id)), isEmpty);

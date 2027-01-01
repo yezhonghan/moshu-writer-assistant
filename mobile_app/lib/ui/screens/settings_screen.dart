@@ -315,7 +315,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _importFullBackup() async {
     if (_backupBusy) return;
-    final picked = await _storage.pickBinaryFile(extensions: const ['gz', 'json']);
+    final picked = await _storage.pickBinaryFile(extensions: const ['gz', 'xz', 'bz2', 'json']);
     if (picked == null || picked.bytes.isEmpty || !mounted) return;
 
     final confirmed = await showDialog<bool>(
@@ -1616,7 +1616,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                         builder: (ctx) => AlertDialog(
                                           title: const Text('确认从云端拉取合并', style: TextStyle(fontSize: 16)),
                                           content: const Text(
-                                            '即将从对象存储拉取 sync/moshu_cloud_sync.json 并合并到本地，同名作品与章节将以云端版本为准更新。',
+                                            '即将从对象存储拉取 sync/moshu_cloud_sync.json、参考书库与拆书榜单并合并到本地，同名作品与章节将以云端版本为准更新。',
                                             style: TextStyle(fontSize: 13, height: 1.5),
                                           ),
                                           actions: [
@@ -1634,13 +1634,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                         final s = _collectSettings();
                                         await _db.saveSettings(s);
                                         final cnt = await _obj.pullWorkspaceFromCloud(s, _db);
+                                        var disc = const <String, int>{};
+                                        try {
+                                          disc = await _obj.pullAllDiscoveryFromCloud(s, _db);
+                                        } catch (_) {}
                                         try {
                                           await _obj.pullDeconstructCacheFromCloud(s);
                                         } catch (_) {}
                                         try {
                                           await _obj.pullLlmUsageFromCloud(s);
                                         } catch (_) {}
-                                        if (mounted) setState(() => _objStatus = '已从对象存储拉取并合并 $cnt 部作品、历史与调用流水到本地');
+                                        final ragCnt = disc['rag_books'] ?? 0;
+                                        final repCnt = disc['book_reports'] ?? 0;
+                                        final rankCnt = disc['rank_lists'] ?? 0;
+                                        if (mounted) {
+                                          setState(() => _objStatus =
+                                              '已从对象存储拉取并合并 $cnt 部作品、$ragCnt 本参考书、$repCnt 份拆书、$rankCnt 个榜单与调用流水到本地');
+                                        }
                                       } catch (e) {
                                         if (mounted) setState(() => _objStatus = '云同步拉取失败: $e');
                                       } finally {

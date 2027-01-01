@@ -760,8 +760,9 @@ async def import_rag_chunks_file(file: UploadFile = File(...)):
     raw = await file.read()
     if not raw:
         raise HTTPException(status_code=400, detail="上传文件为空")
+    from ..services.sync_codec import unpack_payload
     try:
-        payload = json.loads(raw.decode("utf-8"))
+        payload = unpack_payload(raw)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"JSON 解析失败: {exc}")
 
@@ -779,7 +780,8 @@ async def upload_rag_book_object_storage(book_id: int):
         data = _export_single_rag_book(book_id)
         cfg = load_settings()
         safe = re.sub(r'[\\/:*?"<>|]', "_", data["book"]["title"]).strip() or f"book_{book_id}"
-        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        from ..services.sync_codec import CONTENT_TYPE_BY_CODEC, pack_payload
+        raw, _, _ = pack_payload(data, codec="xz", preset=6)
         res = await upload_object(
             provider=cfg.get("obj_provider", "s3"),
             endpoint=cfg.get("obj_endpoint", ""),
@@ -787,9 +789,9 @@ async def upload_rag_book_object_storage(book_id: int):
             region=cfg.get("obj_region", "auto"),
             access_key=cfg.get("obj_access_key", ""),
             secret_key=cfg.get("obj_secret_key", ""),
-            object_key=f"rag/{safe}_rag_chunks.json",
+            object_key=f"rag/{safe}_rag_chunks.json.xz",
             data=raw,
-            content_type="application/json; charset=utf-8",
+            content_type=CONTENT_TYPE_BY_CODEC["xz"],
         )
         return {"ok": True, "url": res["url"], "chunks": len(data["chunks"])}
     except HTTPException:
@@ -800,27 +802,13 @@ async def upload_rag_book_object_storage(book_id: int):
 
 @router.post("/sync-push")
 async def sync_push_rag_library():
+    from ..services.cloud_sync_service import push_rag_to_object_storage
     from ..services.llm_service import load_settings
-    from ..services.object_storage_service import upload_object
 
     try:
-        with db_session() as conn:
-            ids = [r["id"] for r in conn.execute("SELECT id FROM rag_books ORDER BY id ASC").fetchall()]
-        books_data = [_export_single_rag_book(bid) for bid in ids]
         cfg = load_settings()
-        raw = json.dumps({"synced_at": datetime.now().isoformat(timespec="seconds"), "books": books_data}, ensure_ascii=False).encode("utf-8")
-        res = await upload_object(
-            provider=cfg.get("obj_provider", "s3"),
-            endpoint=cfg.get("obj_endpoint", ""),
-            bucket=cfg.get("obj_bucket", ""),
-            region=cfg.get("obj_region", "auto"),
-            access_key=cfg.get("obj_access_key", ""),
-            secret_key=cfg.get("obj_secret_key", ""),
-            object_key="rag/moshu_rag_library.json",
-            data=raw,
-            content_type="application/json; charset=utf-8",
-        )
-        return {"ok": True, "url": res["url"], "books_count": len(books_data)}
+        res = await push_rag_to_object_storage(cfg)
+        return {"ok": True, "url": res.get("rag_url", ""), "books_count": res.get("rag_books_count", 0), **res}
     except HTTPException:
         raise
     except Exception as exc:
@@ -828,25 +816,15 @@ async def sync_push_rag_library():
 
 
 @router.post("/sync-pull")
-async def sync_pull_rag_library():
+async def sync_pull_rag_library(force: bool = False):
+    from ..services.cloud_sync_service import pull_rag_from_object_storage
     from ..services.llm_service import load_settings
-    from ..services.object_storage_service import download_object
 
     try:
         cfg = load_settings()
-        raw = await download_object(
-            provider=cfg.get("obj_provider", "s3"),
-            endpoint=cfg.get("obj_endpoint", ""),
-            bucket=cfg.get("obj_bucket", ""),
-            region=cfg.get("obj_region", "auto"),
-            access_key=cfg.get("obj_access_key", ""),
-            secret_key=cfg.get("obj_secret_key", ""),
-            object_key="rag/moshu_rag_library.json",
-        )
-        payload = json.loads(raw.decode("utf-8"))
-        entries = payload.get("books", [])
-        imported = [_import_rag_book_payload(e) for e in entries if isinstance(e, dict)]
-        return {"ok": True, "books_count": len(imported), "imported": imported}
+        res = await pull_rag_from_object_storage(cfg, force=force)
+        invalidate_rag_cache()
+        return {"ok": True, "books_count": res.get("rag_books_count", 0), **res}
     except HTTPException:
         raise
     except Exception as exc:

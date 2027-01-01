@@ -10,6 +10,7 @@ import 'llm_client_service.dart';
 import 'local_db_service.dart';
 import 'object_storage_service.dart';
 import 'storage_export_service.dart';
+import 'sync_codec.dart';
 import 'webnovel_engine.dart';
 
 /// Handles `/api/projects/*`, `/api/rag/*`, and `/api/writer/*` offline on Android
@@ -2507,8 +2508,7 @@ class BridgeProjectsRagHandler {
     }
     if (path == '/api/rag/import-chunks' && m == 'POST') {
       final mp = await BridgeHttp.readMultipart(req);
-      final raw = utf8.decode(mp.fileBytes ?? [], allowMalformed: true);
-      final decoded = jsonDecode(raw) as Map<String, dynamic>;
+      final decoded = SyncCodec.unpack(mp.fileBytes ?? const <int>[]);
       final cnt = await _db.importRagPayloadJson(decoded);
       await BridgeHttp.sendJson(res, {'ok': true, 'imported': List.generate(cnt, (i) => {'book_id': i + 1, 'title': '已导入参考书', 'chunks': 1})});
       return true;
@@ -2516,12 +2516,13 @@ class BridgeProjectsRagHandler {
     if (path == '/api/rag/sync-push' && m == 'POST') {
       final s = await _db.getSettings();
       final cnt = await _obj.pushRagLibraryToCloud(s, _db);
-      await BridgeHttp.sendJson(res, {'ok': true, 'url': 'sync/moshu_rag_sync.json.gz', 'books_count': cnt});
+      await BridgeHttp.sendJson(res, {'ok': true, 'url': ObjectStorageService.ragManifestKey, 'books_count': cnt});
       return true;
     }
     if (path == '/api/rag/sync-pull' && m == 'POST') {
+      final force = req.uri.queryParameters['force'] == 'true' || req.uri.queryParameters['force'] == '1';
       final s = await _db.getSettings();
-      final cnt = await _obj.pullRagLibraryFromCloud(s, _db);
+      final cnt = await _obj.pullRagLibraryFromCloud(s, _db, force: force);
       await BridgeHttp.sendJson(res, {'ok': true, 'books_count': cnt});
       return true;
     }

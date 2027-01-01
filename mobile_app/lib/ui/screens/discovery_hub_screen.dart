@@ -8,6 +8,7 @@ import '../../services/mobile_intel_log_service.dart';
 import '../../services/object_storage_service.dart';
 import '../../services/rank_crawler_mobile_service.dart';
 import '../../services/storage_export_service.dart';
+import '../../services/sync_codec.dart';
 import '../../services/webnovel_engine.dart';
 import '../theme/app_theme.dart';
 import '../widgets/adaptive_shell.dart';
@@ -1959,10 +1960,10 @@ class _DiscoveryHubScreenState extends State<DiscoveryHubScreen> {
   }
 
   Future<void> _importRagJsonFile() async {
-    final picked = await _storage.pickTextFile(extensions: const ['json']);
-    if (picked == null) return;
+    final picked = await _storage.pickBinaryFile(extensions: const ['json', 'gz', 'xz', 'bz2']);
+    if (picked == null || picked.bytes.isEmpty) return;
     try {
-      final decoded = jsonDecode(picked.content) as Map<String, dynamic>;
+      final decoded = SyncCodec.unpack(picked.bytes);
       final cnt = await _db.importRagPayloadJson(decoded);
       await _loadBooks();
       _showSnack('已导入 $cnt 本参考书切片！');

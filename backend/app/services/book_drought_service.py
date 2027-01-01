@@ -24,7 +24,9 @@ from urllib.parse import unquote
 from ..database import db_session
 from .fanqie_font_decoder import decode_fanqie_checked
 from .llm_service import chat_completion, load_settings
-from .object_storage_service import download_object, upload_object
+from .object_storage_service import download_object, download_object_conditional, upload_object
+from .sync_codec import CONTENT_TYPE_BY_CODEC, compute_canonical_content_hash, pack_payload, unpack_payload
+_ORIG_DL = download_object
 from .outbound_service import sanitized_fetch
 
 logger = logging.getLogger(__name__)
@@ -1491,124 +1493,83 @@ def _is_object_storage_configured(cfg: Dict[str, str]) -> bool:
     return bool((cfg.get("obj_access_key") or "").strip() and (cfg.get("obj_secret_key") or "").strip())
 
 
-async def _try_pull_and_merge_remote(cfg: Dict[str, str]) -> Optional[Dict[str, int]]:
-    """Best-effort download & merge remote drought topics into local SQLite (returns None if remote object does not exist yet)."""
+async def _dl_drought_cond(cfg: Dict[str, str], *, force: bool = False) -> Dict[str, Any]:
+    from .cloud_sync_service import _get_sync_cache, _sync_scope_key
+    cached = _get_sync_cache(_sync_scope_key(cfg), DROUGHT_CLOUD_OBJECT_KEY)
+    etag_req = "" if force else str((cached or {}).get("etag") or "").strip()
+    kw = dict(provider=cfg.get("obj_provider") or "s3", endpoint=cfg.get("obj_endpoint") or "", bucket=cfg.get("obj_bucket") or "", region=cfg.get("obj_region") or "auto", access_key=cfg.get("obj_access_key") or "", secret_key=cfg.get("obj_secret_key") or "", object_key=DROUGHT_CLOUD_OBJECT_KEY)
+    if download_object is _ORIG_DL: return await download_object_conditional(**kw, if_none_match=etag_req)
+    return {"not_modified": False, "etag": "", "data": await download_object(**kw)}
+
+def _has_local_drought_topics() -> bool:
     try:
-        raw = await download_object(
-            provider=cfg.get("obj_provider") or "s3",
-            endpoint=cfg.get("obj_endpoint") or "",
-            bucket=cfg.get("obj_bucket") or "",
-            region=cfg.get("obj_region") or "auto",
-            access_key=cfg.get("obj_access_key") or "",
-            secret_key=cfg.get("obj_secret_key") or "",
-            object_key=DROUGHT_CLOUD_OBJECT_KEY,
-        )
-        if not raw:
-            return None
-        text = gzip.decompress(raw).decode("utf-8") if raw[:2] == b"\x1f\x8b" else raw.decode("utf-8")
-        payload = json.loads(text)
+        with db_session() as conn: return int(conn.execute("SELECT COUNT(*) FROM fanqie_drought_topics").fetchone()[0] or 0) > 0
+    except Exception: return False
+
+async def _try_pull_and_merge_remote(cfg: Dict[str, str]) -> Optional[Dict[str, int]]:
+    from .cloud_sync_service import _sync_scope_key, _upsert_sync_cache
+    try:
+        res = await _dl_drought_cond(cfg, force=not _has_local_drought_topics())
+        if res.get("not_modified"): return {"topics_merged": 0, "history_merged": 0}
+        raw = bytes(res.get("data") or b"")
+        if not raw: return None
+        payload = unpack_payload(raw)
         if isinstance(payload, dict):
-            return apply_drought_cloud_payload(payload)
-    except Exception as exc:
-        logger.info("Drought square remote pre-merge skipped (object may not exist yet): %s", exc)
+            c = apply_drought_cloud_payload(payload)
+            _upsert_sync_cache(_sync_scope_key(cfg), DROUGHT_CLOUD_OBJECT_KEY, etag=str(res.get("etag") or ""), payload_sha256=compute_canonical_content_hash(payload), compressed_size=len(raw))
+            return c
+    except Exception as exc: logger.info("Drought square remote pre-merge skipped: %s", exc)
     return None
 
 
-async def sync_drought_topics_to_cloud(
-    *,
-    silent: bool = True,
-    merge_remote: bool = True,
-    reason: str = "manual",
-) -> Dict[str, Any]:
-    cfg = load_settings()
-    now = datetime.now().isoformat(timespec="seconds")
+async def sync_drought_topics_to_cloud(*, silent: bool = True, merge_remote: bool = True, reason: str = "manual", force: bool = False) -> Dict[str, Any]:
+    from .cloud_sync_service import _get_sync_cache, _sync_scope_key, _upsert_sync_cache
+    cfg = load_settings(); now = datetime.now().isoformat(timespec="seconds")
     if not _is_object_storage_configured(cfg):
-        msg = "未配置云端对象存储（仅本地保存，配置后自动双向同步）"
-        _save_cloud_sync_meta("", msg)
-        if not silent:
-            raise ValueError("请先在「模型与云端设置」中配置对象存储 Endpoint / Bucket / Key")
+        msg = "未配置云端对象存储（仅本地保存，配置后自动双向同步）"; _save_cloud_sync_meta("", msg)
+        if not silent: raise ValueError("请先在「模型与云端设置」中配置对象存储 Endpoint / Bucket / Key")
         return {"ok": False, "skipped": True, "detail": msg}
-
-    merged_remote: Optional[Dict[str, int]] = None
-    if merge_remote:
-        merged_remote = await _try_pull_and_merge_remote(cfg)
-    else:
-        try:
-            compact_drought_topic_history()
-        except Exception:
-            pass
-
-    payload = build_drought_cloud_payload()
-    raw_bytes = gzip.compress(json.dumps(payload, ensure_ascii=False).encode("utf-8"), compresslevel=6)
+    merged_remote = await _try_pull_and_merge_remote(cfg) if merge_remote else None
+    if not merge_remote:
+        try: compact_drought_topic_history()
+        except Exception: pass
+    payload = build_drought_cloud_payload(); raw_bytes, sha, _ = pack_payload(payload, codec="xz", preset=6)
+    scope = _sync_scope_key(cfg); cached = _get_sync_cache(scope, DROUGHT_CLOUD_OBJECT_KEY)
+    if (not force) and cached and cached.get("payload_sha256") == sha:
+        msg = f"云端书荒数据无变更，已跳过重复上传（{len(payload['topics'])} 话题）"; _save_cloud_sync_meta(now, msg)
+        return {"ok": True, "skipped": True, "synced_at": now, "topics_count": len(payload["topics"]), "history_count": len(payload["history"]), "size": int(cached.get("compressed_size") or len(raw_bytes)), "url": "", "detail": msg}
     try:
-        res = await upload_object(
-            provider=cfg.get("obj_provider") or "s3",
-            endpoint=cfg.get("obj_endpoint") or "",
-            bucket=cfg.get("obj_bucket") or "",
-            region=cfg.get("obj_region") or "auto",
-            access_key=cfg.get("obj_access_key") or "",
-            secret_key=cfg.get("obj_secret_key") or "",
-            object_key=DROUGHT_CLOUD_OBJECT_KEY,
-            data=raw_bytes,
-            content_type="application/gzip",
-        )
-        reason_lbl = {"hourly": "每小时自动", "shutdown": "退出自动", "manual": "手动"}.get(reason, "自动")
-        merge_note = (
-            f"（先合并云端 {merged_remote['topics_merged']} 话题）"
-            if merged_remote and merged_remote.get("topics_merged")
-            else ""
-        )
-        msg = f"{reason_lbl}合并推送云端成功{merge_note}：{len(payload['topics'])} 话题 / {len(payload['history'])} 历史点"
-        _save_cloud_sync_meta(now, msg)
-        return {
-            "ok": True,
-            "synced_at": now,
-            "topics_count": len(payload["topics"]),
-            "history_count": len(payload["history"]),
-            "size": len(raw_bytes),
-            "url": res.get("url", ""),
-            "detail": msg,
-        }
+        res = await upload_object(provider=cfg.get("obj_provider") or "s3", endpoint=cfg.get("obj_endpoint") or "", bucket=cfg.get("obj_bucket") or "", region=cfg.get("obj_region") or "auto", access_key=cfg.get("obj_access_key") or "", secret_key=cfg.get("obj_secret_key") or "", object_key=DROUGHT_CLOUD_OBJECT_KEY, data=raw_bytes, content_type=CONTENT_TYPE_BY_CODEC["xz"])
+        _upsert_sync_cache(scope, DROUGHT_CLOUD_OBJECT_KEY, etag=str(res.get("etag") or ""), payload_sha256=sha, compressed_size=len(raw_bytes))
+        rl = {"hourly": "每小时自动", "shutdown": "退出自动", "manual": "手动"}.get(reason, "自动")
+        mn = f"（先合并云端 {merged_remote['topics_merged']} 话题）" if merged_remote and merged_remote.get("topics_merged") else ""
+        msg = f"{rl}合并推送云端成功{mn}：{len(payload['topics'])} 话题 / {len(payload['history'])} 历史点"; _save_cloud_sync_meta(now, msg)
+        return {"ok": True, "skipped": False, "synced_at": now, "topics_count": len(payload["topics"]), "history_count": len(payload["history"]), "size": len(raw_bytes), "url": res.get("url", ""), "detail": msg}
     except Exception as exc:
-        msg = f"云端同步失败：{exc}"
-        _save_cloud_sync_meta(now, msg)
-        if not silent:
-            raise
-        logger.info("Drought square auto cloud sync failed: %s", exc)
-        return {"ok": False, "detail": msg}
+        msg = f"云端同步失败：{exc}"; _save_cloud_sync_meta(now, msg)
+        if not silent: raise
+        logger.info("Drought square auto cloud sync failed: %s", exc); return {"ok": False, "detail": msg}
 
-
-async def pull_drought_topics_from_cloud(*, silent: bool = False, reason: str = "manual") -> Dict[str, Any]:
+async def pull_drought_topics_from_cloud(*, silent: bool = False, reason: str = "manual", force: bool = False) -> Dict[str, Any]:
+    from .cloud_sync_service import _sync_scope_key, _upsert_sync_cache
     cfg = load_settings()
     if not _is_object_storage_configured(cfg):
-        msg = "未配置云端对象存储（仅本地保存，配置后自动双向同步）"
-        _save_cloud_sync_meta("", msg)
-        if not silent:
-            raise ValueError("请先在「模型与云端设置」中配置对象存储 Endpoint / Bucket / Key")
+        msg = "未配置云端对象存储（仅本地保存，配置后自动双向同步）"; _save_cloud_sync_meta("", msg)
+        if not silent: raise ValueError("请先在「模型与云端设置」中配置对象存储 Endpoint / Bucket / Key")
         return {"ok": False, "skipped": True, "detail": msg}
     try:
-        raw = await download_object(
-            provider=cfg.get("obj_provider") or "s3",
-            endpoint=cfg.get("obj_endpoint") or "",
-            bucket=cfg.get("obj_bucket") or "",
-            region=cfg.get("obj_region") or "auto",
-            access_key=cfg.get("obj_access_key") or "",
-            secret_key=cfg.get("obj_secret_key") or "",
-            object_key=DROUGHT_CLOUD_OBJECT_KEY,
-        )
-        text = gzip.decompress(raw).decode("utf-8") if raw[:2] == b"\x1f\x8b" else raw.decode("utf-8")
-        payload = json.loads(text)
-        counts = apply_drought_cloud_payload(payload)
-        now = datetime.now().isoformat(timespec="seconds")
-        reason_lbl = {"startup": "启动自动", "hourly": "每小时自动", "manual": "手动"}.get(reason, "自动")
-        msg = f"{reason_lbl}拉取合并云端成功（{counts['topics_merged']} 话题 / 新增 {counts['history_merged']} 历史点）"
-        _save_cloud_sync_meta(now, msg)
-        return {"ok": True, "synced_at": now, "detail": msg, **counts}
+        res = await _dl_drought_cond(cfg, force=force or (not _has_local_drought_topics())); now = datetime.now().isoformat(timespec="seconds")
+        if res.get("not_modified"):
+            msg = "云端书荒数据无变更（304 零流量跳过）"; _save_cloud_sync_meta(now, msg)
+            return {"ok": True, "not_modified": True, "synced_at": now, "detail": msg, "topics_merged": 0, "history_merged": 0}
+        raw = bytes(res.get("data") or b""); payload = unpack_payload(raw); counts = apply_drought_cloud_payload(payload)
+        _upsert_sync_cache(_sync_scope_key(cfg), DROUGHT_CLOUD_OBJECT_KEY, etag=str(res.get("etag") or ""), payload_sha256=compute_canonical_content_hash(payload), compressed_size=len(raw))
+        rl = {"startup": "启动自动", "hourly": "每小时自动", "manual": "手动"}.get(reason, "自动")
+        msg = f"{rl}拉取合并云端成功（{counts['topics_merged']} 话题 / 新增 {counts['history_merged']} 历史点）"; _save_cloud_sync_meta(now, msg)
+        return {"ok": True, "not_modified": False, "synced_at": now, "detail": msg, **counts}
     except Exception as exc:
-        if not silent:
-            raise
-        logger.info("Drought square silent cloud pull skipped: %s", exc)
-        return {"ok": False, "skipped": True, "detail": f"云端尚无历史备份或暂不可达：{exc}"}
+        if not silent: raise
+        logger.info("Drought square silent cloud pull skipped: %s", exc); return {"ok": False, "skipped": True, "detail": f"云端尚无历史备份或暂不可达：{exc}"}
 
 
 async def sync_drought_topics_bidirectional(*, reason: str = "hourly", silent: bool = True) -> Dict[str, Any]:
@@ -1617,16 +1578,19 @@ async def sync_drought_topics_bidirectional(*, reason: str = "hourly", silent: b
 
 
 async def drought_square_cloud_sync_loop() -> None:
-    """Startup pull-merge + hourly bidirectional pull-merge-push cloud sync scheduler."""
+    """Startup pull-merge + hourly bidirectional pull-merge-push cloud sync scheduler (respects auto_cloud_sync)."""
     if "unittest" in sys.modules or "pytest" in sys.modules:
         return
+    from .cloud_sync_service import is_auto_cloud_sync_enabled
     try:
         await asyncio.sleep(2.0)
-        await pull_drought_topics_from_cloud(silent=True, reason="startup")
+        if is_auto_cloud_sync_enabled(load_settings(bypass_cache=True)):
+            await pull_drought_topics_from_cloud(silent=True, reason="startup")
         while True:
             await asyncio.sleep(3600)
             try:
-                await sync_drought_topics_bidirectional(reason="hourly", silent=True)
+                if is_auto_cloud_sync_enabled(load_settings(bypass_cache=True)):
+                    await sync_drought_topics_bidirectional(reason="hourly", silent=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1636,17 +1600,16 @@ async def drought_square_cloud_sync_loop() -> None:
 
 
 async def flush_drought_cloud_sync_on_shutdown(timeout_sec: float = 8.0) -> None:
-    """Merge with cloud and push latest local drought topics when the app shuts down."""
+    """Merge with cloud and push latest local drought topics on shutdown when auto_cloud_sync is enabled."""
     if "unittest" in sys.modules or "pytest" in sys.modules:
         return
+    from .cloud_sync_service import is_auto_cloud_sync_enabled
+    if not is_auto_cloud_sync_enabled(load_settings(bypass_cache=True)):
+        return
     try:
-        await asyncio.wait_for(
-            sync_drought_topics_bidirectional(reason="shutdown", silent=True),
-            timeout=timeout_sec,
-        )
+        await asyncio.wait_for(sync_drought_topics_bidirectional(reason="shutdown", silent=True), timeout=timeout_sec)
     except Exception as exc:
         logger.info("Shutdown drought cloud sync skipped: %s", exc)
-
 
 _DROUGHT_TOPIC_DETAIL_APIS = (
     "https://" + "api5-normal-sinfonlinea." + "fqnovel.com/reading/ugc/topic/detail/v1/?topic_id={topic_id}&aid=1967",
@@ -1799,7 +1762,7 @@ async def _enrich_drought_topics_metadata(topics: List[Dict[str, Any]]) -> None:
 async def fetch_and_record_drought_square(
     *,
     source_url: Optional[str] = None,
-    sync_cloud: bool = True,
+    sync_cloud: bool = False,
 ) -> Dict[str, Any]:
     """Fetch Fanqie Book Drought Square once, aggregate deduplicated topics, record history, and auto-sync cloud."""
     lock = _get_fetch_lock()

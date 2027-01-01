@@ -771,3 +771,29 @@ def check_opening_hook(text: str, ch_num: int = 1) -> Dict[str, Any]:
         "dialogue_ratio": dialogue_ratio,
         "anti_summary_warnings": anti_summary_warnings,
     }
+
+
+_UNEXPECTED_ENGLISH_ALLOWLIST = frozenset({"ai","api","app","atm","bgm","boss","bug","cctv","ceo","cfo","cg","cp","cpu","css","cto","dna","dvd","epub","fbi","fps","gb","gif","gps","gpu","hp","html","http","https","id","ip","iq","it","jpg","json","kb","kg","km","ktv","led","lv","mb","md","mp","mv","npc","ok","os","pc","pdf","pk","pm","png","pov","ppt","qq","qr","ram","rpg","rv","sim","sms","sos","spa","suv","tv","txt","ui","url","usb","utf","vip","vr","vs","wifi","xp"})
+_UNEXPECTED_ENGLISH_RE = re.compile(r"[A-Za-z]{2,}")
+
+
+def detect_unexpected_english(text: str, allowlist: Optional[set[str]] = None) -> List[Dict[str, Any]]:
+    """检测中文正文或大纲中意外混入的非白名单英文单词（纯增量诊断，不改变既有评分）。"""
+    if not text:
+        return []
+    allowed = _UNEXPECTED_ENGLISH_ALLOWLIST if allowlist is None else {w.lower() for w in allowlist}
+    grouped: Dict[str, Dict[str, Any]] = {}
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        for m in _UNEXPECTED_ENGLISH_RE.finditer(raw_line):
+            word = m.group(0)
+            key = word.lower()
+            if key in allowed:
+                continue
+            entry = grouped.get(key)
+            if entry is None:
+                lo = max(0, m.start() - 12)
+                hi = min(len(raw_line), m.end() + 12)
+                grouped[key] = {"word": word, "line": line_no, "count": 1, "snippet": raw_line[lo:hi].strip()}
+            else:
+                entry["count"] += 1
+    return list(grouped.values())

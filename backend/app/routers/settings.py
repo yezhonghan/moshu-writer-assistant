@@ -387,12 +387,12 @@ async def sync_push_object_storage():
 
 
 @router.post("/object-storage/sync-pull")
-async def sync_pull_object_storage():
+async def sync_pull_object_storage(force: bool = False):
     from ..services.cloud_sync_service import pull_all_from_object_storage
 
     cfg = get_storage_config()
     try:
-        return await pull_all_from_object_storage(cfg)
+        return await pull_all_from_object_storage(cfg, force=force)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

@@ -162,7 +162,13 @@ class TestLocalSpeedAndQuality(IsolatedDbTestCase):
     def test_sanitize_patch_revision_and_repeated_quote_or_adjacent_line(self):
         self.assertEqual(moshu_service.sanitize_patch_revision("（删除此句说明性文字，保留动作与氛围）"), (True, ""))
         self.assertEqual(moshu_service.sanitize_patch_revision("【建议此处增加细节描写】"), (False, ""))
+        self.assertEqual(moshu_service.sanitize_patch_revision("那是绝地。”},{”"), (False, ""))
         self.assertEqual(moshu_service.sanitize_patch_revision("林砚攥紧药囊退入阴影。"), (True, "林砚攥紧药囊退入阴影。"))
+
+        self.assertEqual(
+            moshu_service.normalize_dialogue_quotes("他语气转冷：”既然这么缺钱，就去废渣池吧。”"),
+            "他语气转冷：“既然这么缺钱，就去废渣池吧。”",
+        )
 
         prev = (
             "他向前迈了一步，逼近林砚。\n\n"
@@ -176,6 +182,9 @@ class TestLocalSpeedAndQuality(IsolatedDbTestCase):
             "（删除此句说明性文字，保留动作与氛围）\n\n"
             "*灵纹断裂·三处*\n\n"
             "他推开后门，身影融入夜色，融入夜色。\n\n"
+            "毒性比寻常废渣池烈上数倍，常人靠近半步便会经脉寸断，强行进入无异于自杀。\n\n"
+            "常人靠近半步便会经脉寸断，强行进入无异于自杀。\n\n"
+            "“那是死地。”},{”\n\n"
             "林砚咬牙应下。画面定格停笔。”"
         )
         cleaned = moshu_service.dedupe_beat_repetition(beat, prev_text=prev)
@@ -183,6 +192,8 @@ class TestLocalSpeedAndQuality(IsolatedDbTestCase):
         self.assertNotIn("掩住眸底", cleaned)
         self.assertNotIn("转身欲走", cleaned)
         self.assertNotIn("融入夜色，融入夜色", cleaned)
+        self.assertNotIn("},{", cleaned)
+        self.assertEqual(cleaned.count("常人靠近半步便会经脉寸断"), 1)
         self.assertNotIn("画面定格停笔", cleaned)
         self.assertEqual(cleaned.count("滚去领刑，还是自己走"), 0)
         self.assertIn("【灵纹断裂·三处】", cleaned)

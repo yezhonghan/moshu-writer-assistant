@@ -27,12 +27,25 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from weakref import WeakKeyDictionary
 
 from ..database import db_session
-from .object_storage_service import download_object, upload_object
+from .object_storage_service import download_object, download_object_conditional, upload_object
+from .sync_codec import (
+    CONTENT_TYPE_BY_CODEC,
+    compute_canonical_content_hash,
+    pack_payload,
+    rag_shard_id,
+    unpack_payload,
+)
 from .rag_service import tokenize_zh
 from .self_rag_service import compute_content_hash
 
 CORE_OBJECT_KEY = "sync/moshu_cloud_sync.json"
+MARKET_OBJECT_KEY = "sync/moshu_market_sync.json.xz"
+_HOT_TOMB_TYPES = {"project", "chapter", "trope_formula", "ai_history"}
+_MKT_TOMB_TYPES = {"rank_list", "book_report", "wind_report", "competitor_watch"}
 RAG_OBJECT_KEY = "sync/moshu_rag_sync.json.gz"
+RAG_MANIFEST_OBJECT_KEY = "sync/rag_manifest.json.xz"
+RAG_BOOK_SHARD_PREFIX = "sync/rag_books/"
+RAG_LEGACY_JSON_KEY = "rag/moshu_rag_library.json"
 DECONSTRUCT_CACHE_OBJECT_KEY = "sync/moshu_deconstruct_cache.json.gz"
 USAGE_OBJECT_KEY = "sync/moshu_usage_sync.json.gz"
 _TOMBSTONE_RETENTION_DAYS = 90
@@ -2407,173 +2420,269 @@ def apply_llm_usage_sync_payload(payload: Dict[str, Any]) -> Dict[str, int]:
     return {"usage_logs_added": added}
 
 
+def _sync_scope_key(cfg: Dict[str, str]) -> str:
+    prov = str(cfg.get("obj_provider") or "s3").strip().lower()
+    ep = str(cfg.get("obj_endpoint") or "").strip().rstrip("/").lower()
+    bkt = str(cfg.get("obj_bucket") or "").strip()
+    return f"{prov}|{ep}|{bkt}"
+
+def _ensure_sync_cache_table(conn: Any) -> None:
+    conn.execute("CREATE TABLE IF NOT EXISTS cloud_sync_cache (scope_key TEXT NOT NULL, object_key TEXT NOT NULL, etag TEXT DEFAULT '', payload_sha256 TEXT DEFAULT '', compressed_size INTEGER DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY (scope_key, object_key))")
+
+def _get_sync_cache(scope_key: str, object_key: str) -> Optional[Dict[str, Any]]:
+    try:
+        with db_session() as conn:
+            _ensure_sync_cache_table(conn)
+            row = conn.execute("SELECT etag, payload_sha256, compressed_size, updated_at FROM cloud_sync_cache WHERE scope_key=? AND object_key=?", (scope_key, object_key)).fetchone()
+            return dict(row) if row else None
+    except Exception:
+        return None
+
+def _upsert_sync_cache(scope_key: str, object_key: str, *, etag: Optional[str] = None, payload_sha256: Optional[str] = None, compressed_size: Optional[int] = None) -> None:
+    now = datetime.now().isoformat(timespec="seconds")
+    try:
+        with db_session() as conn:
+            _ensure_sync_cache_table(conn)
+            ex = conn.execute("SELECT etag, payload_sha256, compressed_size FROM cloud_sync_cache WHERE scope_key=? AND object_key=?", (scope_key, object_key)).fetchone()
+            eff_etag = (str(etag).strip() if etag is not None else (str(ex["etag"]) if ex else ""))
+            eff_sha = (str(payload_sha256).strip() if payload_sha256 is not None else (str(ex["payload_sha256"]) if ex else ""))
+            eff_sz = (int(compressed_size) if compressed_size is not None else (int(ex["compressed_size"] or 0) if ex else 0))
+            conn.execute("INSERT INTO cloud_sync_cache (scope_key, object_key, etag, payload_sha256, compressed_size, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(scope_key, object_key) DO UPDATE SET etag=excluded.etag, payload_sha256=excluded.payload_sha256, compressed_size=excluded.compressed_size, updated_at=excluded.updated_at", (scope_key, object_key, eff_etag, eff_sha, eff_sz, now))
+    except Exception:
+        pass
+
 def export_local_full_backup_gz() -> bytes:
-    """Export all business data tables (excluding settings) into a single gzip JSON backup."""
     core = build_core_sync_payload()
     rag = build_rag_sync_payload()
     dec_cache = build_deconstruct_cache_sync_payload()
     usage = build_llm_usage_sync_payload()
-    bundle = {
-        "app": "moshu_writer_full_data",
-        "schema_version": 4,
-        "exported_at": datetime.now().isoformat(timespec="seconds"),
-        **core,
-        "rag_books": rag["rag_books"],
-        "deconstruct_chapters": dec_cache["deconstruct_chapters"],
-        "book_reviews": dec_cache["book_reviews"],
-        "chapter_paragraph_comments": dec_cache["chapter_paragraph_comments"],
-        "llm_usage_logs": usage["llm_usage_logs"],
-    }
-    raw = json.dumps(bundle, ensure_ascii=False).encode("utf-8")
-    return gzip.compress(raw, compresslevel=6)
-
+    bundle = {"app": "moshu_writer_full_data", "schema_version": 4, "exported_at": datetime.now().isoformat(timespec="seconds"), **core, "rag_books": rag["rag_books"], "deconstruct_chapters": dec_cache["deconstruct_chapters"], "book_reviews": dec_cache["book_reviews"], "chapter_paragraph_comments": dec_cache["chapter_paragraph_comments"], "llm_usage_logs": usage["llm_usage_logs"]}
+    data, _, _ = pack_payload(bundle, codec="gzip", slim=True)
+    return data
 
 def import_local_full_backup(raw_bytes: bytes) -> Dict[str, Any]:
-    """Import a local full-data backup (.json.gz or .json) without touching `settings`."""
     if not raw_bytes:
         raise ValueError("备份文件为空")
     try:
-        if raw_bytes[:2] == b"\x1f\x8b":
-            decoded = gzip.decompress(raw_bytes).decode("utf-8")
-        else:
-            decoded = raw_bytes.decode("utf-8")
-        bundle = json.loads(decoded)
+        bundle = unpack_payload(raw_bytes)
     except Exception as exc:
-        raise ValueError(f"无法解析备份文件（请确认是有效 .json 或 .json.gz）：{exc}") from exc
-
+        raise ValueError(f"无法解析备份文件（请确认是有效 .json / .gz / .xz / .bz2）：{exc}") from exc
     if not isinstance(bundle, dict) or "projects" not in bundle:
         raise ValueError("备份文件结构无效，缺少业务数据字段")
-
     core_counts = apply_core_sync_payload(bundle, respect_local_tombstones=False)
     rag_counts = apply_rag_sync_payload(bundle, respect_local_tombstones=False)
     cache_counts = apply_deconstruct_cache_sync_payload(bundle)
     usage_counts = apply_llm_usage_sync_payload(bundle)
     return {"ok": True, **core_counts, **rag_counts, **cache_counts, **usage_counts}
 
-
-async def _push_all_unlocked(cfg: Dict[str, str]) -> Dict[str, Any]:
-    core = build_core_sync_payload()
-    rag = build_rag_sync_payload()
-    dec_cache = build_deconstruct_cache_sync_payload()
-    usage = build_llm_usage_sync_payload()
-
-    core_bytes = json.dumps(core, ensure_ascii=False, indent=2).encode("utf-8")
-    rag_bytes = gzip.compress(json.dumps(rag, ensure_ascii=False).encode("utf-8"), compresslevel=6)
-    dec_bytes = gzip.compress(json.dumps(dec_cache, ensure_ascii=False).encode("utf-8"), compresslevel=6)
-    usage_bytes = gzip.compress(json.dumps(usage, ensure_ascii=False).encode("utf-8"), compresslevel=6)
-
-    async def _up(key: str, data: bytes, ctype: str) -> Dict[str, Any]:
-        return await upload_object(
-            provider=cfg["obj_provider"],
-            endpoint=cfg["obj_endpoint"],
-            bucket=cfg["obj_bucket"],
-            region=cfg["obj_region"],
-            access_key=cfg["obj_access_key"],
-            secret_key=cfg["obj_secret_key"],
-            object_key=key,
-            data=data,
-            content_type=ctype,
-        )
-
-    core_res, rag_res, dec_res, usage_res = await asyncio.gather(
-        _up(CORE_OBJECT_KEY, core_bytes, "application/json; charset=utf-8"),
-        _up(RAG_OBJECT_KEY, rag_bytes, "application/gzip"),
-        _up(DECONSTRUCT_CACHE_OBJECT_KEY, dec_bytes, "application/gzip"),
-        _up(USAGE_OBJECT_KEY, usage_bytes, "application/gzip"),
-    )
-
-    total_chapters = sum(len(e["chapters"]) for e in core["projects"])
-    total_chunks = sum(len(e["chunks"]) for e in rag["rag_books"])
-    return {
-        "ok": True,
-        "url": core_res["url"],
-        "rag_url": rag_res["url"],
-        "deconstruct_cache_url": dec_res["url"],
-        "usage_url": usage_res["url"],
-        "core_size": len(core_bytes),
-        "rag_size": len(rag_bytes),
-        "deconstruct_cache_size": len(dec_bytes),
-        "usage_size": len(usage_bytes),
-        "projects_count": len(core["projects"]),
-        "chapters_count": total_chapters,
-        "formulas_count": len(core["trope_formulas"]),
-        "rank_lists_count": len(core["rank_lists"]),
-        "reports_count": len(core["book_deconstruct_reports"]),
-        "ai_history_count": len(core.get("ai_generation_history") or []),
-        "rag_books_count": len(rag["rag_books"]),
-        "rag_chunks_count": total_chunks,
-        "deconstruct_chapters_count": len(dec_cache["deconstruct_chapters"]),
-        "book_reviews_count": len(dec_cache["book_reviews"]),
-        "para_comments_count": len(dec_cache["chapter_paragraph_comments"]),
-        "usage_logs_count": len(usage["llm_usage_logs"]),
-        "tombstones_count": len(core.get("tombstones") or []),
-    }
-
-
-async def push_all_to_object_storage(cfg: Dict[str, str]) -> Dict[str, Any]:
-    async with _get_cloud_sync_lock():
-        return await _push_all_unlocked(cfg)
-
+async def _upload_packed_if_changed(cfg: Dict[str, str], object_key: str, payload: Dict[str, Any], *, codec: str = "xz", preset: int = 6, force: bool = False) -> Dict[str, Any]:
+    data, content_sha, raw_len = pack_payload(payload, codec=codec, preset=preset, slim=True)
+    scope = _sync_scope_key(cfg)
+    cached = _get_sync_cache(scope, object_key)
+    if (not force) and cached and cached.get("payload_sha256") == content_sha:
+        return {"ok": True, "skipped": True, "url": "", "key": object_key, "size": int(cached.get("compressed_size") or len(data)), "raw_size": raw_len, "etag": str(cached.get("etag") or ""), "sha256": content_sha}
+    res = await upload_object(provider=cfg["obj_provider"], endpoint=cfg["obj_endpoint"], bucket=cfg["obj_bucket"], region=cfg["obj_region"], access_key=cfg["obj_access_key"], secret_key=cfg["obj_secret_key"], object_key=object_key, data=data, content_type=CONTENT_TYPE_BY_CODEC.get(codec, "application/octet-stream"))
+    etag = str(res.get("etag") or "").strip()
+    _upsert_sync_cache(scope, object_key, etag=etag, payload_sha256=content_sha, compressed_size=len(data))
+    return {"ok": True, "skipped": False, "url": str(res.get("url") or ""), "key": object_key, "size": len(data), "raw_size": raw_len, "etag": etag, "sha256": content_sha}
 
 async def _download_sync_object(cfg: Dict[str, str], object_key: str) -> bytes:
-    return await download_object(
-        provider=cfg["obj_provider"],
-        endpoint=cfg["obj_endpoint"],
-        bucket=cfg["obj_bucket"],
-        region=cfg["obj_region"],
-        access_key=cfg["obj_access_key"],
-        secret_key=cfg["obj_secret_key"],
-        object_key=object_key,
-    )
+    return await download_object(provider=cfg["obj_provider"], endpoint=cfg["obj_endpoint"], bucket=cfg["obj_bucket"], region=cfg["obj_region"], access_key=cfg["obj_access_key"], secret_key=cfg["obj_secret_key"], object_key=object_key)
 
+async def _download_conditional_object(cfg: Dict[str, str], object_key: str, *, force: bool = False) -> Dict[str, Any]:
+    scope = _sync_scope_key(cfg)
+    cached = _get_sync_cache(scope, object_key)
+    etag_req = "" if force else str((cached or {}).get("etag") or "").strip()
+    res = await download_object_conditional(provider=cfg["obj_provider"], endpoint=cfg["obj_endpoint"], bucket=cfg["obj_bucket"], region=cfg["obj_region"], access_key=cfg["obj_access_key"], secret_key=cfg["obj_secret_key"], object_key=object_key, if_none_match=etag_req)
+    if res.get("not_modified"):
+        return {"not_modified": True, "data": b"", "etag": str(res.get("etag") or etag_req)}
+    data = bytes(res.get("data") or b"")
+    new_etag = str(res.get("etag") or "").strip()
+    return {"not_modified": False, "data": data, "etag": new_etag}
 
-async def _pull_all_unlocked(cfg: Dict[str, str]) -> Dict[str, Any]:
-    core_raw = await _download_sync_object(cfg, CORE_OBJECT_KEY)
-    core_payload = json.loads(core_raw.decode("utf-8"))
-    core_counts = apply_core_sync_payload(core_payload)
+async def _push_rag_unlocked(cfg: Dict[str, str], *, force: bool = False) -> Dict[str, Any]:
+    scope = _sync_scope_key(cfg)
+    remote_manifest: Optional[Dict[str, Any]] = None
+    try:
+        m_res = await download_object_conditional(provider=cfg["obj_provider"], endpoint=cfg["obj_endpoint"], bucket=cfg["obj_bucket"], region=cfg["obj_region"], access_key=cfg["obj_access_key"], secret_key=cfg["obj_secret_key"], object_key=RAG_MANIFEST_OBJECT_KEY, if_none_match="")
+        if m_res.get("data"):
+            remote_manifest = unpack_payload(bytes(m_res["data"]))
+    except Exception as exc:
+        if not _is_cloud_object_missing_error(exc):
+            raise
+        remote_manifest = None
+    with db_session() as conn:
+        tomb_map = _merge_incoming_tombstones(conn, (remote_manifest or {}).get("tombstones"), respect_local_tombstones=True, entity_types=("rag_book",))
+        _apply_rag_tombstones_to_local_db(conn, tomb_map)
+    rag = build_rag_sync_payload()
+    remote_books = (remote_manifest or {}).get("books") if isinstance((remote_manifest or {}).get("books"), dict) else {}
+    manifest_books: Dict[str, Dict[str, Any]] = {}
+    shards_uploaded = 0
+    shards_skipped = 0
+    rag_compressed_total = 0
+    rag_raw_total = 0
+    local_sids: set = set()
+    for entry in rag["rag_books"]:
+        b = entry["book"]
+        title = str(b.get("title") or "").strip()
+        if not title:
+            continue
+        sid = rag_shard_id(title)
+        local_sids.add(sid)
+        shard_key = f"{RAG_BOOK_SHARD_PREFIX}{sid}.xz"
+        shard_payload = {"schema_version": 2, "book": b, "chunks": entry.get("chunks") or []}
+        shard_bytes, shard_sha, shard_raw = pack_payload(shard_payload, codec="xz", preset=6, slim=True)
+        rag_raw_total += shard_raw
+        rem_meta = remote_books.get(sid) if isinstance(remote_books.get(sid), dict) else None
+        cached = _get_sync_cache(scope, shard_key)
+        same_remote = bool(rem_meta and str(rem_meta.get("shard_sha256") or "") == shard_sha)
+        same_cache = bool(cached and str(cached.get("payload_sha256") or "") == shard_sha)
+        if (not force) and (same_remote or (remote_manifest is not None and same_cache)):
+            shards_skipped += 1
+            rag_compressed_total += int((rem_meta or {}).get("compressed_size") or len(shard_bytes))
+        else:
+            up_res = await upload_object(provider=cfg["obj_provider"], endpoint=cfg["obj_endpoint"], bucket=cfg["obj_bucket"], region=cfg["obj_region"], access_key=cfg["obj_access_key"], secret_key=cfg["obj_secret_key"], object_key=shard_key, data=shard_bytes, content_type=CONTENT_TYPE_BY_CODEC["xz"])
+            _upsert_sync_cache(scope, shard_key, etag=str(up_res.get("etag") or ""), payload_sha256=shard_sha, compressed_size=len(shard_bytes))
+            shards_uploaded += 1
+            rag_compressed_total += len(shard_bytes)
+        manifest_books[sid] = {"title": title, "author": str(b.get("author") or ""), "file_hash": str(b.get("file_hash") or ""), "total_chunks": len(entry.get("chunks") or []), "total_chars": int(b.get("total_chars") or 0), "shard_key": shard_key, "shard_sha256": shard_sha, "compressed_size": len(shard_bytes), "created_at": str(b.get("created_at") or "")}
+    for sid, rmeta in remote_books.items():
+        if sid in local_sids or not isinstance(rmeta, dict):
+            continue
+        rtitle = str(rmeta.get("title") or "").strip()
+        if rtitle and not _is_tombstoned(tomb_map, "rag_book", rtitle, rmeta.get("created_at")):
+            manifest_books[sid] = rmeta
+    manifest_payload = {"schema_version": 2, "synced_at": datetime.now().isoformat(timespec="seconds"), "books": manifest_books, "tombstones": rag["tombstones"]}
+    m_up = await _upload_packed_if_changed(cfg, RAG_MANIFEST_OBJECT_KEY, manifest_payload, codec="xz", preset=6, force=force)
+    total_chunks = sum(len(e["chunks"]) for e in rag["rag_books"])
+    return {"rag_url": m_up["url"], "rag_size": rag_compressed_total + m_up["size"], "rag_raw_size": rag_raw_total + m_up["raw_size"], "rag_books_count": len(rag["rag_books"]), "rag_chunks_count": total_chunks, "rag_shards_uploaded": shards_uploaded, "rag_shards_skipped": shards_skipped, "rag_manifest_skipped": m_up["skipped"]}
 
-    def _decode_gz_json(raw: bytes) -> Dict[str, Any]:
-        txt = gzip.decompress(raw).decode("utf-8") if raw[:2] == b"\x1f\x8b" else raw.decode("utf-8")
-        obj = json.loads(txt)
-        return obj if isinstance(obj, dict) else {}
+async def _pull_rag_unlocked(cfg: Dict[str, str], *, force: bool = False) -> Dict[str, Any]:
+    scope = _sync_scope_key(cfg)
+    counts = {"rag_books_count": 0, "rag_chunks_count": 0, "rag_deleted_count": 0, "rag_not_modified": False, "rag_shards_downloaded": 0, "rag_shards_skipped": 0}
+    try:
+        m_res = await _download_conditional_object(cfg, RAG_MANIFEST_OBJECT_KEY, force=force)
+    except Exception as exc:
+        if _is_cloud_object_missing_error(exc):
+            for legacy_key in (RAG_OBJECT_KEY, RAG_LEGACY_JSON_KEY):
+                try:
+                    l_res = await _download_conditional_object(cfg, legacy_key, force=force)
+                    if l_res.get("not_modified"):
+                        counts["rag_not_modified"] = True
+                        return counts
+                    if l_res.get("data"):
+                        parsed = unpack_payload(bytes(l_res["data"]))
+                        if "rag_books" not in parsed and isinstance(parsed.get("books"), list):
+                            parsed["rag_books"] = parsed["books"]
+                        counts.update(apply_rag_sync_payload(parsed))
+                        _upsert_sync_cache(scope, legacy_key, etag=str(l_res.get("etag") or ""), payload_sha256=compute_canonical_content_hash(parsed), compressed_size=len(bytes(l_res["data"])))
+                        return counts
+                except Exception:
+                    continue
+            return counts
+        raise
+    if m_res.get("not_modified"):
+        counts["rag_not_modified"] = True
+        return counts
+    manifest = unpack_payload(bytes(m_res["data"]))
+    with db_session() as conn:
+        tomb_map = _merge_incoming_tombstones(conn, manifest.get("tombstones"), respect_local_tombstones=True, entity_types=("rag_book",))
+        counts["rag_deleted_count"] += _apply_rag_tombstones_to_local_db(conn, tomb_map)
+        existing_titles = {str(r["title"]) for r in conn.execute("SELECT title FROM rag_books").fetchall()}
+    books_map = manifest.get("books") if isinstance(manifest.get("books"), dict) else {}
+    for sid, meta in books_map.items():
+        if not isinstance(meta, dict):
+            continue
+        title = str(meta.get("title") or "").strip()
+        if not title or _is_tombstoned(tomb_map, "rag_book", title, meta.get("created_at")):
+            continue
+        shard_key = str(meta.get("shard_key") or f"{RAG_BOOK_SHARD_PREFIX}{sid}.xz")
+        rem_sha = str(meta.get("shard_sha256") or "").strip()
+        cached = _get_sync_cache(scope, shard_key)
+        if (not force) and title in existing_titles and rem_sha and cached and cached.get("payload_sha256") == rem_sha:
+            counts["rag_shards_skipped"] += 1
+            continue
+        s_res = await _download_conditional_object(cfg, shard_key, force=force or (title not in existing_titles))
+        if s_res.get("not_modified"):
+            counts["rag_shards_skipped"] += 1
+            continue
+        shard_obj = unpack_payload(bytes(s_res["data"]))
+        entry = shard_obj if ("book" in shard_obj) else {"book": shard_obj, "chunks": shard_obj.get("chunks") or []}
+        res = apply_rag_sync_payload({"rag_books": [entry], "tombstones": []})
+        counts["rag_books_count"] += res["rag_books_count"]
+        counts["rag_chunks_count"] += res["rag_chunks_count"]
+        counts["rag_shards_downloaded"] += 1
+        _upsert_sync_cache(scope, shard_key, etag=str(s_res.get("etag") or ""), payload_sha256=rem_sha or compute_canonical_content_hash(shard_obj), compressed_size=len(bytes(s_res["data"])))
+    _upsert_sync_cache(scope, RAG_MANIFEST_OBJECT_KEY, etag=str(m_res.get("etag") or ""), payload_sha256=compute_canonical_content_hash(manifest), compressed_size=len(bytes(m_res["data"])))
+    return counts
 
-    rag_counts = {"rag_books_count": 0, "rag_chunks_count": 0, "rag_deleted_count": 0}
-    cache_counts = {"deconstruct_chapters_count": 0, "book_reviews_count": 0, "para_comments_count": 0}
-    usage_counts = {"usage_logs_added": 0}
-
-    async def _opt_download(key: str) -> Optional[bytes]:
-        try:
-            return await _download_sync_object(cfg, key)
-        except Exception:
-            return None
-
-    rag_raw, dec_raw, usage_raw = await asyncio.gather(
-        _opt_download(RAG_OBJECT_KEY),
-        _opt_download(DECONSTRUCT_CACHE_OBJECT_KEY),
-        _opt_download(USAGE_OBJECT_KEY),
-    )
-    if rag_raw:
-        try:
-            rag_counts = apply_rag_sync_payload(_decode_gz_json(rag_raw))
-        except Exception:
-            pass
-    if dec_raw:
-        try:
-            cache_counts = apply_deconstruct_cache_sync_payload(_decode_gz_json(dec_raw))
-        except Exception:
-            pass
-    if usage_raw:
-        try:
-            usage_counts = apply_llm_usage_sync_payload(_decode_gz_json(usage_raw))
-        except Exception:
-            pass
-
-    return {"ok": True, **core_counts, **rag_counts, **cache_counts, **usage_counts}
-
-
-async def pull_all_from_object_storage(cfg: Dict[str, str]) -> Dict[str, Any]:
+async def push_rag_to_object_storage(cfg: Dict[str, str], *, force: bool = False) -> Dict[str, Any]:
     async with _get_cloud_sync_lock():
-        return await _pull_all_unlocked(cfg)
+        return await _push_rag_unlocked(cfg, force=force)
+
+async def pull_rag_from_object_storage(cfg: Dict[str, str], *, force: bool = False) -> Dict[str, Any]:
+    async with _get_cloud_sync_lock():
+        return await _pull_rag_unlocked(cfg, force=force)
+
+def split_core_hot_and_market(full_core: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    tombs = [t for t in (full_core.get("tombstones") or []) if isinstance(t, dict)]
+    ts = full_core.get("synced_at") or datetime.now().isoformat(timespec="seconds")
+    sv = int(full_core.get("schema_version") or 4)
+    hot = {"schema_version": sv, "market_split": True, "synced_at": ts, "projects": full_core.get("projects") or [], "trope_formulas": full_core.get("trope_formulas") or [], "gacha_history": full_core.get("gacha_history") or [], "fusion_history": full_core.get("fusion_history") or [], "ai_generation_history": full_core.get("ai_generation_history") or [], "tombstones": [t for t in tombs if str(t.get("entity_type") or "") in _HOT_TOMB_TYPES]}
+    mkt = {"schema_version": sv, "synced_at": ts, "projects": [], "rank_lists": full_core.get("rank_lists") or [], "book_deconstruct_reports": full_core.get("book_deconstruct_reports") or [], "trend_wind_reports": full_core.get("trend_wind_reports") or [], "competitor_watchlist": full_core.get("competitor_watchlist") or [], "daily_market_briefings": full_core.get("daily_market_briefings") or [], "drought_square": full_core.get("drought_square") or {"topics": [], "history": []}, "tombstones": [t for t in tombs if str(t.get("entity_type") or "") in _MKT_TOMB_TYPES]}
+    return hot, mkt
+
+async def _push_all_unlocked(cfg: Dict[str, str], *, force: bool = False) -> Dict[str, Any]:
+    core = build_core_sync_payload()
+    hot_c, mkt_c = split_core_hot_and_market(core)
+    dec_cache = build_deconstruct_cache_sync_payload()
+    usage = build_llm_usage_sync_payload()
+    core_res, mkt_res, rag_res, dec_res, usage_res = await asyncio.gather(_upload_packed_if_changed(cfg, CORE_OBJECT_KEY, hot_c, codec="xz", preset=6, force=force), _upload_packed_if_changed(cfg, MARKET_OBJECT_KEY, mkt_c, codec="xz", preset=6, force=force), _push_rag_unlocked(cfg, force=force), _upload_packed_if_changed(cfg, DECONSTRUCT_CACHE_OBJECT_KEY, dec_cache, codec="xz", preset=6, force=force), _upload_packed_if_changed(cfg, USAGE_OBJECT_KEY, usage, codec="xz", preset=6, force=force))
+    tc = sum(len(e["chapters"]) for e in core["projects"])
+    return {"ok": True, "codec": "xz", "market_split": True, "url": core_res["url"], "market_url": mkt_res["url"], "rag_url": rag_res["rag_url"], "deconstruct_cache_url": dec_res["url"], "usage_url": usage_res["url"], "core_size": core_res["size"], "market_size": mkt_res["size"], "rag_size": rag_res["rag_size"], "deconstruct_cache_size": dec_res["size"], "usage_size": usage_res["size"], "total_compressed_size": core_res["size"]+mkt_res["size"]+rag_res["rag_size"]+dec_res["size"]+usage_res["size"], "total_raw_size": core_res["raw_size"]+mkt_res["raw_size"]+rag_res["rag_raw_size"]+dec_res["raw_size"]+usage_res["raw_size"], "core_skipped": core_res["skipped"], "market_skipped": mkt_res["skipped"], "dec_skipped": dec_res["skipped"], "usage_skipped": usage_res["skipped"], "rag_shards_uploaded": rag_res["rag_shards_uploaded"], "rag_shards_skipped": rag_res["rag_shards_skipped"], "projects_count": len(core["projects"]), "chapters_count": tc, "formulas_count": len(core["trope_formulas"]), "rank_lists_count": len(core["rank_lists"]), "reports_count": len(core["book_deconstruct_reports"]), "ai_history_count": len(core.get("ai_generation_history") or []), "rag_books_count": rag_res["rag_books_count"], "rag_chunks_count": rag_res["rag_chunks_count"], "deconstruct_chapters_count": len(dec_cache["deconstruct_chapters"]), "book_reviews_count": len(dec_cache["book_reviews"]), "para_comments_count": len(dec_cache["chapter_paragraph_comments"]), "usage_logs_count": len(usage["llm_usage_logs"]), "tombstones_count": len(core.get("tombstones") or [])}
+
+async def push_all_to_object_storage(cfg: Dict[str, str], *, force: bool = False) -> Dict[str, Any]:
+    async with _get_cloud_sync_lock(): return await _push_all_unlocked(cfg, force=force)
+
+async def _pull_all_unlocked(cfg: Dict[str, str], *, force: bool = False) -> Dict[str, Any]:
+    core_res = await _download_conditional_object(cfg, CORE_OBJECT_KEY, force=force)
+    if core_res.get("not_modified"): core_counts = {"projects_count": 0, "projects_skipped_count": 0, "chapters_count": 0, "chapters_unchanged_count": 0, "versions_count": 0, "formulas_count": 0, "rank_lists_count": 0, "reports_count": 0, "volume_memories_count": 0, "entity_snapshots_count": 0, "exemplars_count": 0, "conflicts_preserved_count": 0, "watchlist_count": 0, "briefings_count": 0, "ai_history_count": 0, "tombstones_deleted_count": 0, "core_not_modified": True}
+    else:
+        cp = unpack_payload(bytes(core_res["data"])); core_counts = apply_core_sync_payload(cp); core_counts["core_not_modified"] = False
+        _upsert_sync_cache(_sync_scope_key(cfg), CORE_OBJECT_KEY, etag=str(core_res.get("etag") or ""), payload_sha256=compute_canonical_content_hash(cp), compressed_size=len(bytes(core_res["data"])))
+    cache_counts = {"deconstruct_chapters_count": 0, "book_reviews_count": 0, "para_comments_count": 0, "dec_not_modified": False}
+    usage_counts = {"usage_logs_added": 0, "usage_not_modified": False}
+    mkt_nm = False
+    async def _opt(k: str) -> Optional[Dict[str, Any]]:
+        try: return await _download_conditional_object(cfg, k, force=force)
+        except Exception: return None
+    mkt_res, rag_counts, dec_res, usage_res = await asyncio.gather(_opt(MARKET_OBJECT_KEY), _pull_rag_unlocked(cfg, force=force), _opt(DECONSTRUCT_CACHE_OBJECT_KEY), _opt(USAGE_OBJECT_KEY))
+    if mkt_res:
+        if mkt_res.get("not_modified"): mkt_nm = True
+        elif mkt_res.get("data"):
+            try:
+                mo = unpack_payload(bytes(mkt_res["data"])); mo.setdefault("projects", []); mc = apply_core_sync_payload(mo)
+                for mk in ("rank_lists_count", "reports_count", "exemplars_count", "watchlist_count", "briefings_count", "tombstones_deleted_count"): core_counts[mk] = int(core_counts.get(mk, 0)) + int(mc.get(mk, 0))
+                _upsert_sync_cache(_sync_scope_key(cfg), MARKET_OBJECT_KEY, etag=str(mkt_res.get("etag") or ""), payload_sha256=compute_canonical_content_hash(mo), compressed_size=len(bytes(mkt_res["data"])))
+            except Exception: pass
+    if dec_res:
+        if dec_res.get("not_modified"): cache_counts["dec_not_modified"] = True
+        elif dec_res.get("data"):
+            try:
+                do = unpack_payload(bytes(dec_res["data"])); cache_counts.update(apply_deconstruct_cache_sync_payload(do))
+                _upsert_sync_cache(_sync_scope_key(cfg), DECONSTRUCT_CACHE_OBJECT_KEY, etag=str(dec_res.get("etag") or ""), payload_sha256=compute_canonical_content_hash(do), compressed_size=len(bytes(dec_res["data"])))
+            except Exception: pass
+    if usage_res:
+        if usage_res.get("not_modified"): usage_counts["usage_not_modified"] = True
+        elif usage_res.get("data"):
+            try:
+                uo = unpack_payload(bytes(usage_res["data"])); usage_counts.update(apply_llm_usage_sync_payload(uo))
+                _upsert_sync_cache(_sync_scope_key(cfg), USAGE_OBJECT_KEY, etag=str(usage_res.get("etag") or ""), payload_sha256=compute_canonical_content_hash(uo), compressed_size=len(bytes(usage_res["data"])))
+            except Exception: pass
+    return {"ok": True, "market_not_modified": mkt_nm, **core_counts, **rag_counts, **cache_counts, **usage_counts}
+
+async def pull_all_from_object_storage(cfg: Dict[str, str], *, force: bool = False) -> Dict[str, Any]:
+    async with _get_cloud_sync_lock(): return await _pull_all_unlocked(cfg, force=force)
 
 
 def is_object_storage_configured(cfg: Dict[str, str]) -> bool:

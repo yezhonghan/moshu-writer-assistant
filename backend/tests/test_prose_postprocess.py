@@ -240,5 +240,27 @@ class TestProsePostprocess(IsolatedDbTestCase):
             self.assertIn("items", trows[0])
             self.assertIn("search_meta", trows[0])
 
+
+
+class TestUnexpectedEnglishDetection(unittest.TestCase):
+    def test_detects_leaked_words_and_ignores_allowlist(self):
+        from app.services.prose_postprocess import detect_unexpected_english
+        sample = "沈知行冷笑一声，这是 bluffing（虚张声势）。\n他准备 bypass 豪族封锁，但 CEO 和 VIP 仍按兵不动。\n"
+        hits = detect_unexpected_english(sample)
+        words = [h["word"] for h in hits]
+        self.assertEqual(words, ["bluffing", "bypass"])
+        self.assertEqual(hits[0]["line"], 1)
+        self.assertEqual(hits[0]["count"], 1)
+        self.assertEqual(hits[1]["line"], 2)
+
+    def test_pure_chinese_and_grouping(self):
+        from app.services.prose_postprocess import detect_unexpected_english
+        self.assertEqual(detect_unexpected_english("青石板上积水未干，夜风带着腥气。"), [])
+        hits = detect_unexpected_english("标题（World Bible）\n另一处 world 出现\n")
+        self.assertEqual(len(hits), 2)
+        self.assertEqual(hits[0]["word"], "World")
+        self.assertEqual(hits[0]["count"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

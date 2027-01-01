@@ -50,6 +50,7 @@ from ..services.prose_postprocess import (
     build_surgical_repair_targets,
     check_opening_hook,
     dedupe_near_duplicate_paragraphs,
+    detect_unexpected_english,
     run_surgical_repair_loop,
     validate_chapter_title,
 )
@@ -765,6 +766,33 @@ async def expand_single_beat(payload: WriterExpandBeatRequest, request: Request)
     return StreamingResponse(single_beat_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
 
 
+def _compute_outline_gate_warning(project_id: Optional[int], chapter_id: Optional[int], mode: str) -> Optional[str]:
+    """Non-blocking pre-flight check warning when volume or next-chapter outline is missing."""
+    if not project_id or mode == "beat_sheet":
+        return None
+    warnings: List[str] = []
+    try:
+        with db_session() as conn:
+            proj = conn.execute("SELECT total_outline, volume_outlines FROM projects WHERE id = ?", (project_id,)).fetchone()
+            if proj is not None:
+                if not str(proj["volume_outlines"] or "").strip():
+                    warnings.append("缺少卷纲（volume_outlines 为空）")
+                if not str(proj["total_outline"] or "").strip():
+                    warnings.append("缺少总纲（total_outline 为空）")
+            if chapter_id:
+                cur = conn.execute("SELECT chapter_num, project_id FROM chapters WHERE id = ?", (chapter_id,)).fetchone()
+                if cur is not None:
+                    next_num = int(cur["chapter_num"]) + 1
+                    nxt = conn.execute("SELECT outline FROM chapters WHERE project_id = ? AND chapter_num = ?", (cur["project_id"], next_num)).fetchone()
+                    if nxt is None or not str(nxt["outline"] or "").strip():
+                        warnings.append(f"第 {next_num} 章后续细纲缺失或为空")
+    except Exception:
+        return None
+    if not warnings:
+        return None
+    return "滚动大纲提示：" + "；".join(warnings) + "。建议先补齐后续细纲再继续正文写作。"
+
+
 @router.post("/generate")
 async def generate_content(payload: WriterGenerateRequest, request: Request):
     if payload.mode == "beat_sheet" and payload.chapter_id:
@@ -776,6 +804,7 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
             if _lerr:
                 raise HTTPException(status_code=423, detail=_lerr)
     ctx = _load_writer_context(payload)
+    outline_gate_warning = _compute_outline_gate_warning(payload.project_id, payload.chapter_id, payload.mode)
     world_bible = ctx["world_bible"]
     character_matrix = ctx["character_matrix"]
     style_fingerprint = ctx["style_fingerprint"]
@@ -884,6 +913,8 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                 except Exception:
                     pass
 
+                if outline_gate_warning:
+                    yield f"data: {json.dumps({'type': 'meta', 'outline_gate_warning': outline_gate_warning}, ensure_ascii=False)}\n\n"
                 yield f"data: {json.dumps({'type': 'beat_plan', 'chapter_hook_goal': chapter_hook_goal, 'beats': beats}, ensure_ascii=False)}\n\n"
 
                 full_written_acc = payload.draft_text or ""
@@ -1078,7 +1109,10 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
                         import logging
                         logging.getLogger(__name__).warning("save_ai_history failed (director_craft): %s", _persist_exc)
                 complete_task(_dc_tid, detail=f"导演分拍精写完成（共 {len(beats)} 拍 · 实测 {actual_chars} 字）", result={"content": final_full, "actual_chars": actual_chars, "chapter_id": payload.chapter_id, "project_id": payload.project_id, "mode": "director_craft"})
-                yield f"data: {json.dumps({'type': 'done', 'content': final_full, 'beat_texts': beat_texts, 'actual_chars': actual_chars, 'target_words': payload.target_words, 'triggered_entities': [e['name'] for e in lorebook_entities]}, ensure_ascii=False)}\n\n"
+                dc_done_payload: Dict[str, Any] = {'type': 'done', 'content': final_full, 'beat_texts': beat_texts, 'actual_chars': actual_chars, 'target_words': payload.target_words, 'triggered_entities': [e['name'] for e in lorebook_entities]}
+                if outline_gate_warning:
+                    dc_done_payload['outline_gate_warning'] = outline_gate_warning
+                yield f"data: {json.dumps(dc_done_payload, ensure_ascii=False)}\n\n"
             except asyncio.CancelledError:
                 from ..services.task_manager import cancel_task
 
@@ -1156,6 +1190,8 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
             progress=15,
         )
         _gen_tid = _gen_task["id"]
+        if outline_gate_warning:
+            yield f"data: {json.dumps({'type': 'meta', 'outline_gate_warning': outline_gate_warning}, ensure_ascii=False)}\n\n"
         full_text = []
         try:
             mode_scene_map = {
@@ -1209,6 +1245,8 @@ async def generate_content(payload: WriterGenerateRequest, request: Request):
             }
             if de_ai_score is not None:
                 done_payload["de_ai_score"] = de_ai_score
+            if outline_gate_warning:
+                done_payload["outline_gate_warning"] = outline_gate_warning
             if final_text.strip():
                 try:
                     from ..services.ai_history_service import save_ai_history
@@ -1383,6 +1421,7 @@ def check_de_ai(payload: DeAiCheckRequest):
                 recent_titles=list(getattr(payload, "recent_titles", None) or ()),
             )
             rep["title_validation"] = {"ok": ok, "reasons": reasons}
+        rep["unexpected_english_hits"] = detect_unexpected_english(payload.text)
     return rep
 
 

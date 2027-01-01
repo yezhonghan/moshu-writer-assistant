@@ -616,15 +616,16 @@ class LocalDesktopBridgeServer {
     }
 
     if (path == '/api/settings/object-storage/sync-pull' && m == 'POST') {
+      final force = req.uri.queryParameters['force'] == 'true' || req.uri.queryParameters['force'] == '1';
       final s = await _db.getSettings();
-      final pCnt = await _obj.pullWorkspaceFromCloud(s, _db);
-      final disc = await _obj.pullAllDiscoveryFromCloud(s, _db);
+      final pCnt = await _obj.pullWorkspaceFromCloud(s, _db, force: force);
+      final disc = await _obj.pullAllDiscoveryFromCloud(s, _db, force: force);
       try {
-        await _obj.pullDeconstructCacheFromCloud(s);
+        await _obj.pullDeconstructCacheFromCloud(s, force: force);
       } catch (_) {}
       int usageAdded = 0;
       try {
-        usageAdded = await _obj.pullLlmUsageFromCloud(s);
+        usageAdded = await _obj.pullLlmUsageFromCloud(s, force: force);
       } catch (_) {}
       if (s.storageMode != 'object_storage') {
         s.storageMode = 'object_storage';

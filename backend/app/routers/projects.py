@@ -3869,7 +3869,8 @@ async def upload_project_to_object_storage(project_id: int):
         data=epub_bytes,
         content_type="application/epub+zip",
     )
-    json_bytes = json.dumps(proj, ensure_ascii=False, indent=2).encode("utf-8")
+    from ..services.sync_codec import CONTENT_TYPE_BY_CODEC, pack_payload
+    json_bytes, _, _ = pack_payload(proj, codec="xz", preset=6)
     json_res = await upload_object(
         provider=cfg.get("obj_provider", "s3"),
         endpoint=cfg.get("obj_endpoint", ""),
@@ -3877,9 +3878,9 @@ async def upload_project_to_object_storage(project_id: int):
         region=cfg.get("obj_region", "auto"),
         access_key=cfg.get("obj_access_key", ""),
         secret_key=cfg.get("obj_secret_key", ""),
-        object_key=f"novels/{safe_title}/{safe_title}_backup.json",
+        object_key=f"novels/{safe_title}/{safe_title}_backup.json.xz",
         data=json_bytes,
-        content_type="application/json; charset=utf-8",
+        content_type=CONTENT_TYPE_BY_CODEC["xz"],
     )
     return {"ok": True, "epub": epub_res, "backup": json_res}
 
